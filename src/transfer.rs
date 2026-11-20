@@ -469,6 +469,17 @@ impl TransferQueue {
         t.progress.store(0, Ordering::Relaxed);
         t.resumed_from.store(0, Ordering::Relaxed);
         t.last_sample = None;
+        let ascii = t.site.site.protocol == crate::model::Protocol::Ftp
+            && t.kind == Kind::File
+            && settings.is_ascii(crate::model::rname(&t.remote));
+        let mut policy = t.forced.unwrap_or(match t.dir {
+            Direction::Download => settings.default_overwrite_download,
+            Direction::Upload => settings.default_overwrite_upload,
+        });
+        if ascii && policy == OverwriteAction::Resume {
+            // Byte offsets don't line up after line-ending conversion: start over.
+            policy = OverwriteAction::Overwrite;
+        }
         let job = Job {
             id: t.id,
             dir: t.dir,
@@ -478,10 +489,7 @@ impl TransferQueue {
             size: t.size,
             site: t.site.clone(),
             remote_mtime: t.remote_mtime,
-            policy: t.forced.unwrap_or(match t.dir {
-                Direction::Download => settings.default_overwrite_download,
-                Direction::Upload => settings.default_overwrite_upload,
-            }),
+            policy,
             forced: t.forced.is_some(),
             preserve_times: settings.preserve_timestamps,
             ctl: TransferCtl {
@@ -495,6 +503,7 @@ impl TransferQueue {
                 } else {
                     None
                 },
+                ascii,
             },
             resumed_from: t.resumed_from.clone(),
         };
@@ -730,6 +739,8 @@ async fn run_with_conn(
                             return Ok(Outcome::Skipped("same size".into()));
                         }
                     }
+                    // ASCII transfers can't resume (sizes differ after conversion): overwrite.
+                    OverwriteAction::Resume if job.ctl.ascii => {}
                     OverwriteAction::Resume => {
                         if job.size > 0 && lsize >= job.size {
                             return Ok(Outcome::Skipped("already complete".into()));
@@ -791,6 +802,7 @@ async fn run_with_conn(
                             return Ok(Outcome::Skipped("same size".into()));
                         }
                     }
+                    OverwriteAction::Resume if job.ctl.ascii => {}
                     OverwriteAction::Resume => {
                         if existing.size >= lmeta.len() {
                             return Ok(Outcome::Skipped("already complete".into()));

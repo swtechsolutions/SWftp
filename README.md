@@ -11,8 +11,11 @@ Built for Windows first; everything is pure Rust (rustls + ring, russh, egui), s
 **Protocols**
 - FTP with *Use explicit TLS if available* (default, like FileZilla), *Require explicit TLS*, *Implicit TLS (990)* or *Plain*.
   Passive (PASV + NAT workaround), extended passive (EPSV) and active (PORT) modes. MLSD with LIST fallback (Unix and DOS listings), UTF-8, MFMT timestamps, `SITE CHMOD`, custom raw commands.
+  Per-site **file name encoding** for older servers (Windows-1252/ISO-8859-x, Cyrillic, Greek, Shift_JIS, GBK, Big5, EUC-KR, ...).
+  **ASCII / binary transfer type**: *Auto* (FileZilla's list of text file types, editable), *ASCII* or *Binary*. ASCII transfers convert line endings and restart instead of resuming.
 - SFTP with password, keyboard-interactive (incl. OTP prompts), private key file (OpenSSH/PEM, passphrase supported) or SSH agent (Pageant / Windows OpenSSH agent / `$SSH_AUTH_SOCK`).
 - Amazon S3 and compatible services (MinIO, Cloudflare R2, Backblaze B2, Wasabi, DigitalOcean Spaces, GCS HMAC, Ceph...). Provider presets, path-style addressing, browse all buckets or pin one, create/delete buckets and folders, rename (copy + delete, including whole folders), multipart uploads for large files.
+- **Proxy** (Settings → Connection): HTTP CONNECT, SOCKS 4/4a or SOCKS 5, with optional user/password (kept in the OS keyring). Used for FTP control *and* data connections, SFTP and S3; individual sites can bypass it. FTP through a proxy uses passive mode (active mode can't work through one).
 
 **Security**
 - Unknown SSH host keys are shown (algorithm + SHA-256 fingerprint) for *trust once / always*; changed keys raise a prominent man-in-the-middle warning.
@@ -86,18 +89,28 @@ Location: `%APPDATA%\Southwest Tech Solutions\SWftp\config` on Windows, `~/.conf
 ## Testing
 
 ```bash
-cargo test                       # unit tests (paths, permissions, wildcards, FileZilla import)
+cargo test                       # unit tests (paths, permissions, wildcards, FileZilla import, queue
+                                 # persistence, line-ending conversion, HTTP CONNECT tunnel)
 ```
 
 End-to-end tests run the real protocol code against live servers. They are `#[ignore]`d by default and pick up their targets from environment variables:
+
+`tests/servers.py` starts suitable local servers (needs `pip install pyftpdlib paramiko moto[server]`):
+
+```bash
+python tests/servers.py /tmp/swftp-srv        # FTP :2121, Latin-1 FTP :2122, SFTP :2222 (user test/test)
+python -m moto.server -H 127.0.0.1 -p 9000     # S3
+```
 
 ```bash
 # e.g. pyftpdlib on 2121 (user test/test), any SFTP server on 2222 (test/test), MinIO or moto on 9000
 SWFTP_FTP=127.0.0.1:2121 SWFTP_SFTP=127.0.0.1:2222 SWFTP_S3=http://127.0.0.1:9000 \
   cargo test -- --ignored --test-threads=1
+# optional, for the file name encoding test: the Latin-1 server and its root folder
+SWFTP_FTP_LATIN1=127.0.0.1:2122 SWFTP_FTP_LATIN1_DIR=/tmp/swftp-srv/ftp-latin1 ...
 ```
 
-They cover: plain FTP in passive, EPSV and active mode; explicit FTPS (with the certificate prompt); TLS-if-available; SFTP (host-key prompt); and S3 (bucket create/delete). Each run does mkdir, upload, list, stat, resumed upload, download, resumed download, a speed-limited mid-transfer cancel, file and directory rename, chmod and recursive delete. `tests/live_queue.rs` drives the transfer queue itself: parallel recursive upload/download, overwrite prompt with *apply to all*, and the *overwrite if size differs* policy.
+They cover: plain FTP in passive, EPSV and active mode; explicit FTPS (with the certificate prompt); TLS-if-available; SFTP (host-key prompt); and S3 (bucket create/delete). Each run does mkdir, upload, list, stat, resumed upload, download, resumed download, a speed-limited mid-transfer cancel, file and directory rename, chmod and recursive delete. The same round trip also runs through a built-in test proxy (HTTP CONNECT and SOCKS5, which counts its tunnels to prove traffic went through it) for FTP passive/EPSV/active-fallback, SFTP and S3, plus checks for *bypass proxy*, ASCII mode (and switching back to binary) and Latin-1 file names. `tests/live_queue.rs` drives the transfer queue itself: parallel recursive upload/download, overwrite prompt with *apply to all*, and the *overwrite if size differs* policy.
 
 Automation aids (also handy for docs/CI):
 

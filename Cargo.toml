@@ -33,7 +33,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 directories = "6"
 keyring = "4.2"
-quick-xml = "0.42"
+quick-xml = { version = "0.42", features = ["serialize"] }
+encoding_rs = "0.8"
+tokio-socks = "0.5"
 base64 = "0.22"
 open = "5"
 parking_lot = "0.12"
@@ -42,7 +44,7 @@ egui = "0.36"
 ring = "0.17"
 rustls-native-certs = "0.8"
 trash = "5"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }
 flate2 = "1"
 
 [build-dependencies]

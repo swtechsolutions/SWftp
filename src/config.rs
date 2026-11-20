@@ -135,6 +135,10 @@ pub struct Site {
     pub comments: String,
     pub bookmarks: Vec<Bookmark>,
     pub color: Option<[u8; 3]>,
+    /// Connect directly even when a proxy is configured in Settings.
+    pub bypass_proxy: bool,
+    /// FTP file name encoding (an `encoding_rs` label such as "windows-1252"); "" = UTF-8.
+    pub charset: String,
 }
 
 impl Default for Site {
@@ -164,6 +168,8 @@ impl Default for Site {
             comments: String::new(),
             bookmarks: Vec::new(),
             color: None,
+            bypass_proxy: false,
+            charset: String::new(),
         }
     }
 }
@@ -313,6 +319,86 @@ impl OverwriteAction {
     }
 }
 
+/// Generic proxy for all outgoing connections (FileZilla's "Generic proxy").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ProxyKind {
+    #[default]
+    None,
+    /// HTTP/1.1 CONNECT tunnel.
+    Http,
+    Socks4,
+    Socks5,
+}
+
+impl ProxyKind {
+    pub const ALL: [ProxyKind; 4] = [ProxyKind::None, ProxyKind::Http, ProxyKind::Socks4, ProxyKind::Socks5];
+    pub fn label(self) -> &'static str {
+        match self {
+            ProxyKind::None => "None (direct connection)",
+            ProxyKind::Http => "HTTP/1.1 using CONNECT",
+            ProxyKind::Socks4 => "SOCKS 4",
+            ProxyKind::Socks5 => "SOCKS 5",
+        }
+    }
+    pub fn default_port(self) -> u16 {
+        match self {
+            ProxyKind::Http => 8080,
+            _ => 1080,
+        }
+    }
+}
+
+/// FTP transfer type (FileZilla: Transfer â†’ Transfer type).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TransferType {
+    /// ASCII for the file types listed in the settings, binary otherwise.
+    #[default]
+    Auto,
+    Ascii,
+    Binary,
+}
+
+impl TransferType {
+    pub const ALL: [TransferType; 3] = [TransferType::Auto, TransferType::Ascii, TransferType::Binary];
+    pub fn label(self) -> &'static str {
+        match self {
+            TransferType::Auto => "Auto (ASCII for text file types)",
+            TransferType::Ascii => "ASCII",
+            TransferType::Binary => "Binary",
+        }
+    }
+}
+
+/// FileZilla's default list of file types transferred in ASCII mode.
+pub const DEFAULT_ASCII_EXTENSIONS: &str = "am asp bat c cfm cgi conf cpp css dhtml diz h hpp htm html in inc java js jsp lua m4 mak md5 nfo nsh nsi php phtml pl pm py pyw rb rhtml rss sh sfv shtml sql sub svg tcl tpl txt vbs xhtml xml xrc";
+
+/// Common FTP file name encodings: (encoding_rs label, description). "" = UTF-8 / automatic.
+pub const FTP_CHARSETS: &[(&str, &str)] = &[
+    ("", "Auto (UTF-8)"),
+    ("windows-1252", "Western European (Windows-1252 / ISO-8859-1)"),
+    ("iso-8859-15", "Western European with euro (ISO-8859-15)"),
+    ("windows-1250", "Central European (Windows-1250)"),
+    ("iso-8859-2", "Central European (ISO-8859-2)"),
+    ("windows-1251", "Cyrillic (Windows-1251)"),
+    ("koi8-r", "Cyrillic (KOI8-R)"),
+    ("windows-1253", "Greek (Windows-1253)"),
+    ("windows-1254", "Turkish (Windows-1254)"),
+    ("windows-1255", "Hebrew (Windows-1255)"),
+    ("windows-1256", "Arabic (Windows-1256)"),
+    ("windows-1257", "Baltic (Windows-1257)"),
+    ("windows-874", "Thai (Windows-874)"),
+    ("shift_jis", "Japanese (Shift_JIS)"),
+    ("euc-jp", "Japanese (EUC-JP)"),
+    ("gbk", "Chinese Simplified (GBK)"),
+    ("gb18030", "Chinese Simplified (GB18030)"),
+    ("big5", "Chinese Traditional (Big5)"),
+    ("euc-kr", "Korean (EUC-KR)"),
+];
+
+pub fn charset_label(name: &str) -> String {
+    FTP_CHARSETS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, l)| l.to_string()).unwrap_or_else(|| name.to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RecentConnection {
     pub protocol: Protocol,
@@ -350,6 +436,22 @@ pub struct Settings {
     pub external_editor: String,
     pub follow_symlinks: bool,
     pub remember_quickconnect_password: bool,
+    // FTP transfer type
+    pub transfer_type: TransferType,
+    pub ascii_extensions: String,
+    pub ascii_no_extension: bool,
+    pub ascii_dotfiles: bool,
+    // Proxy
+    pub proxy_kind: ProxyKind,
+    pub proxy_host: String,
+    pub proxy_port: u16,
+    pub proxy_user: String,
+    /// Kept in the OS keyring; loaded into memory by [`Settings::load`], never written here.
+    #[serde(skip)]
+    pub proxy_password: String,
+    /// Only used when the OS keyring is unavailable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_password_fallback: Option<String>,
 }
 
 impl Default for Settings {
@@ -380,13 +482,70 @@ impl Default for Settings {
             external_editor: String::new(),
             follow_symlinks: true,
             remember_quickconnect_password: false,
+            transfer_type: TransferType::Auto,
+            ascii_extensions: DEFAULT_ASCII_EXTENSIONS.into(),
+            ascii_no_extension: false,
+            ascii_dotfiles: true,
+            proxy_kind: ProxyKind::None,
+            proxy_host: String::new(),
+            proxy_port: 0,
+            proxy_user: String::new(),
+            proxy_password: String::new(),
+            proxy_password_fallback: None,
         }
     }
 }
 
+const PROXY_KEYRING_ACCOUNT: &str = "proxy";
+
 impl Settings {
     pub fn load() -> Self {
-        load_json("settings.json")
+        let mut s: Settings = load_json("settings.json");
+        s.proxy_password = keyring::Entry::new(KEYRING_SERVICE, PROXY_KEYRING_ACCOUNT)
+            .and_then(|e| e.get_password())
+            .ok()
+            .or_else(|| s.proxy_password_fallback.clone())
+            .unwrap_or_default();
+        s
+    }
+
+    /// Save the in-memory proxy password to the OS keyring (or the settings file as a
+    /// fallback when no keyring is available). Call [`Settings::save`] afterwards.
+    pub fn store_proxy_password(&mut self) {
+        let entry = keyring::Entry::new(KEYRING_SERVICE, PROXY_KEYRING_ACCOUNT);
+        if self.proxy_password.is_empty() {
+            if let Ok(e) = entry {
+                let _ = e.delete_credential();
+            }
+            self.proxy_password_fallback = None;
+            return;
+        }
+        match entry.and_then(|e| e.set_password(&self.proxy_password)) {
+            Ok(()) => self.proxy_password_fallback = None,
+            Err(e) => {
+                log::warn!("OS keyring unavailable ({e}); storing proxy password in settings file");
+                self.proxy_password_fallback = Some(self.proxy_password.clone());
+            }
+        }
+    }
+
+    /// Should this remote file be transferred in ASCII mode (FTP only)?
+    pub fn is_ascii(&self, name: &str) -> bool {
+        match self.transfer_type {
+            TransferType::Ascii => true,
+            TransferType::Binary => false,
+            TransferType::Auto => {
+                if name.starts_with('.') && !name[1..].contains('.') {
+                    return self.ascii_dotfiles;
+                }
+                match name.rsplit_once('.') {
+                    Some((stem, ext)) if !stem.is_empty() => {
+                        self.ascii_extensions.split_whitespace().any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(ext))
+                    }
+                    _ => self.ascii_no_extension,
+                }
+            }
+        }
     }
     pub fn save(&self) -> Result<()> {
         save_json("settings.json", self)
@@ -671,6 +830,32 @@ pub fn import_filezilla(path: &Path) -> Result<Vec<Site>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ascii_rules() {
+        let mut s = Settings::default();
+        assert!(s.is_ascii("index.HTML"));
+        assert!(s.is_ascii(".htaccess"));
+        assert!(!s.is_ascii("photo.jpg"));
+        assert!(!s.is_ascii("README"), "no extension is binary by default");
+        assert!(!s.is_ascii(".config.tar"));
+        s.ascii_no_extension = true;
+        assert!(s.is_ascii("README"));
+        s.transfer_type = TransferType::Binary;
+        assert!(!s.is_ascii("a.txt"));
+        s.transfer_type = TransferType::Ascii;
+        assert!(s.is_ascii("a.jpg"));
+    }
+
+    #[test]
+    fn site_defaults_for_new_fields() {
+        // sites.json written before these fields existed must still load
+        let s: Site = serde_json::from_str(r#"{"name":"x","host":"h"}"#).unwrap();
+        assert!(!s.bypass_proxy);
+        assert_eq!(s.charset, "");
+        let st: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(st.proxy_kind, ProxyKind::None);
+        assert_eq!(st.ascii_extensions, DEFAULT_ASCII_EXTENSIONS);
+    }
     #[test]
     fn fz_path() {
         assert_eq!(decode_fz_path("1 0 4 home 3 web"), "/home/web");

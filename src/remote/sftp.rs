@@ -114,9 +114,14 @@ impl SftpFs {
         };
         let handler = SshHandler { host_key: format!("{host}:{port}"), be: be.clone(), label: label.clone() };
         // Only the TCP connect + handshake is bounded here; the host-key prompt may wait on the user.
-        let mut handle = client::connect(Arc::new(config), (host.as_str(), port), handler)
-            .await
-            .context("SSH connection failed")?;
+        let mut handle = match be.proxy_for(site) {
+            None => client::connect(Arc::new(config), (host.as_str(), port), handler).await.context("SSH connection failed")?,
+            Some(px) => {
+                be.log(LogLevel::Status, &label, format!("Connecting to {} through {}", super::proxy::host_port(&host, port), px.describe()));
+                let tcp = super::proxy::connect(Some(&px), &host, port, be.timeout()).await?;
+                client::connect_stream(Arc::new(config), tcp, handler).await.context("SSH connection failed")?
+            }
+        };
         be.log(LogLevel::Status, &label, "SSH session established, authenticating");
 
         let user = site.user.clone();

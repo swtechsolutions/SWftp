@@ -237,7 +237,7 @@ async fn exec(conn: &mut Conn, cmd: &SessionCmd, cx: &Ctx) -> Result<()> {
         SessionCmd::CreateFile { path } => {
             let tmp = std::env::temp_dir().join(format!("swftp-empty-{}", uuid::Uuid::new_v4()));
             std::fs::write(&tmp, b"")?;
-            let ctl = TransferCtl { progress: Default::default(), cancel: Default::default(), limiter: None };
+            let ctl = TransferCtl { progress: Default::default(), cancel: Default::default(), limiter: None, ascii: false };
             let r = conn.upload(&tmp, path, 0, &ctl).await;
             let _ = std::fs::remove_file(&tmp);
             r?;

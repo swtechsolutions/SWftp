@@ -1,6 +1,7 @@
 //! Protocol abstraction. Every backend (FTP/FTPS, SFTP, S3) implements [`RemoteFs`].
 
 pub mod ftp;
+pub mod proxy;
 pub mod s3;
 pub mod sftp;
 pub mod tls;

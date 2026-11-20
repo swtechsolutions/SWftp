@@ -88,6 +88,7 @@ pub struct Backend {
     pub timeout: Arc<AtomicU64>,
     pub limit_down: Arc<RateLimiter>,
     pub limit_up: Arc<RateLimiter>,
+    proxy: Arc<Mutex<Option<crate::remote::proxy::ProxyConfig>>>,
 }
 
 const MAX_LOG: usize = 5000;
@@ -103,7 +104,20 @@ impl Backend {
             timeout: Arc::new(AtomicU64::new(timeout_secs)),
             limit_down: Arc::new(RateLimiter::new(0)),
             limit_up: Arc::new(RateLimiter::new(0)),
+            proxy: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn set_proxy(&self, proxy: Option<crate::remote::proxy::ProxyConfig>) {
+        *self.proxy.lock() = proxy;
+    }
+
+    /// The proxy to use for `site`, or `None` for a direct connection.
+    pub fn proxy_for(&self, site: &crate::config::Site) -> Option<crate::remote::proxy::ProxyConfig> {
+        if site.bypass_proxy {
+            return None;
+        }
+        self.proxy.lock().clone()
     }
 
     pub fn timeout(&self) -> Duration {
@@ -228,6 +242,65 @@ pub struct TransferCtl {
     pub progress: Arc<AtomicU64>,
     pub cancel: Arc<AtomicBool>,
     pub limiter: Option<Arc<RateLimiter>>,
+    /// FTP only: transfer in ASCII mode (line endings converted).
+    pub ascii: bool,
+}
+
+/// Line-ending conversion for ASCII-mode transfers. Stateful so a CR/LF pair split
+/// across two chunks is handled correctly.
+#[derive(Debug, Clone, Copy)]
+pub enum Eol {
+    /// Uploads: the FTP wire format is CRLF; bare LFs get a CR added.
+    ToCrlf { last_cr: bool },
+    /// Downloads on Unix: CRLF becomes LF.
+    ToLf { pending_cr: bool },
+}
+
+impl Eol {
+    pub fn to_crlf() -> Self {
+        Eol::ToCrlf { last_cr: false }
+    }
+    pub fn to_lf() -> Self {
+        Eol::ToLf { pending_cr: false }
+    }
+
+    pub fn convert(&mut self, input: &[u8], out: &mut Vec<u8>) {
+        match self {
+            Eol::ToCrlf { last_cr } => {
+                for &b in input {
+                    if b == b'\n' && !*last_cr {
+                        out.push(b'\r');
+                    }
+                    out.push(b);
+                    *last_cr = b == b'\r';
+                }
+            }
+            Eol::ToLf { pending_cr } => {
+                for &b in input {
+                    if *pending_cr {
+                        *pending_cr = false;
+                        if b != b'\n' {
+                            out.push(b'\r'); // a lone CR is kept
+                        }
+                    }
+                    if b == b'\r' {
+                        *pending_cr = true;
+                    } else {
+                        out.push(b);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Bytes held back at the end of the stream.
+    pub fn finish(&mut self, out: &mut Vec<u8>) {
+        if let Eol::ToLf { pending_cr } = self
+            && std::mem::take(pending_cr)
+        {
+            out.push(b'\r');
+        }
+    }
 }
 
 impl TransferCtl {
@@ -242,8 +315,19 @@ where
     R: AsyncRead + Unpin + ?Sized,
     W: AsyncWrite + Unpin + ?Sized,
 {
+    pump_eol(r, w, ctl, None).await
+}
+
+/// [`pump`] with optional line-ending conversion. Progress counts bytes read, so it
+/// matches the size of the source file.
+pub async fn pump_eol<R, W>(r: &mut R, w: &mut W, ctl: &TransferCtl, mut eol: Option<Eol>) -> Result<u64>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+{
     const MAX_CHUNK: usize = 256 * 1024;
     let mut buf = vec![0u8; MAX_CHUNK];
+    let mut converted = Vec::new();
     let mut total = 0u64;
     loop {
         if ctl.cancelled() {
@@ -257,9 +341,21 @@ where
         if let Some(l) = &ctl.limiter {
             l.acquire(n).await;
         }
-        w.write_all(&buf[..n]).await?;
+        match &mut eol {
+            Some(c) => {
+                converted.clear();
+                c.convert(&buf[..n], &mut converted);
+                w.write_all(&converted).await?;
+            }
+            None => w.write_all(&buf[..n]).await?,
+        }
         total += n as u64;
         ctl.progress.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    if let Some(c) = &mut eol {
+        converted.clear();
+        c.finish(&mut converted);
+        w.write_all(&converted).await?;
     }
     w.flush().await?;
     Ok(total)
@@ -371,5 +467,45 @@ impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
             schedule_pause(&this.ctl, n, &mut this.pause);
         }
         r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(mut eol: Eol, chunks: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for c in chunks {
+            eol.convert(c, &mut out);
+        }
+        eol.finish(&mut out);
+        out
+    }
+
+    #[test]
+    fn eol_to_crlf() {
+        assert_eq!(run(Eol::to_crlf(), &[b"a\nb\r\nc"]), b"a\r\nb\r\nc");
+        // CRLF split across chunks must not become CRCRLF
+        assert_eq!(run(Eol::to_crlf(), &[b"a\r", b"\nb\n"]), b"a\r\nb\r\n");
+    }
+
+    #[test]
+    fn eol_to_lf() {
+        assert_eq!(run(Eol::to_lf(), &[b"a\r\nb\r\n"]), b"a\nb\n");
+        assert_eq!(run(Eol::to_lf(), &[b"a\r", b"\nb"]), b"a\nb");
+        // lone CRs (old Mac line ends, or a trailing CR) are kept
+        assert_eq!(run(Eol::to_lf(), &[b"a\rb\r"]), b"a\rb\r");
+    }
+
+    #[tokio::test]
+    async fn pump_converts_and_counts_source_bytes() {
+        let ctl = TransferCtl { progress: Default::default(), cancel: Default::default(), limiter: None, ascii: true };
+        let mut src: &[u8] = b"one\ntwo\n";
+        let mut dst = Vec::new();
+        let n = pump_eol(&mut src, &mut dst, &ctl, Some(Eol::to_crlf())).await.unwrap();
+        assert_eq!(dst, b"one\r\ntwo\r\n");
+        assert_eq!(n, 8);
+        assert_eq!(ctl.progress.load(Ordering::Relaxed), 8);
     }
 }

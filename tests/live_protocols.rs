@@ -45,7 +45,7 @@ fn backend(rt: &tokio::runtime::Runtime) -> Backend {
 }
 
 fn ctl() -> TransferCtl {
-    TransferCtl { progress: Arc::new(AtomicU64::new(0)), cancel: Arc::new(AtomicBool::new(false)), limiter: None }
+    TransferCtl { progress: Arc::new(AtomicU64::new(0)), cancel: Arc::new(AtomicBool::new(false)), limiter: None, ascii: false }
 }
 
 /// Full round trip: mkdir, upload, list, stat, resume-upload, download, resume-download,
@@ -273,5 +273,254 @@ fn s3_compatible() {
         exercise(p.clone(), &be, &bucket).await;
         c.delete_dir(&bucket).await.expect("delete bucket");
         println!("  bucket deleted");
+    });
+}
+
+// ---------------------------------------------------------------- proxy / charset / ASCII
+
+use swftp::config::ProxyKind;
+use swftp::remote::proxy::ProxyConfig;
+
+/// Minimal proxy speaking HTTP CONNECT and SOCKS5 (no auth). Counts the tunnels it opens,
+/// so tests can prove traffic really went through it.
+async fn start_test_proxy() -> (u16, Arc<AtomicU64>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let count = Arc::new(AtomicU64::new(0));
+    let c2 = count.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let c3 = c2.clone();
+            tokio::spawn(async move {
+                let mut first = [0u8; 1];
+                if s.read_exact(&mut first).await.is_err() {
+                    return;
+                }
+                let socks = first[0] == 5;
+                let target = if socks {
+                    let mut n = [0u8; 1];
+                    s.read_exact(&mut n).await.unwrap();
+                    let mut methods = vec![0u8; n[0] as usize];
+                    s.read_exact(&mut methods).await.unwrap();
+                    s.write_all(&[5, 0]).await.unwrap();
+                    let mut h = [0u8; 4];
+                    s.read_exact(&mut h).await.unwrap();
+                    let host = match h[3] {
+                        1 => {
+                            let mut a = [0u8; 4];
+                            s.read_exact(&mut a).await.unwrap();
+                            std::net::Ipv4Addr::from(a).to_string()
+                        }
+                        3 => {
+                            let mut len = [0u8; 1];
+                            s.read_exact(&mut len).await.unwrap();
+                            let mut d = vec![0u8; len[0] as usize];
+                            s.read_exact(&mut d).await.unwrap();
+                            String::from_utf8(d).unwrap()
+                        }
+                        _ => return,
+                    };
+                    let mut p = [0u8; 2];
+                    s.read_exact(&mut p).await.unwrap();
+                    format!("{host}:{}", u16::from_be_bytes(p))
+                } else {
+                    let mut head = vec![first[0]];
+                    let mut b = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        s.read_exact(&mut b).await.unwrap();
+                        head.push(b[0]);
+                    }
+                    String::from_utf8_lossy(&head).split_whitespace().nth(1).unwrap().to_string()
+                };
+                let Ok(mut up) = tokio::net::TcpStream::connect(&target).await else { return };
+                if socks {
+                    s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                } else {
+                    s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+                }
+                c3.fetch_add(1, Ordering::Relaxed);
+                let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
+            });
+        }
+    });
+    (port, count)
+}
+
+fn proxy_cfg(kind: ProxyKind, port: u16) -> Option<ProxyConfig> {
+    Some(ProxyConfig { kind, host: "127.0.0.1".into(), port, user: String::new(), password: String::new() })
+}
+
+fn run_proxied(kind: ProxyKind, env: &str, protocol: Protocol, mode: FtpMode, label: &str) {
+    let Ok(addr) = std::env::var(env) else {
+        println!("{env} not set; skipping");
+        return;
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let be = backend(&rt);
+    let mut s = site(protocol, &addr);
+    s.encryption = FtpEncryption::Plain;
+    s.ftp_mode = mode;
+    rt.block_on(async {
+        let (port, tunnels) = start_test_proxy().await;
+        be.set_proxy(proxy_cfg(kind, port));
+        println!("{label}");
+        exercise(ConnectParams { site: s, password: "test".into() }, &be, "").await;
+        let n = tunnels.load(Ordering::Relaxed);
+        println!("  {n} connection(s) went through the proxy");
+        // FTP: control + one per data transfer; SFTP: one per session (it reconnects once)
+        assert!(n >= 2, "traffic did not go through the proxy");
+    });
+}
+
+#[test]
+#[ignore]
+fn ftp_via_http_proxy() {
+    run_proxied(ProxyKind::Http, "SWFTP_FTP", Protocol::Ftp, FtpMode::Passive, "FTP through HTTP CONNECT proxy (passive)");
+}
+
+#[test]
+#[ignore]
+fn ftp_via_socks5_proxy_epsv() {
+    run_proxied(ProxyKind::Socks5, "SWFTP_FTP", Protocol::Ftp, FtpMode::ExtendedPassive, "FTP through SOCKS5 proxy (EPSV)");
+}
+
+#[test]
+#[ignore]
+fn ftp_active_via_proxy_falls_back_to_passive() {
+    run_proxied(ProxyKind::Socks5, "SWFTP_FTP", Protocol::Ftp, FtpMode::Active, "FTP active mode through SOCKS5 proxy");
+}
+
+#[test]
+#[ignore]
+fn sftp_via_socks5_proxy() {
+    run_proxied(ProxyKind::Socks5, "SWFTP_SFTP", Protocol::Sftp, FtpMode::Passive, "SFTP through SOCKS5 proxy");
+}
+
+#[test]
+#[ignore]
+fn sftp_via_http_proxy() {
+    run_proxied(ProxyKind::Http, "SWFTP_SFTP", Protocol::Sftp, FtpMode::Passive, "SFTP through HTTP CONNECT proxy");
+}
+
+#[test]
+#[ignore]
+fn bypass_proxy_connects_directly() {
+    let Ok(addr) = std::env::var("SWFTP_FTP") else { return };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let be = backend(&rt);
+    let mut s = site(Protocol::Ftp, &addr);
+    s.encryption = FtpEncryption::Plain;
+    s.bypass_proxy = true;
+    rt.block_on(async {
+        let (port, tunnels) = start_test_proxy().await;
+        be.set_proxy(proxy_cfg(ProxyKind::Http, port));
+        let mut c = remote::connect(&ConnectParams { site: s, password: "test".into() }, &be).await.expect("connect");
+        c.list("/").await.expect("list");
+        c.close().await;
+        assert_eq!(tunnels.load(Ordering::Relaxed), 0, "bypassed site must not use the proxy");
+    });
+}
+
+#[test]
+#[ignore]
+fn s3_via_socks5_proxy() {
+    let Ok(endpoint) = std::env::var("SWFTP_S3") else { return };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let be = backend(&rt);
+    let s = Site {
+        name: "S3".into(),
+        protocol: Protocol::S3,
+        s3_endpoint: endpoint,
+        s3_region: "us-east-1".into(),
+        s3_path_style: true,
+        user: "testing".into(),
+        logon: LogonType::Normal,
+        ..Site::default()
+    };
+    let p = ConnectParams { site: s, password: "testing".into() };
+    rt.block_on(async {
+        let (port, tunnels) = start_test_proxy().await;
+        be.set_proxy(proxy_cfg(ProxyKind::Socks5, port));
+        let mut c = remote::connect(&p, &be).await.expect("connect (ListBuckets via proxy)");
+        let bucket = format!("/swftp-px-{}", uuid::Uuid::new_v4().simple());
+        c.mkdir(&bucket).await.expect("create bucket via proxy");
+        assert!(c.list("/").await.unwrap().iter().any(|e| format!("/{}", e.name) == bucket));
+        println!("S3 through SOCKS5 proxy (bucket {bucket})");
+        exercise(p.clone(), &be, &bucket).await;
+        c.delete_dir(&bucket).await.expect("delete bucket");
+        let n = tunnels.load(Ordering::Relaxed);
+        println!("  {n} connection(s) went through the proxy");
+        assert!(n >= 1, "traffic did not go through the proxy");
+    });
+}
+
+#[test]
+#[ignore]
+fn ftp_ascii_mode() {
+    let Ok(addr) = std::env::var("SWFTP_FTP") else { return };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let be = backend(&rt);
+    let mut s = site(Protocol::Ftp, &addr);
+    s.encryption = FtpEncryption::Plain;
+    rt.block_on(async {
+        let mut c = remote::connect(&ConnectParams { site: s, password: "test".into() }, &be).await.expect("connect");
+        let tmp = std::env::temp_dir().join(format!("swftp-ascii-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("unix.txt");
+        std::fs::write(&src, b"line one\nline two\r\nline three\n").unwrap();
+        let crlf: &[u8] = b"line one\r\nline two\r\nline three\r\n";
+        let native: &[u8] = if cfg!(windows) { crlf } else { b"line one\nline two\nline three\n" };
+        let mut ascii = ctl();
+        ascii.ascii = true;
+        c.upload(&src, "/ascii.txt", 0, &ascii).await.expect("ascii upload");
+        // binary download shows what the server stored (its native line ends; it runs here)
+        c.download("/ascii.txt", &tmp.join("raw.txt"), 0, &ctl()).await.expect("binary download");
+        assert_eq!(std::fs::read(tmp.join("raw.txt")).unwrap(), native, "server stored converted text");
+        c.download("/ascii.txt", &tmp.join("back.txt"), 0, &ascii).await.expect("ascii download");
+        assert_eq!(std::fs::read(tmp.join("back.txt")).unwrap(), native, "ascii download gives local line ends");
+        // and binary mode is restored afterwards: CR/LF bytes survive untouched
+        let bin: Vec<u8> = (0..5000u32).map(|i| [b'\r', b'\n', b'x', 0][(i % 4) as usize]).collect();
+        std::fs::write(tmp.join("bin.dat"), &bin).unwrap();
+        c.upload(&tmp.join("bin.dat"), "/bin.dat", 0, &ctl()).await.expect("binary upload");
+        c.download("/bin.dat", &tmp.join("bin-back.dat"), 0, &ctl()).await.expect("binary download 2");
+        assert_eq!(std::fs::read(tmp.join("bin-back.dat")).unwrap(), bin, "binary transfer after ASCII is untouched");
+        c.delete_file("/ascii.txt").await.unwrap();
+        c.delete_file("/bin.dat").await.unwrap();
+        c.close().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+        println!("FTP ASCII mode OK");
+    });
+}
+
+/// Needs a server that uses Latin-1 file names: SWFTP_FTP_LATIN1=host:port and its root
+/// directory on disk in SWFTP_FTP_LATIN1_DIR.
+#[test]
+#[ignore]
+fn ftp_latin1_charset() {
+    let (Ok(addr), Ok(dir)) = (std::env::var("SWFTP_FTP_LATIN1"), std::env::var("SWFTP_FTP_LATIN1_DIR")) else {
+        println!("SWFTP_FTP_LATIN1 / SWFTP_FTP_LATIN1_DIR not set; skipping");
+        return;
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let be = backend(&rt);
+    let mut s = site(Protocol::Ftp, &addr);
+    s.encryption = FtpEncryption::Plain;
+    s.charset = "windows-1252".into();
+    rt.block_on(async {
+        let mut c = remote::connect(&ConnectParams { site: s, password: "test".into() }, &be).await.expect("connect");
+        let tmp = std::env::temp_dir().join(format!("swftp-cs-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("f.txt"), b"x").unwrap();
+        let name = "café-Ñandú.txt";
+        c.upload(&tmp.join("f.txt"), &format!("/{name}"), 0, &ctl()).await.expect("upload with accented name");
+        assert!(std::path::Path::new(&dir).join(name).exists(), "server stored the name correctly (not mojibake)");
+        assert!(c.list("/").await.unwrap().iter().any(|e| e.name == name), "listing decodes the name");
+        let err = c.upload(&tmp.join("f.txt"), "/日本.txt", 0, &ctl()).await.expect_err("not representable in Latin-1");
+        println!("  unrepresentable name rejected: {err:#}");
+        c.delete_file(&format!("/{name}")).await.unwrap();
+        c.close().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+        println!("FTP Latin-1 file names OK");
     });
 }

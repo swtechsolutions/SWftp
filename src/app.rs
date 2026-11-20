@@ -210,10 +210,21 @@ impl SwApp {
 
 ") });
         }
-        // Developer / automation aid: SWFTP_OPEN=sites|settings|about opens a window at startup
+        // Developer / automation aid: SWFTP_OPEN=sites|sites-transfer|settings|settings-connection|about
+        // opens a window at startup
         match std::env::var("SWFTP_OPEN").as_deref() {
             Ok("sites") => app.open_site_manager(),
+            Ok("sites-transfer") => {
+                app.open_site_manager();
+                if let Some(sm) = &mut app.site_manager {
+                    sm.set_tab(2);
+                }
+            }
             Ok("settings") => app.settings_draft = Some(app.settings.clone()),
+            Ok("settings-connection") => {
+                settings_view::set_page(&cc.egui_ctx, settings_view::Page::Connection);
+                app.settings_draft = Some(app.settings.clone());
+            }
             Ok("about") => app.dialog = Some(Dialog::About),
             _ => {}
         }
@@ -323,6 +334,7 @@ impl SwApp {
         self.be.timeout.store(self.settings.timeout_secs, std::sync::atomic::Ordering::Relaxed);
         self.be.limit_down.set_rate(self.settings.speed_limit_down * 1024);
         self.be.limit_up.set_rate(self.settings.speed_limit_up * 1024);
+        self.be.set_proxy(crate::remote::proxy::ProxyConfig::from_settings(&self.settings));
     }
 
     fn save_settings(&mut self) {
@@ -2514,6 +2526,9 @@ impl SwApp {
             settings_view::Outcome::Save => {
                 // keep runtime-managed fields
                 draft.recent = self.settings.recent.clone();
+                if draft.proxy_password != self.settings.proxy_password {
+                    draft.store_proxy_password();
+                }
                 self.settings = draft;
                 for t in &mut self.tabs {
                     t.local.show_hidden = self.settings.show_hidden_local;

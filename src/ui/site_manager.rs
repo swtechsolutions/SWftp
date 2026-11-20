@@ -5,7 +5,7 @@ use egui_phosphor::regular as ic;
 use uuid::Uuid;
 
 use super::theme;
-use crate::config::{Site, SiteStore};
+use crate::config::{FTP_CHARSETS, Site, SiteStore, charset_label};
 use crate::model::{FtpEncryption, FtpMode, LogonType, Protocol};
 
 pub enum SiteManagerAction {
@@ -38,6 +38,11 @@ const S3_PRESETS: &[(&str, &str, &str, bool)] = &[
 ];
 
 impl SiteManager {
+    /// Switch the editor tab (0 = General, 1 = Advanced, 2 = Transfer settings, 3 = Bookmarks).
+    pub fn set_tab(&mut self, tab: u8) {
+        self.tab = tab;
+    }
+
     pub fn new(store: &SiteStore, select: Option<Uuid>) -> Self {
         let selected = select.filter(|id| store.get(*id).is_some()).or_else(|| store.sites.first().map(|s| s.id));
         let mut me = Self {
@@ -474,7 +479,20 @@ impl SiteManager {
                         ui.label("");
                         ui.checkbox(&mut d.accept_invalid_certs, "Accept any TLS certificate without asking (insecure)");
                         ui.end_row();
+                        ui.label("File name encoding:");
+                        egui::ComboBox::from_id_salt("sm-charset").selected_text(charset_label(&d.charset)).show_ui(ui, |ui| {
+                            for (name, label) in FTP_CHARSETS {
+                                ui.selectable_value(&mut d.charset, name.to_string(), *label);
+                            }
+                        })
+                        .response
+                        .on_hover_text("Use a legacy encoding only for servers whose non-English file names show up garbled");
+                        ui.end_row();
                     }
+                    ui.label("");
+                    ui.checkbox(&mut d.bypass_proxy, "Bypass the proxy (connect directly)")
+                        .on_hover_text("Only matters when a proxy is set in Settings (Connection page)");
+                    ui.end_row();
                     ui.label("Maximum connections:");
                     ui.horizontal(|ui| {
                         ui.add(egui::DragValue::new(&mut d.max_connections).range(0..=10));
@@ -484,7 +502,7 @@ impl SiteManager {
                 });
             }
             _ => {
-                ui.weak("Bookmarks open a local and/or remote directory pair. Add them via Bookmarks → Add bookmark while connected.");
+                ui.weak("Bookmarks open a local and/or remote directory pair. Add them with Bookmarks > Add bookmark while connected.");
                 ui.add_space(6.0);
                 let mut remove = None;
                 for (i, b) in d.bookmarks.iter_mut().enumerate() {

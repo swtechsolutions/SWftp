@@ -12,10 +12,15 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, Local};
 use s3::bucket::Bucket;
+use s3::bucket_ops::ListBucketsResponse;
+use s3::command::Command;
 use s3::creds::Credentials;
 use s3::region::Region;
+use s3::request::Request;
+use s3::request::tokio_backend::ReqwestRequest;
 use s3::BucketConfiguration;
 
+use super::proxy::ProxyConfig;
 use super::{Capabilities, ConnectParams, RemoteFs};
 use crate::backend::{Backend, LogLevel, ProgressReader, ProgressWriter, TransferCtl};
 use crate::model::{Entry, EntryKind, LogonType, rname};
@@ -26,6 +31,7 @@ pub struct S3Fs {
     path_style: bool,
     fixed_bucket: Option<String>,
     buckets: HashMap<String, Box<Bucket>>,
+    proxy: Option<ProxyConfig>,
     be: Backend,
     label: String,
 }
@@ -91,9 +97,13 @@ impl S3Fs {
             path_style: site.s3_path_style,
             fixed_bucket,
             buckets: HashMap::new(),
+            proxy: be.proxy_for(site),
             be: be.clone(),
             label,
         };
+        if let Some(px) = &me.proxy {
+            be.log(LogLevel::Status, &me.label, format!("Using {}", px.describe()));
+        }
         // Verify the credentials early.
         match me.fixed_bucket.clone() {
             Some(b) => {
@@ -105,9 +115,8 @@ impl S3Fs {
                     .with_context(|| format!("Cannot access bucket {b}"))?;
             }
             None => {
-                Bucket::list_buckets(me.region.clone(), me.creds.clone())
+                me.list_buckets()
                     .await
-                    .map_err(s3err)
                     .context("Listing buckets failed (set a bucket in the site settings if your key cannot list all buckets)")?;
             }
         }
@@ -119,12 +128,37 @@ impl S3Fs {
         if let Some(b) = self.buckets.get(name) {
             return Ok(b.clone());
         }
-        let mut b = Bucket::new(name, self.region.clone(), self.creds.clone()).map_err(s3err)?;
-        if self.path_style {
-            b = b.with_path_style();
-        }
+        let b = self.make_bucket(name, self.path_style)?;
         self.buckets.insert(name.to_string(), b.clone());
         Ok(b)
+    }
+
+    fn make_bucket(&self, name: &str, path_style: bool) -> Result<Box<Bucket>> {
+        let mut b = Bucket::new(name, self.region.clone(), self.creds.clone()).map_err(s3err)?;
+        if path_style {
+            b = b.with_path_style();
+        }
+        if let Some(px) = &self.proxy {
+            b = Box::new(b.set_proxy(px.reqwest()?).map_err(s3err)?);
+        }
+        Ok(b)
+    }
+
+    /// HTTP client for presigned requests, through the proxy if one is set.
+    fn http(&self) -> Result<reqwest::Client> {
+        let mut c = reqwest::Client::builder();
+        if let Some(px) = &self.proxy {
+            c = c.proxy(px.reqwest()?);
+        }
+        Ok(c.build()?)
+    }
+
+    /// ListBuckets. (`Bucket::list_buckets` can't use a proxy, so the request is issued
+    /// on a proxied placeholder bucket, exactly as that function does internally.)
+    async fn list_buckets(&self) -> Result<ListBucketsResponse> {
+        let dummy = self.make_bucket("", true)?;
+        let resp = ReqwestRequest::new(&dummy, "", Command::ListBuckets).await.map_err(s3err)?.response_data(false).await.map_err(s3err)?;
+        quick_xml::de::from_str(resp.as_str().map_err(s3err)?).map_err(s3err)
     }
 
     fn bucket_key(&mut self, path: &str) -> Result<(Box<Bucket>, String)> {
@@ -158,7 +192,7 @@ impl RemoteFs for S3Fs {
         let (bname, key) = split(path);
         if bname.is_empty() {
             self.be.log(LogLevel::Command, &self.label, "ListBuckets");
-            let resp = Bucket::list_buckets(self.region.clone(), self.creds.clone()).await.map_err(s3err)?;
+            let resp = self.list_buckets().await?;
             let out: Vec<Entry> = resp
                 .buckets
                 .bucket
@@ -237,7 +271,7 @@ impl RemoteFs for S3Fs {
                 // us-east-1 must be created without one (AWS, MinIO, Wasabi, moto...).
                 let bucket = self.bucket(&bname)?;
                 let url = bucket.presign_put("/", 300, None, None).await.map_err(s3err)?;
-                let resp = reqwest::Client::new().put(url).header(reqwest::header::CONTENT_LENGTH, "0").body(Vec::new()).send().await?;
+                let resp = self.http()?.put(url).header(reqwest::header::CONTENT_LENGTH, "0").body(Vec::new()).send().await?;
                 if !resp.status().is_success() {
                     let code = resp.status();
                     let body = resp.text().await.unwrap_or_default();
@@ -245,11 +279,13 @@ impl RemoteFs for S3Fs {
                 }
                 return Ok(());
             }
-            let cfg = BucketConfiguration::default();
-            if self.path_style {
-                Bucket::create_with_path_style(&bname, self.region.clone(), self.creds.clone(), cfg).await.map_err(s3err)?;
-            } else {
-                Bucket::create(&bname, self.region.clone(), self.creds.clone(), cfg).await.map_err(s3err)?;
+            // Same request as `Bucket::create[_with_path_style]`, issued on a proxied bucket.
+            let mut config = BucketConfiguration::default();
+            config.set_region(self.region.clone());
+            let bucket = self.make_bucket(&bname, self.path_style)?;
+            let resp = ReqwestRequest::new(&bucket, "", Command::CreateBucket { config }).await.map_err(s3err)?.response_data(false).await.map_err(s3err)?;
+            if !(200..300).contains(&resp.status_code()) {
+                bail!("S3: CreateBucket failed ({}): {}", resp.status_code(), resp.as_str().unwrap_or_default());
             }
             return Ok(());
         }

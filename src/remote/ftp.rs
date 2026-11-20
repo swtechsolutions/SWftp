@@ -10,11 +10,12 @@ use async_trait::async_trait;
 use chrono::{DateTime, Local, TimeZone, Utc};
 use suppaftp::list::{File as FtpFile, PosixPexQuery};
 use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream};
+use suppaftp::types::FileType;
 use suppaftp::{FtpError, Mode, Status};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
-use super::{Capabilities, ConnectParams, RemoteFs, tls};
-use crate::backend::{Backend, LogLevel, TransferCtl, pump};
+use super::{Capabilities, ConnectParams, RemoteFs, proxy, tls};
+use crate::backend::{Backend, Eol, LogLevel, TransferCtl, pump_eol};
 use crate::model::{Entry, EntryKind, FtpEncryption, FtpMode, LogonType};
 
 type Stream = AsyncRustlsFtpStream;
@@ -22,8 +23,30 @@ type Stream = AsyncRustlsFtpStream;
 pub struct FtpFs {
     s: Stream,
     mlsd: bool,
+    /// Current transfer type is ASCII (otherwise binary).
+    ascii: bool,
     be: Backend,
     label: String,
+}
+
+/// File name encoding for servers that don't use UTF-8.
+#[derive(Debug)]
+struct Charset(&'static encoding_rs::Encoding);
+
+impl suppaftp::Encoding for Charset {
+    fn decode(&self, bytes: &[u8]) -> String {
+        self.0.decode_without_bom_handling(bytes).0.into_owned()
+    }
+    fn encode(&self, text: &str) -> std::io::Result<Vec<u8>> {
+        let (bytes, _, had_errors) = self.0.encode(text);
+        if had_errors {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("\"{text}\" contains characters that can't be written in {}", self.0.name()),
+            ));
+        }
+        Ok(bytes.into_owned())
+    }
 }
 
 fn connector(p: &ConnectParams, be: &Backend, host_key: &str) -> Result<AsyncRustlsConnector> {
@@ -66,19 +89,59 @@ impl FtpFs {
         }
         let host_key = format!("{host}:{port}");
         let timeout = be.timeout();
-        let addr = resolve(&host, port).await?;
-        be.log(LogLevel::Status, &label, format!("Resolved {host} to {addr}"));
+        let charset = match site.charset.trim() {
+            "" => None,
+            name => Some(encoding_rs::Encoding::for_label(name.as_bytes()).ok_or_else(|| anyhow!("Unknown character set \"{name}\""))?),
+        }
+        .filter(|e| *e != encoding_rs::UTF_8);
+        let proxy = be.proxy_for(site);
+        // Direct connections resolve once up front; through a proxy the proxy resolves the name.
+        let addr = match &proxy {
+            None => {
+                let a = resolve(&host, port).await?;
+                be.log(LogLevel::Status, &label, format!("Resolved {host} to {a}"));
+                Some(a)
+            }
+            Some(px) => {
+                be.log(LogLevel::Status, &label, format!("Connecting to {} through {}", proxy::host_port(&host, port), px.describe()));
+                None
+            }
+        };
+        // The proxy's address as seen on the control connection (EPSV replies get it substituted).
+        let mut proxy_peer = None;
+        let open_tcp = async |proxy_peer: &mut Option<std::net::IpAddr>| -> Result<tokio::net::TcpStream> {
+            let s = match addr {
+                Some(a) => proxy::connect(None, &a.ip().to_string(), a.port(), timeout).await?,
+                None => proxy::connect(proxy.as_ref(), &host, port, timeout).await?,
+            };
+            if proxy.is_some() {
+                *proxy_peer = s.peer_addr().ok().map(|a| a.ip());
+            }
+            Ok(s)
+        };
+        let open_plain = async |proxy_peer: &mut Option<std::net::IpAddr>| -> Result<Stream> {
+            let tcp = open_tcp(proxy_peer).await?;
+            tokio::time::timeout(timeout, Stream::connect_with_stream(tcp))
+                .await
+                .map_err(|_| anyhow!("Timed out waiting for the server's welcome message"))?
+                .map_err(Into::into)
+        };
 
         let mut s: Stream = match site.encryption {
             FtpEncryption::Implicit => {
                 let c = connector(p, be, &host_key)?;
-                tokio::time::timeout(timeout, Stream::connect_secure_implicit(addr, c, &host))
+                // The library dials the address itself; through a proxy, hand it a loopback relay.
+                let target = match addr {
+                    Some(a) => a,
+                    None => proxy::loopback_relay(open_tcp(&mut proxy_peer).await?).await?,
+                };
+                tokio::time::timeout(timeout, Stream::connect_secure_implicit(target, c, &host))
                     .await
                     .map_err(|_| anyhow!("Connection timed out"))?
                     .map_err(tls_error)?
             }
             enc => {
-                let plain = Stream::connect_timeout(addr, timeout).await?;
+                let plain = open_plain(&mut proxy_peer).await?;
                 if let Some(w) = plain.get_welcome_msg() {
                     be.log(LogLevel::Response, &label, w.to_string());
                 }
@@ -104,7 +167,7 @@ impl FtpFs {
                                         String::from_utf8_lossy(&r.body).trim()
                                     ),
                                 );
-                                Stream::connect_timeout(addr, timeout).await?
+                                open_plain(&mut proxy_peer).await?
                             }
                             Err(e) => return Err(tls_error(e)),
                         }
@@ -116,13 +179,41 @@ impl FtpFs {
             be.log(LogLevel::Status, &label, "TLS connection established");
         }
 
-        match site.ftp_mode {
-            FtpMode::Passive => {
+        match (&proxy, site.ftp_mode) {
+            (Some(px), mode) => {
+                if mode == FtpMode::Active {
+                    be.log(LogLevel::Status, &label, "Active mode can't be used through a proxy; using passive mode");
+                }
+                s.set_mode(if mode == FtpMode::ExtendedPassive { Mode::ExtendedPassive } else { Mode::Passive });
+                // Data connections go through the proxy too; the NAT workaround is done in
+                // `ftp_data_target` (the library's would substitute the proxy's address).
+                s.set_passive_nat_workaround(false);
+                let (px, host, peer) = (px.clone(), host.clone(), proxy_peer);
+                s = s.passive_stream_builder(move |pasv| {
+                    let px = px.clone();
+                    let (h, port) = proxy::ftp_data_target(pasv, peer, &host);
+                    // Run on its own task so the returned future is Send + Sync.
+                    let task = tokio::spawn(async move { proxy::connect(Some(&px), &h, port, timeout).await });
+                    Box::pin(async move {
+                        match task.await {
+                            Ok(Ok(s)) => Ok(s),
+                            Ok(Err(e)) => Err(FtpError::ConnectionError(std::io::Error::other(format!("{e:#}")))),
+                            Err(e) => Err(FtpError::ConnectionError(std::io::Error::other(e.to_string()))),
+                        }
+                    })
+                });
+            }
+            (None, FtpMode::Passive) => {
                 s.set_mode(Mode::Passive);
                 s.set_passive_nat_workaround(true);
             }
-            FtpMode::ExtendedPassive => s.set_mode(Mode::ExtendedPassive),
-            FtpMode::Active => s = s.active_mode(Duration::from_secs(30)),
+            (None, FtpMode::ExtendedPassive) => s.set_mode(Mode::ExtendedPassive),
+            (None, FtpMode::Active) => s = s.active_mode(Duration::from_secs(30)),
+        }
+
+        if let Some(cs) = charset {
+            be.log(LogLevel::Status, &label, format!("Using character set {} for file names", cs.name()));
+            s.set_encoding(Charset(cs)).await;
         }
 
         let (user, pass) = match site.logon {
@@ -134,8 +225,10 @@ impl FtpFs {
         s.login(user.as_str(), pass.as_str()).await.context("Login failed")?;
         be.log(LogLevel::Response, &label, "230 Logged on");
 
-        // UTF-8 file names where supported
-        let _ = s.custom_command("OPTS UTF8 ON", &[Status::CommandOk, Status::CommandNotImplemented]).await;
+        // UTF-8 file names where supported (not when a legacy character set was chosen)
+        if charset.is_none() {
+            let _ = s.custom_command("OPTS UTF8 ON", &[Status::CommandOk, Status::CommandNotImplemented]).await;
+        }
         s.transfer_type(suppaftp::types::FileType::Binary).await?;
 
         let mlsd = match s.feat().await {
@@ -147,7 +240,23 @@ impl FtpFs {
             Err(_) => false,
         };
 
-        Ok(Self { s, mlsd, be: be.clone(), label })
+        Ok(Self { s, mlsd, ascii: false, be: be.clone(), label })
+    }
+
+    /// Switch between ASCII (TYPE A) and binary (TYPE I) when needed.
+    async fn set_ascii(&mut self, ascii: bool) -> Result<()> {
+        if self.ascii != ascii {
+            self.be.log(LogLevel::Command, &self.label, if ascii { "TYPE A" } else { "TYPE I" });
+            if ascii {
+                // Plain "TYPE A" like FileZilla: the library's "TYPE A N" is rejected by some
+                // servers (e.g. pyftpdlib). Line endings are converted by `pump_eol`.
+                self.s.custom_command("TYPE A", &[Status::CommandOk]).await?;
+            } else {
+                self.s.transfer_type(FileType::Binary).await?;
+            }
+            self.ascii = ascii;
+        }
+        Ok(())
     }
 
     fn convert(f: &FtpFile) -> Entry {
@@ -304,6 +413,9 @@ impl RemoteFs for FtpFs {
     }
 
     async fn download(&mut self, remote: &str, local: &Path, offset: u64, ctl: &TransferCtl) -> Result<()> {
+        self.set_ascii(ctl.ascii).await?;
+        // ASCII data arrives with CRLF line endings, which is already native on Windows.
+        let eol = (ctl.ascii && !cfg!(windows)).then(Eol::to_lf);
         if offset > 0 {
             self.s.resume_transfer(offset as usize).await?;
         }
@@ -317,7 +429,7 @@ impl RemoteFs for FtpFs {
             tokio::fs::File::create(local).await.with_context(|| format!("Cannot create {}", local.display()))?
         };
         let mut stream = self.s.retr_as_stream(remote).await?;
-        let r = pump(&mut stream, &mut file, ctl).await;
+        let r = pump_eol(&mut stream, &mut file, ctl, eol).await;
         match r {
             Ok(_) => {
                 stream.finish().await?;
@@ -333,6 +445,9 @@ impl RemoteFs for FtpFs {
 
     async fn upload(&mut self, local: &Path, remote: &str, offset: u64, ctl: &TransferCtl) -> Result<()> {
         let mut file = tokio::fs::File::open(local).await.with_context(|| format!("Cannot open {}", local.display()))?;
+        self.set_ascii(ctl.ascii).await?;
+        // The ASCII wire format is CRLF; bare LFs (Unix-style files) get a CR added.
+        let eol = ctl.ascii.then(Eol::to_crlf);
         let mut stream = if offset > 0 {
             file.seek(std::io::SeekFrom::Start(offset)).await?;
             self.be.log(LogLevel::Command, &self.label, format!("APPE {remote}"));
@@ -341,7 +456,7 @@ impl RemoteFs for FtpFs {
             self.be.log(LogLevel::Command, &self.label, format!("STOR {remote}"));
             self.s.put_with_stream(remote).await?
         };
-        let r = pump(&mut file, &mut stream, ctl).await;
+        let r = pump_eol(&mut file, &mut stream, ctl, eol).await;
         match r {
             Ok(_) => {
                 stream.finish().await?;
