@@ -1,0 +1,123 @@
+# SWftp
+
+*by [Southwest Tech Solutions](https://swtechsolutions.ca), Yarmouth, Nova Scotia*
+
+A modern, fast file-transfer client written in Rust: **FTP, FTPS (explicit & implicit), SFTP and Amazon S3 / S3-compatible storage** in one dual-pane app, with a FileZilla-style feature set and a clean dark/light UI.
+
+Built for Windows first; everything is pure Rust (rustls + ring, russh, egui), so there is **no OpenSSL, libssh2 or other C library to ship**, and the same code builds for Linux (and should build for macOS, though that is untested).
+
+## Features
+
+**Protocols**
+- FTP with *Use explicit TLS if available* (default, like FileZilla), *Require explicit TLS*, *Implicit TLS (990)* or *Plain*.
+  Passive (PASV + NAT workaround), extended passive (EPSV) and active (PORT) modes. MLSD with LIST fallback (Unix and DOS listings), UTF-8, MFMT timestamps, `SITE CHMOD`, custom raw commands.
+- SFTP with password, keyboard-interactive (incl. OTP prompts), private key file (OpenSSH/PEM, passphrase supported) or SSH agent (Pageant / Windows OpenSSH agent / `$SSH_AUTH_SOCK`).
+- Amazon S3 and compatible services (MinIO, Cloudflare R2, Backblaze B2, Wasabi, DigitalOcean Spaces, GCS HMAC, Ceph...). Provider presets, path-style addressing, browse all buckets or pin one, create/delete buckets and folders, rename (copy + delete, including whole folders), multipart uploads for large files.
+
+**Security**
+- Unknown SSH host keys are shown (algorithm + SHA-256 fingerprint) for *trust once / always*; changed keys raise a prominent man-in-the-middle warning.
+- TLS certificates that fail validation are shown with fingerprint and reason for *trust once / always*. Trusts are stored in `trust.json`.
+- *TLS if available* only falls back to plain FTP when the server **refuses** `AUTH TLS`. A failed handshake or rejected certificate never silently downgrades.
+- Passwords are stored in the OS credential store (Windows Credential Manager, macOS Keychain, Secret Service on Linux), never in the config file (unless the keyring is unavailable, which is logged).
+
+**Site Manager**
+- Folders (drag sites between them), search, duplicate, per-site protocol options, default local/remote directories, synchronized browsing, max connections, colour tag, comments and bookmarks.
+- **Import from FileZilla** (`sitemanager.xml`, including folders and stored passwords) and export (without passwords).
+- Quickconnect bar that accepts URLs like `sftp://user@host:2222/path`, plus a recent-connections history.
+
+**File browsing**
+- Dual local/remote panes with sortable, resizable columns (name, size, type, modified, permissions, owner), natural sort, folders-first, filename filter (`*.log` wildcards or substring), hidden-file toggle, back/forward/up/home, editable path bar, Windows drive list.
+- **Folder trees** above both file lists (resizable, toggle with *View → Directory trees*). They load lazily, follow the current folder, and accept drops: drag files onto a folder to transfer them there, or onto another folder on the same side to move them.
+- Multiple connections in **tabs**.
+- Drag and drop between panes and **from Explorer / the desktop**; double-click to transfer or open.
+- Context menus: upload/download, View/Edit, open, show in file manager, create directory/file, rename/move, delete (local deletes go to the recycle bin), chmod (with recursion and files/dirs filter), copy path/URL.
+- **Directory comparison** (highlights files that are only on one side, differ in size, or are newer).
+- **Synchronized browsing**.
+- **Remote file search** (recursive, wildcard) with download / go-to-folder.
+- **View/Edit**: remote files open in your default (or configured) editor; saving prompts to upload the changes back.
+- Keyboard: arrows/PgUp/PgDn/Home/End, type-ahead, Enter, Backspace (up), Delete, F2 (rename), F5 (refresh), Ctrl+A, Ctrl+S (Site Manager), Ctrl+T / Ctrl+W (tabs).
+
+**Transfer queue**
+- Concurrent transfers over pooled connections (separate from the browsing connection, so browsing stays responsive), with global and per-site connection limits.
+- Recursive folder upload/download (including empty folders), progress, speed, ETA.
+- Overwrite handling: ask (with *apply to all*), overwrite, overwrite if newer, overwrite if size differs, resume, rename (automatic or custom name), skip. Separate defaults for uploads and downloads.
+- Resume for FTP (REST/APPE), SFTP (offset) and S3 downloads (ranged GET). Automatic retries resume where they stopped.
+- Speed limits (download/upload, KiB/s), pause/resume the queue, cancel, move to top/bottom, retry failed, failed/successful lists.
+- Timestamps preserved in both directions (where the server allows).
+- Message log with command/response/error colouring.
+
+## Building
+
+### Windows
+
+1. Install Rust: `winget install Rustlang.Rustup`
+2. Install the MSVC build tools (C++ workload): `winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --quiet --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"`
+3. Build:
+   ```
+   cargo build --release
+   ```
+   The self-contained executable is `target\release\swftp.exe`. No DLLs or runtime are needed beyond what Windows ships with.
+
+### Linux
+
+```bash
+# Debian/Ubuntu build dependencies (windowing, keyboard, Wayland/X11, D-Bus for the keyring)
+sudo apt install build-essential pkg-config libxkbcommon-dev libwayland-dev libxcursor-dev libxrandr-dev libxi-dev libx11-dev libdbus-1-dev
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+cargo build --release
+```
+
+File dialogs use the XDG desktop portal (`xdg-desktop-portal`, installed on all mainstream desktops), so GTK isn't needed.
+
+Platform specifics are already handled in code: config lives in `~/.config/swftp`, passwords in the Secret Service (GNOME Keyring / KWallet), the SSH agent is found through `$SSH_AUTH_SOCK`, local permissions are shown as `rwx` bits, and FileZilla import reads `~/.config/filezilla/sitemanager.xml`.
+
+## Configuration
+
+| File | Contents |
+|---|---|
+| `sites.json` | Site Manager entries and folders (no passwords) |
+| `settings.json` | Preferences, recent connections |
+| `trust.json` | Trusted SSH host keys and TLS certificate fingerprints |
+
+Location: `%APPDATA%\Southwest Tech Solutions\SWftp\config` on Windows, `~/.config/swftp` on Linux. Override it with `SWFTP_CONFIG_DIR`. Settings and saved passwords from the earlier *SkyFTP* name are carried over automatically on first start. *Help → Open configuration folder* opens it.
+
+## Testing
+
+```bash
+cargo test                       # unit tests (paths, permissions, wildcards, FileZilla import)
+```
+
+End-to-end tests run the real protocol code against live servers. They are `#[ignore]`d by default and pick up their targets from environment variables:
+
+```bash
+# e.g. pyftpdlib on 2121 (user test/test), any SFTP server on 2222 (test/test), MinIO or moto on 9000
+SWFTP_FTP=127.0.0.1:2121 SWFTP_SFTP=127.0.0.1:2222 SWFTP_S3=http://127.0.0.1:9000 \
+  cargo test -- --ignored --test-threads=1
+```
+
+They cover: plain FTP in passive, EPSV and active mode; explicit FTPS (with the certificate prompt); TLS-if-available; SFTP (host-key prompt); and S3 (bucket create/delete). Each run does mkdir, upload, list, stat, resumed upload, download, resumed download, a speed-limited mid-transfer cancel, file and directory rename, chmod and recursive delete. `tests/live_queue.rs` drives the transfer queue itself: parallel recursive upload/download, overwrite prompt with *apply to all*, and the *overwrite if size differs* policy.
+
+Automation aids (also handy for docs/CI):
+
+| Variable | Effect |
+|---|---|
+| `SWFTP_AUTOCONNECT=sftp://user:pass@host:port/path` | Quickconnect at startup |
+| `SWFTP_AUTODOWNLOAD=name1,name2` | Download these entries from the first remote listing |
+| `SWFTP_SCREENSHOT=out.png` (`SWFTP_SCREENSHOT_DELAY=2`) | Save a PNG of the window and exit |
+
+## Architecture
+
+```
+src/
+  main.rs            window setup and icon
+  app.rs             tabs, actions, dialogs, prompts, menus, toolbar, status bar
+  ui/                file pane, site manager, settings, queue/log views, theme, screenshot
+  remote/            RemoteFs trait + ftp.rs, sftp.rs, s3.rs, tls.rs (certificate prompts)
+  session.rs         per-tab browsing connection (actor; reconnects automatically)
+  transfer.rs        queue, connection pool, overwrite/resume logic, retries
+  backend.rs         log, UI prompts, rate limiter, cancellable progress copy
+  config.rs          sites, settings, trust store, keyring, FileZilla import
+  local.rs           local filesystem helpers
+```
+
+All network I/O runs on a Tokio runtime. The UI thread never blocks: it sends commands to sessions and the queue, and receives events and progress through channels and atomics.

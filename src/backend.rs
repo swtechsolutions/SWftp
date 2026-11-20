@@ -1,0 +1,375 @@
+//! Shared plumbing between the async protocol/transfer code and the UI thread:
+//! the message log, interactive prompts (host keys, certificates, overwrite),
+//! speed limiting and cancellable progress-tracked copying.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use chrono::{DateTime, Local};
+use parking_lot::Mutex;
+use std::future::Future;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::oneshot;
+
+use crate::config::{OverwriteAction, TrustDecision, TrustStore};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    Status,
+    Command,
+    Response,
+    Error,
+    Success,
+}
+
+#[derive(Debug, Clone)]
+pub struct LogLine {
+    pub time: DateTime<Local>,
+    pub level: LogLevel,
+    pub source: String,
+    pub text: String,
+}
+
+/// Information shown in the "Target file already exists" dialog.
+#[derive(Debug, Clone)]
+pub struct FileInfo {
+    pub path: String,
+    pub size: Option<u64>,
+    pub modified: Option<DateTime<Local>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OverwriteReply {
+    pub action: OverwriteAction,
+    pub apply_to_all: bool,
+    pub new_name: Option<String>,
+}
+
+/// Requests from background tasks that need a decision from the user.
+pub enum Prompt {
+    HostKey {
+        host: String,
+        algorithm: String,
+        fingerprint: String,
+        changed_from: Option<String>,
+        reply: oneshot::Sender<TrustDecision>,
+    },
+    Certificate {
+        host: String,
+        fingerprint: String,
+        subject: String,
+        error: String,
+        reply: oneshot::Sender<TrustDecision>,
+    },
+    Overwrite {
+        download: bool,
+        source: FileInfo,
+        target: FileInfo,
+        reply: oneshot::Sender<OverwriteReply>,
+    },
+    Password {
+        site_name: String,
+        message: String,
+        reply: oneshot::Sender<Option<String>>,
+    },
+}
+
+#[derive(Clone)]
+pub struct Backend {
+    pub rt: tokio::runtime::Handle,
+    pub ctx: egui::Context,
+    log: Arc<Mutex<VecDeque<LogLine>>>,
+    prompts: Arc<Mutex<VecDeque<Prompt>>>,
+    pub trust: Arc<Mutex<TrustStore>>,
+    pub timeout: Arc<AtomicU64>,
+    pub limit_down: Arc<RateLimiter>,
+    pub limit_up: Arc<RateLimiter>,
+}
+
+const MAX_LOG: usize = 5000;
+
+impl Backend {
+    pub fn new(rt: tokio::runtime::Handle, ctx: egui::Context, timeout_secs: u64) -> Self {
+        Self {
+            rt,
+            ctx,
+            log: Arc::new(Mutex::new(VecDeque::new())),
+            prompts: Arc::new(Mutex::new(VecDeque::new())),
+            trust: Arc::new(Mutex::new(TrustStore::load())),
+            timeout: Arc::new(AtomicU64::new(timeout_secs)),
+            limit_down: Arc::new(RateLimiter::new(0)),
+            limit_up: Arc::new(RateLimiter::new(0)),
+        }
+    }
+
+    pub fn timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout.load(Ordering::Relaxed).max(5))
+    }
+
+    pub fn log(&self, level: LogLevel, source: &str, text: impl Into<String>) {
+        let text = text.into();
+        if level == LogLevel::Error {
+            log::warn!("[{source}] {text}");
+        }
+        let mut l = self.log.lock();
+        l.push_back(LogLine { time: Local::now(), level, source: source.to_string(), text });
+        while l.len() > MAX_LOG {
+            l.pop_front();
+        }
+        drop(l);
+        self.ctx.request_repaint();
+    }
+
+    pub fn with_log<R>(&self, f: impl FnOnce(&VecDeque<LogLine>) -> R) -> R {
+        f(&self.log.lock())
+    }
+
+    pub fn clear_log(&self) {
+        self.log.lock().clear();
+    }
+
+    pub fn take_prompt(&self) -> Option<Prompt> {
+        self.prompts.lock().pop_front()
+    }
+
+    /// Queue a prompt for the UI and wait for the answer.
+    pub async fn ask<T>(&self, make: impl FnOnce(oneshot::Sender<T>) -> Prompt) -> Option<T> {
+        let (tx, rx) = oneshot::channel();
+        self.prompts.lock().push_back(make(tx));
+        self.ctx.request_repaint();
+        rx.await.ok()
+    }
+
+    /// Blocking variant for use inside synchronous callbacks (e.g. the TLS verifier),
+    /// which always run on a multi-threaded runtime worker.
+    pub fn ask_blocking<T>(&self, make: impl FnOnce(oneshot::Sender<T>) -> Prompt) -> Option<T> {
+        let (tx, rx) = oneshot::channel();
+        self.prompts.lock().push_back(make(tx));
+        self.ctx.request_repaint();
+        tokio::task::block_in_place(|| rx.blocking_recv().ok())
+    }
+}
+
+/// Token-bucket speed limiter shared by all transfers in one direction.
+pub struct RateLimiter {
+    /// bytes per second, 0 = unlimited
+    rate: AtomicU64,
+    state: Mutex<(Instant, f64)>,
+}
+
+impl RateLimiter {
+    pub fn new(rate: u64) -> Self {
+        Self { rate: AtomicU64::new(rate), state: Mutex::new((Instant::now(), 0.0)) }
+    }
+
+    pub fn set_rate(&self, bytes_per_sec: u64) {
+        self.rate.store(bytes_per_sec, Ordering::Relaxed);
+    }
+
+    pub fn rate(&self) -> u64 {
+        self.rate.load(Ordering::Relaxed)
+    }
+
+    /// Account for `n` bytes and return how long the caller should pause.
+    pub fn reserve(&self, n: usize) -> Duration {
+        let rate = self.rate.load(Ordering::Relaxed);
+        if rate == 0 {
+            return Duration::ZERO;
+        }
+        let rate = rate as f64;
+        let mut st = self.state.lock();
+        let now = Instant::now();
+        let elapsed = now.duration_since(st.0).as_secs_f64();
+        st.0 = now;
+        // allow at most ~0.25s of burst
+        st.1 = (st.1 + elapsed * rate).min(rate * 0.25);
+        st.1 -= n as f64;
+        if st.1 < 0.0 { Duration::from_secs_f64(-st.1 / rate) } else { Duration::ZERO }
+    }
+
+    pub async fn acquire(&self, n: usize) {
+        let wait = self.reserve(n);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// Read chunk size that keeps throttled transfers smooth (~8 steps per second).
+    pub fn chunk_size(&self, max: usize) -> usize {
+        match self.rate() {
+            0 => max,
+            r => ((r / 8) as usize).clamp(4096, max.max(4096)).min(max),
+        }
+    }
+}
+
+/// Marker error used when the user cancels a transfer.
+#[derive(Debug)]
+pub struct Cancelled;
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Transfer cancelled")
+    }
+}
+impl std::error::Error for Cancelled {}
+
+pub fn is_cancelled(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Cancelled>().is_some()
+        || e.chain().any(|c| c.to_string().contains("Transfer cancelled"))
+}
+
+/// Progress/cancel handle passed into every transfer.
+#[derive(Clone)]
+pub struct TransferCtl {
+    pub progress: Arc<AtomicU64>,
+    pub cancel: Arc<AtomicBool>,
+    pub limiter: Option<Arc<RateLimiter>>,
+}
+
+impl TransferCtl {
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+/// Copy `r` into `w` reporting progress, honouring cancellation and the speed limit.
+pub async fn pump<R, W>(r: &mut R, w: &mut W, ctl: &TransferCtl) -> Result<u64>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    const MAX_CHUNK: usize = 256 * 1024;
+    let mut buf = vec![0u8; MAX_CHUNK];
+    let mut total = 0u64;
+    loop {
+        if ctl.cancelled() {
+            bail!(Cancelled);
+        }
+        let chunk = ctl.limiter.as_ref().map_or(MAX_CHUNK, |l| l.chunk_size(MAX_CHUNK));
+        let n = r.read(&mut buf[..chunk]).await?;
+        if n == 0 {
+            break;
+        }
+        if let Some(l) = &ctl.limiter {
+            l.acquire(n).await;
+        }
+        w.write_all(&buf[..n]).await?;
+        total += n as u64;
+        ctl.progress.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    w.flush().await?;
+    Ok(total)
+}
+
+type Pause = Option<std::pin::Pin<Box<tokio::time::Sleep>>>;
+
+/// Wait out a pending speed-limit pause. Returns `Pending` while paused.
+fn poll_pause(pause: &mut Pause, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+    if let Some(p) = pause {
+        if p.as_mut().poll(cx).is_pending() {
+            return std::task::Poll::Pending;
+        }
+        *pause = None;
+    }
+    std::task::Poll::Ready(())
+}
+
+fn schedule_pause(ctl: &TransferCtl, n: usize, pause: &mut Pause) {
+    if let Some(l) = &ctl.limiter {
+        let d = l.reserve(n);
+        if !d.is_zero() {
+            *pause = Some(Box::pin(tokio::time::sleep(d)));
+        }
+    }
+}
+
+/// AsyncWrite wrapper that counts bytes, applies the speed limit and aborts on cancel
+/// (used for S3 downloads, where the library drives the copy loop).
+pub struct ProgressWriter<'a, W> {
+    inner: &'a mut W,
+    ctl: TransferCtl,
+    pause: Pause,
+}
+
+impl<'a, W> ProgressWriter<'a, W> {
+    pub fn new(inner: &'a mut W, ctl: TransferCtl) -> Self {
+        Self { inner, ctl, pause: None }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for ProgressWriter<'_, W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.ctl.cancelled() {
+            return std::task::Poll::Ready(Err(std::io::Error::other(Cancelled)));
+        }
+        let this = &mut *self;
+        if poll_pause(&mut this.pause, cx).is_pending() {
+            return std::task::Poll::Pending;
+        }
+        let max = this.ctl.limiter.as_ref().map_or(buf.len(), |l| l.chunk_size(buf.len()));
+        let r = std::pin::Pin::new(&mut *this.inner).poll_write(cx, &buf[..max]);
+        if let std::task::Poll::Ready(Ok(n)) = &r {
+            this.ctl.progress.fetch_add(*n as u64, Ordering::Relaxed);
+            schedule_pause(&this.ctl, *n, &mut this.pause);
+        }
+        r
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+/// AsyncRead wrapper that counts bytes, applies the speed limit and aborts on cancel
+/// (used for S3 uploads).
+pub struct ProgressReader<R> {
+    inner: R,
+    ctl: TransferCtl,
+    pause: Pause,
+}
+
+impl<R> ProgressReader<R> {
+    pub fn new(inner: R, ctl: TransferCtl) -> Self {
+        Self { inner, ctl, pause: None }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.ctl.cancelled() {
+            return std::task::Poll::Ready(Err(std::io::Error::other(Cancelled)));
+        }
+        let this = &mut *self;
+        if poll_pause(&mut this.pause, cx).is_pending() {
+            return std::task::Poll::Pending;
+        }
+        let before = buf.filled().len();
+        let r = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &r {
+            let n = buf.filled().len() - before;
+            this.ctl.progress.fetch_add(n as u64, Ordering::Relaxed);
+            schedule_pause(&this.ctl, n, &mut this.pause);
+        }
+        r
+    }
+}

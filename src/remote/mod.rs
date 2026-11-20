@@ -1,0 +1,155 @@
+//! Protocol abstraction. Every backend (FTP/FTPS, SFTP, S3) implements [`RemoteFs`].
+
+pub mod ftp;
+pub mod s3;
+pub mod sftp;
+pub mod tls;
+
+use std::path::Path;
+
+use anyhow::{Result, bail};
+use async_trait::async_trait;
+
+use crate::backend::{Backend, LogLevel, TransferCtl};
+use crate::config::Site;
+use crate::model::{Entry, Protocol, rjoin};
+
+/// Everything needed to open a connection: the site plus its resolved secret.
+#[derive(Clone)]
+pub struct ConnectParams {
+    pub site: Site,
+    pub password: String,
+}
+
+impl ConnectParams {
+    pub fn label(&self) -> String {
+        if self.site.name.is_empty() { self.site.host.clone() } else { self.site.name.clone() }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Capabilities {
+    pub chmod: bool,
+    pub raw_commands: bool,
+    pub resume_upload: bool,
+    /// Directories must exist before files can be uploaded into them.
+    pub needs_mkdir: bool,
+}
+
+#[async_trait]
+pub trait RemoteFs: Send {
+    fn capabilities(&self) -> Capabilities;
+    /// Initial / home directory after login.
+    async fn home(&mut self) -> Result<String>;
+    async fn list(&mut self, path: &str) -> Result<Vec<Entry>>;
+    /// Returns `None` if the path does not exist.
+    async fn stat(&mut self, path: &str) -> Result<Option<Entry>>;
+    async fn mkdir(&mut self, path: &str) -> Result<()>;
+    async fn delete_file(&mut self, path: &str) -> Result<()>;
+    /// Remove an (already emptied) directory.
+    async fn delete_dir(&mut self, path: &str) -> Result<()>;
+    async fn rename(&mut self, from: &str, to: &str, is_dir: bool) -> Result<()>;
+    async fn chmod(&mut self, _path: &str, _mode: u32) -> Result<()> {
+        bail!("Changing permissions is not supported by this protocol")
+    }
+    async fn raw_command(&mut self, _cmd: &str) -> Result<String> {
+        bail!("Custom commands are not supported by this protocol")
+    }
+    async fn download(&mut self, remote: &str, local: &Path, offset: u64, ctl: &TransferCtl) -> Result<()>;
+    async fn upload(&mut self, local: &Path, remote: &str, offset: u64, ctl: &TransferCtl) -> Result<()>;
+    /// Optionally set the modification time of a remote file after upload.
+    async fn set_mtime(&mut self, _path: &str, _mtime: std::time::SystemTime) -> Result<()> {
+        Ok(())
+    }
+    async fn keepalive(&mut self) -> Result<()>;
+    async fn close(&mut self);
+}
+
+pub type Conn = Box<dyn RemoteFs>;
+
+/// Open a connection for the given site.
+pub async fn connect(p: &ConnectParams, be: &Backend) -> Result<Conn> {
+    let label = p.label();
+    be.log(LogLevel::Status, &label, format!("Connecting to {} ...", p.site.display_host()));
+    let timeout = be.timeout() * 2;
+    let fut = async {
+        let c: Conn = match p.site.protocol {
+            Protocol::Ftp => Box::new(ftp::FtpFs::connect(p, be).await?),
+            Protocol::Sftp => Box::new(sftp::SftpFs::connect(p, be).await?),
+            Protocol::S3 => Box::new(s3::S3Fs::connect(p, be).await?),
+        };
+        Ok::<Conn, anyhow::Error>(c)
+    };
+    // Host-key / certificate prompts can take a while, so the overall timeout is generous.
+    match tokio::time::timeout(timeout + std::time::Duration::from_secs(300), fut).await {
+        Ok(Ok(c)) => {
+            be.log(LogLevel::Success, &label, "Connected");
+            Ok(c)
+        }
+        Ok(Err(e)) => {
+            be.log(LogLevel::Error, &label, format!("Connection failed: {e:#}"));
+            Err(e)
+        }
+        Err(_) => {
+            be.log(LogLevel::Error, &label, "Connection timed out");
+            bail!("Connection timed out")
+        }
+    }
+}
+
+/// A file found by a recursive walk of a remote directory.
+#[derive(Debug, Clone)]
+pub struct TreeItem {
+    pub remote: String,
+    /// Path relative to the walk root, '/'-separated, including the root's own name.
+    pub rel: String,
+    pub size: u64,
+    pub is_dir: bool,
+    pub modified: Option<chrono::DateTime<chrono::Local>>,
+}
+
+/// Recursively list `root` (a directory) on the remote side.
+pub async fn walk(conn: &mut Conn, root: &str, root_rel: &str, out: &mut Vec<TreeItem>, follow_links: bool) -> Result<()> {
+    let mut stack = vec![(root.to_string(), root_rel.to_string(), 0usize)];
+    while let Some((dir, rel, depth)) = stack.pop() {
+        out.push(TreeItem { remote: dir.clone(), rel: rel.clone(), size: 0, is_dir: true, modified: None });
+        if depth > 64 {
+            continue; // guard against symlink loops
+        }
+        for e in conn.list(&dir).await? {
+            let path = rjoin(&dir, &e.name);
+            let r = format!("{}/{}", rel, e.name);
+            if e.is_dir() {
+                if e.is_link() && !follow_links {
+                    continue;
+                }
+                stack.push((path, r, depth + 1));
+            } else {
+                out.push(TreeItem { remote: path, rel: r, size: e.size, is_dir: false, modified: e.modified });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Recursively delete a remote path.
+pub async fn delete_recursive(conn: &mut Conn, path: &str, is_dir: bool, be: &Backend, label: &str) -> Result<()> {
+    if !is_dir {
+        be.log(LogLevel::Command, label, format!("Deleting {path}"));
+        return conn.delete_file(path).await;
+    }
+    let mut items = Vec::new();
+    walk(conn, path, "", &mut items, false).await?;
+    // files first, then directories deepest-first
+    for it in items.iter().filter(|i| !i.is_dir) {
+        be.log(LogLevel::Command, label, format!("Deleting {}", it.remote));
+        conn.delete_file(&it.remote).await?;
+    }
+    let mut dirs: Vec<&TreeItem> = items.iter().filter(|i| i.is_dir).collect();
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.remote.matches('/').count()));
+    for d in dirs {
+        be.log(LogLevel::Command, label, format!("Removing directory {}", d.remote));
+        conn.delete_dir(&d.remote).await?;
+    }
+    Ok(())
+}

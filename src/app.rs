@@ -1,0 +1,2485 @@
+//! The application: connection tabs, dual panes, transfer queue, log and dialogs.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime};
+
+use egui::{Color32, RichText};
+use egui_phosphor::regular as ic;
+use uuid::Uuid;
+
+use crate::backend::{Backend, LogLevel, OverwriteReply, Prompt};
+use crate::config::{Bookmark, OverwriteAction, RecentConnection, Settings, Site, SiteStore, ThemeChoice, TrustDecision};
+use crate::local;
+use crate::model::{Entry, FtpEncryption, LogonType, Protocol, human_size, mode_to_string, rjoin, rname, rparent, string_to_mode};
+use crate::remote::{Capabilities, ConnectParams};
+use crate::session::{self, ChmodApply, SessionCmd, SessionEvent, SessionHandle};
+use crate::transfer::{After, Direction, Kind, NewTransfer, TransferQueue};
+use crate::ui::pane::{Mark, Pane, PaneAction, Side};
+use crate::ui::site_manager::{SiteManager, SiteManagerAction};
+use crate::ui::{queue_view, settings_view, theme};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnState {
+    Disconnected,
+    Connecting,
+    Connected,
+}
+
+struct TreeReq {
+    local_dir: PathBuf,
+    site: Arc<ConnectParams>,
+}
+
+pub struct Tab {
+    id: u64,
+    site: Option<Arc<ConnectParams>>,
+    session: Option<SessionHandle>,
+    state: ConnState,
+    caps: Capabilities,
+    local: Pane,
+    remote: Pane,
+    focus: Side,
+    sync_browse: bool,
+    sync_base: Option<(String, String)>,
+    compare: bool,
+    busy: bool,
+    pending_remote: Option<String>,
+    trees: HashMap<u64, TreeReq>,
+    refresh_remote_at: Option<Instant>,
+    refresh_local_at: Option<Instant>,
+    home: String,
+}
+
+impl Tab {
+    fn title(&self) -> String {
+        match (&self.site, self.state) {
+            (Some(s), _) => s.label(),
+            (None, _) => "Local".into(),
+        }
+    }
+}
+
+enum InputKind {
+    MkdirLocal,
+    MkdirRemote,
+    RenameLocal(String),
+    RenameRemote { old: String, is_dir: bool },
+    NewFileLocal,
+    NewFileRemote,
+    RawCommand,
+    Bookmark,
+    AskPassword(Box<Site>, bool),
+}
+
+enum Dialog {
+    Input { title: String, label: String, value: String, kind: InputKind, tab: u64 },
+    ConfirmDelete { tab: u64, side: Side, items: Vec<(String, bool)> },
+    Chmod { tab: u64, items: Vec<(String, bool)>, bits: [bool; 9], numeric: String, recursive: bool, apply: ChmodApply },
+    Message { title: String, text: String },
+    EditChanged { idx: usize },
+    About,
+}
+
+struct PromptUi {
+    prompt: Prompt,
+    apply_all: bool,
+    action: OverwriteAction,
+    text: String,
+}
+
+struct SearchState {
+    tab: u64,
+    root: String,
+    pattern: String,
+    results: Vec<crate::remote::TreeItem>,
+    running: bool,
+    selected: Option<usize>,
+}
+
+struct EditedFile {
+    local: PathBuf,
+    remote: String,
+    site: Arc<ConnectParams>,
+    mtime: Option<SystemTime>,
+    prompting: bool,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum BottomTab {
+    Queue,
+    Failed,
+    Done,
+    Log,
+}
+
+struct Quick {
+    protocol: Protocol,
+    host: String,
+    user: String,
+    pass: String,
+    port: String,
+}
+
+pub struct SwApp {
+    _rt: tokio::runtime::Runtime,
+    be: Backend,
+    settings: Settings,
+    sites: SiteStore,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_tab: u64,
+    next_tree: u64,
+    queue: TransferQueue,
+    quick: Quick,
+    site_manager: Option<SiteManager>,
+    settings_draft: Option<Settings>,
+    dialog: Option<Dialog>,
+    prompt: Option<PromptUi>,
+    search: Option<SearchState>,
+    edits: Vec<EditedFile>,
+    last_edit_check: Instant,
+    bottom: BottomTab,
+    notice: Option<(String, bool, Instant)>,
+    applied_theme: Option<(bool, f32)>,
+    temp_root: PathBuf,
+    autoshot: Option<crate::ui::screenshot::AutoShot>,
+    auto_download: Option<String>,
+}
+
+impl SwApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .thread_name("swftp-io")
+            .build()
+            .expect("tokio runtime");
+        theme::install_fonts(&cc.egui_ctx);
+        let settings = Settings::load();
+        let be = Backend::new(rt.handle().clone(), cc.egui_ctx.clone(), settings.timeout_secs);
+        let sites = SiteStore::load();
+        let local_start = if !settings.last_local_dir.is_empty() && Path::new(&settings.last_local_dir).is_dir() {
+            settings.last_local_dir.clone()
+        } else {
+            local::home_dir()
+        };
+        let temp_root = std::env::temp_dir().join("swftp-edit");
+        let mut app = Self {
+            _rt: rt,
+            be,
+            settings,
+            sites,
+            tabs: Vec::new(),
+            active: 0,
+            next_tab: 1,
+            next_tree: 1,
+            queue: TransferQueue::default(),
+            quick: Quick { protocol: Protocol::Ftp, host: String::new(), user: String::new(), pass: String::new(), port: String::new() },
+            site_manager: None,
+            settings_draft: None,
+            dialog: None,
+            prompt: None,
+            search: None,
+            edits: Vec::new(),
+            last_edit_check: Instant::now(),
+            bottom: BottomTab::Queue,
+            notice: None,
+            applied_theme: None,
+            temp_root,
+            autoshot: crate::ui::screenshot::AutoShot::from_env(),
+            auto_download: std::env::var("SWFTP_AUTODOWNLOAD").ok(),
+        };
+        app.apply_limits();
+        app.new_tab(local_start);
+        app.be.log(LogLevel::Status, "SWftp", format!("SWftp {} ready", env!("CARGO_PKG_VERSION")));
+        let warnings = crate::config::take_load_warnings();
+        if !warnings.is_empty() {
+            app.dialog = Some(Dialog::Message { title: "Configuration problem".into(), text: warnings.join("
+
+") });
+        }
+        // Developer / automation aid: SWFTP_OPEN=sites|settings|about opens a window at startup
+        match std::env::var("SWFTP_OPEN").as_deref() {
+            Ok("sites") => app.open_site_manager(),
+            Ok("settings") => app.settings_draft = Some(app.settings.clone()),
+            Ok("about") => app.dialog = Some(Dialog::About),
+            _ => {}
+        }
+        // Developer / automation aid: SWFTP_AUTOCONNECT=sftp://user:pass@host:port/path
+        if let Ok(url) = std::env::var("SWFTP_AUTOCONNECT") {
+            app.quick.host = url;
+            app.quick_connect();
+        }
+        app
+    }
+
+    fn apply_limits(&self) {
+        self.be.timeout.store(self.settings.timeout_secs, std::sync::atomic::Ordering::Relaxed);
+        self.be.limit_down.set_rate(self.settings.speed_limit_down * 1024);
+        self.be.limit_up.set_rate(self.settings.speed_limit_up * 1024);
+    }
+
+    fn save_settings(&mut self) {
+        if let Some(t) = self.tabs.get(self.active) {
+            self.settings.last_local_dir = t.local.path.clone();
+        }
+        if let Err(e) = self.settings.save() {
+            self.be.log(LogLevel::Error, "SWftp", format!("Saving settings failed: {e}"));
+        }
+    }
+
+    fn new_tab(&mut self, local_dir: String) -> usize {
+        let id = self.next_tab;
+        self.next_tab += 1;
+        let mut tab = Tab {
+            id,
+            site: None,
+            session: None,
+            state: ConnState::Disconnected,
+            caps: Capabilities::default(),
+            local: Pane::new(Side::Local, local_dir.clone(), self.settings.show_hidden_local),
+            remote: Pane::new(Side::Remote, String::new(), self.settings.show_hidden_remote),
+            focus: Side::Local,
+            sync_browse: false,
+            sync_base: None,
+            compare: false,
+            busy: false,
+            pending_remote: None,
+            trees: HashMap::new(),
+            refresh_remote_at: None,
+            refresh_local_at: None,
+            home: String::new(),
+        };
+        Self::load_local(&mut tab.local, &local_dir);
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+        self.active
+    }
+
+    fn notify(&mut self, text: impl Into<String>, error: bool) {
+        self.notice = Some((text.into(), error, Instant::now()));
+    }
+
+    fn tab_index(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    // ------------------------------------------------------------ connecting
+
+    fn connect_site(&mut self, site: Site, password: Option<String>, new_tab: bool) {
+        let password = match password {
+            Some(p) => p,
+            None => match site.logon {
+                LogonType::AskPassword => {
+                    self.dialog = Some(Dialog::Input {
+                        title: format!("Password for {}", site.name),
+                        label: format!("Enter the password for {}@{}", site.user, site.host),
+                        value: String::new(),
+                        kind: InputKind::AskPassword(Box::new(site), new_tab),
+                        tab: 0,
+                    });
+                    return;
+                }
+                LogonType::Anonymous | LogonType::Agent => String::new(),
+                _ => site.load_password().unwrap_or_default(),
+            },
+        };
+        let idx = {
+            let cur = &self.tabs[self.active];
+            if new_tab || cur.state != ConnState::Disconnected || cur.site.is_some() && cur.session.is_some() {
+                let dir = cur.local.path.clone();
+                self.new_tab(dir)
+            } else {
+                self.active
+            }
+        };
+        let params = Arc::new(ConnectParams { site: site.clone(), password });
+        let handle = session::spawn((*params).clone(), self.be.clone(), self.settings.keepalive, self.settings.follow_symlinks);
+        let tab = &mut self.tabs[idx];
+        tab.site = Some(params);
+        tab.session = Some(handle);
+        tab.state = ConnState::Connecting;
+        tab.remote.clear();
+        tab.remote.path.clear();
+        tab.remote.path_edit.clear();
+        tab.remote.back.clear();
+        tab.remote.fwd.clear();
+        tab.remote.error = None;
+        tab.sync_browse = false;
+        tab.sync_base = None;
+        if !site.local_dir.trim().is_empty() && Path::new(site.local_dir.trim()).is_dir() {
+            let d = site.local_dir.trim().to_string();
+            Self::navigate_local_pane(tab, d, true);
+        }
+        self.active = idx;
+    }
+
+    fn quick_connect(&mut self) {
+        let mut host = self.quick.host.trim().to_string();
+        let mut protocol = self.quick.protocol;
+        let mut user = self.quick.user.trim().to_string();
+        let mut port: u16 = self.quick.port.trim().parse().unwrap_or(0);
+        // accept URLs like sftp://user@host:2222/path
+        let mut remote_dir = String::new();
+        for (pfx, p) in [("sftp://", Protocol::Sftp), ("ftps://", Protocol::Ftp), ("ftp://", Protocol::Ftp), ("s3://", Protocol::S3)] {
+            if let Some(rest) = host.strip_prefix(pfx) {
+                protocol = p;
+                host = rest.to_string();
+            }
+        }
+        if let Some((h, path)) = host.split_once('/') {
+            remote_dir = format!("/{path}");
+            host = h.to_string();
+        }
+        if let Some((u, h)) = host.rsplit_once('@') {
+            if user.is_empty() {
+                match u.split_once(':') {
+                    Some((name, pass)) => {
+                        user = name.to_string();
+                        if self.quick.pass.is_empty() {
+                            self.quick.pass = pass.to_string();
+                        }
+                    }
+                    None => user = u.to_string(),
+                }
+            }
+            host = h.to_string();
+        }
+        if let Some((h, p)) = host.rsplit_once(':')
+            && let Ok(p) = p.parse()
+        {
+            port = p;
+            host = h.to_string();
+        }
+        if host.is_empty() && protocol != Protocol::S3 {
+            self.notify("Enter a host name to connect", true);
+            return;
+        }
+        self.quick.protocol = protocol;
+        let implicit = self.quick.host.trim().starts_with("ftps://");
+        self.quick.host = host.clone();
+        self.quick.user = user.clone();
+        self.quick.port = if port == 0 { String::new() } else { port.to_string() };
+        let mut site = Site {
+            id: Uuid::new_v4(),
+            name: host.clone(),
+            protocol,
+            host: host.clone(),
+            port,
+            user: user.clone(),
+            logon: if user.is_empty() && protocol == Protocol::Ftp { LogonType::Anonymous } else { LogonType::Normal },
+            remote_dir,
+            ..Site::default()
+        };
+        if implicit {
+            site.encryption = FtpEncryption::Implicit;
+        }
+        if protocol == Protocol::S3 {
+            // In quick connect the host field is the endpoint (empty = AWS) and user/pass are the keys.
+            site.s3_endpoint = host.clone();
+            site.host.clear();
+            site.name = if host.is_empty() { "Amazon S3".into() } else { host.clone() };
+        }
+        self.settings.push_recent(RecentConnection { protocol, host, port, user });
+        self.save_settings();
+        let pass = self.quick.pass.clone();
+        self.connect_site(site, Some(pass), false);
+    }
+
+    fn disconnect(&mut self, idx: usize) {
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.session = None; // Drop sends Disconnect
+            tab.state = ConnState::Disconnected;
+            tab.remote.clear();
+            tab.busy = false;
+        }
+    }
+
+    fn close_tab(&mut self, idx: usize) {
+        if self.tabs.len() == 1 {
+            self.disconnect(0);
+            self.tabs[0].site = None;
+            return;
+        }
+        self.tabs.remove(idx);
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+    }
+
+    // ------------------------------------------------------------ navigation
+
+    fn load_local(pane: &mut Pane, path: &str) -> bool {
+        match local::list(path, pane.show_hidden) {
+            Ok(entries) => {
+                pane.set_entries(path.to_string(), entries, true);
+                true
+            }
+            Err(e) => {
+                pane.error = Some(format!("{e:#}"));
+                pane.path_edit = pane.path.clone();
+                false
+            }
+        }
+    }
+
+    fn navigate_local_pane(tab: &mut Tab, path: String, push: bool) -> bool {
+        let path = if path.is_empty() && !cfg!(windows) { "/".to_string() } else { path };
+        let old = tab.local.path.clone();
+        let ok = Self::load_local(&mut tab.local, &path);
+        if ok && push && old != path {
+            tab.local.back.push(old);
+            tab.local.fwd.clear();
+        }
+        ok
+    }
+
+    fn navigate_local(&mut self, idx: usize, path: String, push: bool, sync: bool) {
+        let tab = &mut self.tabs[idx];
+        if Self::navigate_local_pane(tab, path.clone(), push) && sync && tab.sync_browse {
+            if let Some((lb, rb)) = tab.sync_base.clone()
+                && let Ok(rel) = Path::new(&tab.local.path).strip_prefix(&lb)
+            {
+                let mut r = rb.clone();
+                for c in rel.components() {
+                    r = rjoin(&r, &c.as_os_str().to_string_lossy());
+                }
+                self.navigate_remote(idx, r, push, false);
+            }
+        }
+    }
+
+    fn navigate_remote(&mut self, idx: usize, path: String, push: bool, sync: bool) {
+        let tab = &mut self.tabs[idx];
+        let Some(sess) = &tab.session else { return };
+        if tab.state != ConnState::Connected {
+            return;
+        }
+        let path = if path.is_empty() { "/".to_string() } else { path };
+        if push && !tab.remote.path.is_empty() && tab.remote.path != path {
+            tab.remote.back.push(tab.remote.path.clone());
+            tab.remote.fwd.clear();
+        }
+        tab.remote.loading = true;
+        tab.remote.error = None;
+        tab.pending_remote = Some(path.clone());
+        sess.send(SessionCmd::List { path: path.clone() });
+        if sync && tab.sync_browse
+            && let Some((lb, rb)) = tab.sync_base.clone()
+        {
+            let rel = path.strip_prefix(rb.trim_end_matches('/')).map(|r| r.trim_start_matches('/').to_string());
+            if let Some(rel) = rel {
+                let mut l = PathBuf::from(&lb);
+                for part in rel.split('/').filter(|p| !p.is_empty()) {
+                    l.push(part);
+                }
+                Self::navigate_local_pane(tab, l.to_string_lossy().to_string(), push);
+            }
+        }
+    }
+
+    fn refresh_remote(&mut self, idx: usize) {
+        let tab = &mut self.tabs[idx];
+        if let Some(s) = &tab.session
+            && tab.state == ConnState::Connected
+            && !tab.remote.path.is_empty()
+        {
+            tab.remote.loading = true;
+            tab.pending_remote = Some(tab.remote.path.clone());
+            s.send(SessionCmd::List { path: tab.remote.path.clone() });
+        }
+    }
+
+    fn refresh_local(&mut self, idx: usize) {
+        let tab = &mut self.tabs[idx];
+        let p = tab.local.path.clone();
+        Self::load_local(&mut tab.local, &p);
+    }
+
+    // ------------------------------------------------------------ transfers
+
+    fn queue_download(&mut self, idx: usize, names: &[String], after: After, target_dir: Option<PathBuf>) {
+        let tab = &mut self.tabs[idx];
+        let Some(site) = tab.site.clone() else { return };
+        if tab.state != ConnState::Connected {
+            return;
+        }
+        let local_dir = match target_dir {
+            Some(d) => d,
+            None => {
+                if tab.local.path.is_empty() {
+                    self.notify("Choose a local folder first", true);
+                    return;
+                }
+                PathBuf::from(&tab.local.path)
+            }
+        };
+        let mut roots = Vec::new();
+        let mut n = 0;
+        for name in names {
+            let Some(e) = tab.remote.entry(name).cloned() else { continue };
+            let remote = rjoin(&tab.remote.path, &e.name);
+            if e.is_dir() {
+                roots.push((remote, true));
+            } else {
+                n += 1;
+                self.queue.add(NewTransfer {
+                    dir: Direction::Download,
+                    kind: Kind::File,
+                    local: local_dir.join(&e.name),
+                    remote,
+                    size: e.size,
+                    site: site.clone(),
+                    after,
+                    forced: None,
+                    remote_mtime: e.modified,
+                });
+            }
+        }
+        if !roots.is_empty() {
+            let id = self.next_tree;
+            self.next_tree += 1;
+            tab.trees.insert(id, TreeReq { local_dir, site: site.clone() });
+            if let Some(s) = &tab.session {
+                s.send(SessionCmd::Tree { id, roots });
+            }
+            self.notify("Collecting directory contents...", false);
+        } else if n > 0 {
+            self.notify(format!("Queued {n} download(s)"), false);
+        }
+    }
+
+    fn queue_upload_paths(&mut self, idx: usize, paths: &[PathBuf], remote_dir: Option<String>) {
+        let tab = &self.tabs[idx];
+        let Some(site) = tab.site.clone() else {
+            self.notify("Connect to a server first", true);
+            return;
+        };
+        if tab.state != ConnState::Connected {
+            self.notify("Not connected", true);
+            return;
+        }
+        let remote_dir = remote_dir.unwrap_or_else(|| tab.remote.path.clone());
+        if remote_dir.is_empty() {
+            return;
+        }
+        let show_hidden = self.settings.show_hidden_local;
+        let mut count = 0;
+        for p in paths {
+            let Ok(meta) = std::fs::metadata(p) else { continue };
+            if meta.is_dir() {
+                for item in local::walk(p, show_hidden) {
+                    let remote = rjoin(&remote_dir, &item.rel);
+                    self.queue.add(NewTransfer {
+                        dir: Direction::Upload,
+                        kind: if item.is_dir { Kind::Mkdir } else { Kind::File },
+                        local: item.path,
+                        remote,
+                        size: item.size,
+                        site: site.clone(),
+                        after: After::Nothing,
+                        forced: None,
+                        remote_mtime: None,
+                    });
+                    count += usize::from(!item.is_dir);
+                }
+            } else {
+                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                self.queue.add(NewTransfer {
+                    dir: Direction::Upload,
+                    kind: Kind::File,
+                    local: p.clone(),
+                    remote: rjoin(&remote_dir, &name),
+                    size: meta.len(),
+                    site: site.clone(),
+                    after: After::Nothing,
+                    forced: None,
+                    remote_mtime: None,
+                });
+                count += 1;
+            }
+        }
+        self.notify(format!("Queued {count} upload(s)"), false);
+    }
+
+    fn queue_upload(&mut self, idx: usize, names: &[String]) {
+        let tab = &self.tabs[idx];
+        if tab.local.path.is_empty() {
+            return;
+        }
+        let paths: Vec<PathBuf> = names.iter().map(|n| Path::new(&tab.local.path).join(n)).collect();
+        self.queue_upload_paths(idx, &paths, None);
+    }
+
+    fn edit_remote(&mut self, idx: usize, name: &str) {
+        let dir = self.temp_root.join(Uuid::new_v4().to_string());
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.notify(format!("Cannot create temp folder: {e}"), true);
+            return;
+        }
+        self.queue_download(idx, &[name.to_string()], After::Edit, Some(dir));
+    }
+
+    fn open_local_file(&self, path: &Path) {
+        let editor = self.settings.external_editor.trim();
+        let r = if editor.is_empty() {
+            open::that_detached(path).map_err(|e| e.to_string())
+        } else {
+            std::process::Command::new(editor).arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+        };
+        if let Err(e) = r {
+            self.be.log(LogLevel::Error, "SWftp", format!("Could not open {}: {e}", path.display()));
+        }
+    }
+
+    fn process_completed(&mut self) {
+        let done = self.queue.poll(self.settings.retries);
+        let now = Instant::now();
+        for c in done {
+            if !c.ok {
+                continue;
+            }
+            match c.dir {
+                Direction::Upload => {
+                    let parent = rparent(&c.remote);
+                    for t in self.tabs.iter_mut() {
+                        if t.site.as_ref().is_some_and(|s| s.site.id == c.site.site.id) && t.remote.path == parent {
+                            t.refresh_remote_at.get_or_insert(now + std::time::Duration::from_millis(600));
+                        }
+                    }
+                    // an edited file was re-uploaded: remember new mtime
+                }
+                Direction::Download => {
+                    if c.after == After::Edit {
+                        self.open_local_file(&c.local);
+                        let mtime = std::fs::metadata(&c.local).and_then(|m| m.modified()).ok();
+                        self.edits.push(EditedFile { local: c.local.clone(), remote: c.remote.clone(), site: c.site.clone(), mtime, prompting: false });
+                        continue;
+                    }
+                    let parent = c.local.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                    for t in self.tabs.iter_mut() {
+                        if Path::new(&t.local.path) == Path::new(&parent) {
+                            t.refresh_local_at.get_or_insert(now + std::time::Duration::from_millis(400));
+                        }
+                    }
+                }
+            }
+        }
+        // debounced refreshes
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].refresh_remote_at.is_some_and(|t| t <= now) {
+                self.tabs[i].refresh_remote_at = None;
+                self.refresh_remote(i);
+            }
+            if self.tabs[i].refresh_local_at.is_some_and(|t| t <= now) {
+                self.tabs[i].refresh_local_at = None;
+                self.refresh_local(i);
+            }
+        }
+        // watch edited files
+        if self.last_edit_check.elapsed().as_millis() > 1500 {
+            self.last_edit_check = Instant::now();
+            if self.dialog.is_none() {
+                for (i, e) in self.edits.iter_mut().enumerate() {
+                    if e.prompting {
+                        continue;
+                    }
+                    let m = std::fs::metadata(&e.local).and_then(|m| m.modified()).ok();
+                    if m.is_some() && m != e.mtime {
+                        e.prompting = true;
+                        e.mtime = m;
+                        self.dialog = Some(Dialog::EditChanged { idx: i });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ session events
+
+    fn process_sessions(&mut self) {
+        for idx in 0..self.tabs.len() {
+            let mut events = Vec::new();
+            if let Some(s) = &self.tabs[idx].session {
+                while let Ok(ev) = s.rx.try_recv() {
+                    events.push(ev);
+                }
+            }
+            for ev in events {
+                self.handle_event(idx, ev);
+            }
+        }
+    }
+
+    fn handle_event(&mut self, idx: usize, ev: SessionEvent) {
+        match ev {
+            SessionEvent::Connected { home, caps } => {
+                let tab = &mut self.tabs[idx];
+                tab.state = ConnState::Connected;
+                tab.caps = caps;
+                tab.home = home.clone();
+                let sync = tab.site.as_ref().is_some_and(|s| s.site.sync_browsing);
+                self.navigate_remote(idx, home.clone(), false, false);
+                let tab = &mut self.tabs[idx];
+                if sync {
+                    tab.sync_browse = true;
+                    tab.sync_base = Some((tab.local.path.clone(), home));
+                }
+                let label = tab.title();
+                self.notify(format!("Connected to {label}"), false);
+            }
+            SessionEvent::Listing { path, entries } => {
+                let tab = &mut self.tabs[idx];
+                if tab.pending_remote.as_deref() == Some(path.as_str()) || tab.remote.path == path {
+                    tab.pending_remote = None;
+                    tab.remote.set_entries(path, entries, true);
+                } else {
+                    let hidden = tab.remote.show_hidden;
+                    tab.remote.tree.loaded(&path, &entries, hidden);
+                }
+                // Automation aid: SWFTP_AUTODOWNLOAD=name1,name2 downloads entries of the first
+                // listing exactly as a double-click / "Download" would.
+                if let Some(names) = self.auto_download.take() {
+                    let names: Vec<String> = names.split(',').map(|s| s.trim().to_string()).collect();
+                    for n in &names {
+                        self.tabs[idx].remote.select_only(n);
+                    }
+                    self.remote_action(idx, PaneAction::Transfer(names));
+                }
+            }
+            SessionEvent::ListFailed { path, error } => {
+                let tab = &mut self.tabs[idx];
+                if tab.pending_remote.as_deref() != Some(path.as_str()) && tab.remote.tree.has_request(&path) {
+                    // a folder-tree request: just show that folder as empty
+                    tab.remote.tree.failed(&path);
+                    return;
+                }
+                tab.remote.loading = false;
+                tab.remote.tree.failed(&path);
+                if tab.pending_remote.as_deref() == Some(path.as_str()) {
+                    tab.pending_remote = None;
+                    if tab.remote.back.last() == Some(&tab.remote.path) {
+                        tab.remote.back.pop();
+                    }
+                    tab.remote.path_edit = tab.remote.path.clone();
+                }
+                tab.remote.error = Some(error);
+            }
+            SessionEvent::Error(e) => self.notify(e, true),
+            SessionEvent::Changed { dir } => {
+                self.tabs[idx].remote.tree.invalidate(&dir);
+                if self.tabs[idx].remote.path == dir {
+                    self.refresh_remote(idx);
+                }
+            }
+            SessionEvent::Busy(b) => self.tabs[idx].busy = b,
+            SessionEvent::Tree { id, items } => {
+                let Some(req) = self.tabs[idx].trees.remove(&id) else { return };
+                let mut files = 0;
+                for it in items {
+                    let mut local = req.local_dir.clone();
+                    for part in it.rel.split('/').filter(|p| !p.is_empty()) {
+                        local.push(part);
+                    }
+                    self.queue.add(NewTransfer {
+                        dir: Direction::Download,
+                        kind: if it.is_dir { Kind::Mkdir } else { Kind::File },
+                        local,
+                        remote: it.remote,
+                        size: it.size,
+                        site: req.site.clone(),
+                        after: After::Nothing,
+                        forced: None,
+                        remote_mtime: it.modified,
+                    });
+                    files += usize::from(!it.is_dir);
+                }
+                self.notify(format!("Queued {files} download(s)"), false);
+            }
+            SessionEvent::Found { items, done } => {
+                if let Some(s) = &mut self.search
+                    && s.tab == self.tabs[idx].id
+                {
+                    s.results.extend(items);
+                    if done {
+                        s.running = false;
+                    }
+                }
+            }
+            SessionEvent::RawReply(r) => self.notify(r, false),
+            SessionEvent::Disconnected(err) => {
+                let tab = &mut self.tabs[idx];
+                let was_connecting = tab.state == ConnState::Connecting;
+                tab.state = ConnState::Disconnected;
+                tab.session = None;
+                tab.busy = false;
+                tab.remote.loading = false;
+                if let Some(e) = err {
+                    tab.remote.error = Some(e.clone());
+                    if was_connecting {
+                        self.dialog = Some(Dialog::Message { title: "Connection failed".into(), text: e });
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ pane actions
+
+    fn handle_pane_actions(&mut self, idx: usize, side: Side, actions: Vec<PaneAction>) {
+        for a in actions {
+            match side {
+                Side::Local => self.local_action(idx, a),
+                Side::Remote => self.remote_action(idx, a),
+            }
+        }
+    }
+
+    fn local_action(&mut self, idx: usize, a: PaneAction) {
+        let tab_id = self.tabs[idx].id;
+        let cur = self.tabs[idx].local.path.clone();
+        match a {
+            PaneAction::Focus => self.tabs[idx].focus = Side::Local,
+            PaneAction::Navigate(p) => self.navigate_local(idx, p, true, true),
+            PaneAction::Up => {
+                if let Some(p) = local::parent(&cur) {
+                    let child = Path::new(&cur).file_name().map(|n| n.to_string_lossy().to_string());
+                    self.navigate_local(idx, p, true, true);
+                    if let Some(c) = child {
+                        self.tabs[idx].local.select_only(&c);
+                    }
+                }
+            }
+            PaneAction::Back => {
+                if let Some(p) = self.tabs[idx].local.back.pop() {
+                    self.tabs[idx].local.fwd.push(cur);
+                    self.navigate_local(idx, p, false, true);
+                }
+            }
+            PaneAction::Forward => {
+                if let Some(p) = self.tabs[idx].local.fwd.pop() {
+                    self.tabs[idx].local.back.push(cur);
+                    self.navigate_local(idx, p, false, true);
+                }
+            }
+            PaneAction::Refresh => self.refresh_local(idx),
+            PaneAction::Home => self.navigate_local(idx, local::home_dir(), true, true),
+            PaneAction::Activate(name) => {
+                let Some(e) = self.tabs[idx].local.entry(&name).cloned() else { return };
+                if e.is_dir() {
+                    self.navigate_local(idx, local::join(&cur, &name), true, true);
+                } else if self.tabs[idx].state == ConnState::Connected {
+                    self.queue_upload(idx, &[name]);
+                } else {
+                    self.open_local_file(&Path::new(&cur).join(&name));
+                }
+            }
+            PaneAction::Transfer(names) => self.queue_upload(idx, &names),
+            PaneAction::Edit(name) | PaneAction::OpenDefault(name) => self.open_local_file(&Path::new(&cur).join(name)),
+            PaneAction::Reveal(name) => local::reveal(&Path::new(&cur).join(name)),
+            PaneAction::Rename(name) => {
+                self.dialog = Some(Dialog::Input {
+                    title: "Rename".into(),
+                    label: format!("New name for \"{name}\":"),
+                    value: name.clone(),
+                    kind: InputKind::RenameLocal(name),
+                    tab: tab_id,
+                })
+            }
+            PaneAction::Delete(names) => {
+                let items: Vec<(String, bool)> = names
+                    .iter()
+                    .filter_map(|n| self.tabs[idx].local.entry(n).map(|e| (local::join(&cur, n), e.is_dir())))
+                    .collect();
+                if items.is_empty() {
+                    return;
+                }
+                if self.settings.confirm_delete {
+                    self.dialog = Some(Dialog::ConfirmDelete { tab: tab_id, side: Side::Local, items });
+                } else {
+                    self.delete_local(idx, items);
+                }
+            }
+            PaneAction::Mkdir => {
+                self.dialog = Some(Dialog::Input {
+                    title: "Create directory".into(),
+                    label: format!("Name of the new directory in {cur}:"),
+                    value: "New folder".into(),
+                    kind: InputKind::MkdirLocal,
+                    tab: tab_id,
+                })
+            }
+            PaneAction::NewFile => {
+                self.dialog = Some(Dialog::Input {
+                    title: "Create new file".into(),
+                    label: "File name:".into(),
+                    value: "new file.txt".into(),
+                    kind: InputKind::NewFileLocal,
+                    tab: tab_id,
+                })
+            }
+            PaneAction::Chmod(_) | PaneAction::Search => {}
+            PaneAction::CopyPath(names) => {
+                let text = names.iter().map(|n| local::join(&cur, n)).collect::<Vec<_>>().join("\n");
+                self.be.ctx.copy_text(text);
+            }
+            PaneAction::Dropped(p) => {
+                // remote -> local: download into current local dir
+                if p.tab == tab_id && p.from == Side::Remote {
+                    self.queue_download(idx, &p.names, After::Nothing, None);
+                }
+            }
+            PaneAction::OsDropped(paths) => {
+                // copy files dropped from the OS into the current local folder
+                for src in paths {
+                    if let Some(name) = src.file_name() {
+                        let dst = local::unique_path(&Path::new(&cur).join(name));
+                        if src.is_file()
+                            && let Err(e) = std::fs::copy(&src, &dst)
+                        {
+                            self.notify(format!("Copy failed: {e}"), true);
+                        }
+                    }
+                }
+                self.refresh_local(idx);
+            }
+            PaneAction::AddBookmark => self.add_bookmark(idx),
+            PaneAction::TreeLoad(_) => {}
+            PaneAction::DroppedInto(dir, p) => {
+                if p.tab != tab_id {
+                    return;
+                }
+                match p.from {
+                    Side::Remote => self.queue_download(idx, &p.names, After::Nothing, Some(PathBuf::from(dir))),
+                    Side::Local => self.move_local(idx, &p.names, &dir),
+                }
+            }
+        }
+    }
+
+    /// Move items of the current local folder into `dir` (drag and drop onto the folder tree).
+    fn move_local(&mut self, idx: usize, names: &[String], dir: &str) {
+        let cur = self.tabs[idx].local.path.clone();
+        if dir.is_empty() || dir == cur {
+            return;
+        }
+        let mut moved = 0;
+        for name in names {
+            let src = Path::new(&cur).join(name);
+            let dst = Path::new(dir).join(name);
+            if Path::new(dir).starts_with(&src) {
+                self.notify(format!("Cannot move \"{name}\" into itself"), true);
+                continue;
+            }
+            if dst.exists() {
+                self.notify(format!("\"{name}\" already exists in {dir}"), true);
+                continue;
+            }
+            match std::fs::rename(&src, &dst) {
+                Ok(()) => moved += 1,
+                Err(e) => self.notify(format!("Moving \"{name}\" failed: {e}"), true),
+            }
+        }
+        if moved > 0 {
+            self.notify(format!("Moved {moved} item(s) to {dir}"), false);
+        }
+        self.tabs[idx].local.tree.invalidate(dir);
+        self.refresh_local(idx);
+    }
+
+    fn remote_action(&mut self, idx: usize, a: PaneAction) {
+        let tab_id = self.tabs[idx].id;
+        let cur = self.tabs[idx].remote.path.clone();
+        let connected = self.tabs[idx].state == ConnState::Connected;
+        match a {
+            PaneAction::Focus => self.tabs[idx].focus = Side::Remote,
+            PaneAction::Navigate(p) => self.navigate_remote(idx, p, true, true),
+            PaneAction::Up => {
+                if cur != "/" && !cur.is_empty() {
+                    self.navigate_remote(idx, rparent(&cur), true, true);
+                }
+            }
+            PaneAction::Back => {
+                if let Some(p) = self.tabs[idx].remote.back.pop() {
+                    self.tabs[idx].remote.fwd.push(cur);
+                    self.navigate_remote(idx, p, false, true);
+                }
+            }
+            PaneAction::Forward => {
+                if let Some(p) = self.tabs[idx].remote.fwd.pop() {
+                    self.tabs[idx].remote.back.push(cur);
+                    self.navigate_remote(idx, p, false, true);
+                }
+            }
+            PaneAction::Refresh => self.refresh_remote(idx),
+            PaneAction::Home => {
+                let h = self.tabs[idx].home.clone();
+                self.navigate_remote(idx, h, true, true);
+            }
+            PaneAction::Activate(name) => {
+                let Some(e) = self.tabs[idx].remote.entry(&name).cloned() else { return };
+                if e.is_dir() {
+                    self.navigate_remote(idx, rjoin(&cur, &name), true, true);
+                } else {
+                    self.queue_download(idx, &[name], After::Nothing, None);
+                }
+            }
+            PaneAction::Transfer(names) => self.queue_download(idx, &names, After::Nothing, None),
+            PaneAction::Edit(name) | PaneAction::OpenDefault(name) => self.edit_remote(idx, &name),
+            PaneAction::Reveal(_) => {}
+            PaneAction::Rename(name) => {
+                let is_dir = self.tabs[idx].remote.entry(&name).is_some_and(|e| e.is_dir());
+                self.dialog = Some(Dialog::Input {
+                    title: "Rename".into(),
+                    label: format!("New name for \"{name}\" (may include a path to move it):"),
+                    value: name.clone(),
+                    kind: InputKind::RenameRemote { old: name, is_dir },
+                    tab: tab_id,
+                })
+            }
+            PaneAction::Delete(names) => {
+                let items: Vec<(String, bool)> = names
+                    .iter()
+                    .filter_map(|n| self.tabs[idx].remote.entry(n).map(|e| (rjoin(&cur, n), e.is_dir() && !e.is_link())))
+                    .collect();
+                if items.is_empty() || !connected {
+                    return;
+                }
+                if self.settings.confirm_delete {
+                    self.dialog = Some(Dialog::ConfirmDelete { tab: tab_id, side: Side::Remote, items });
+                } else if let Some(s) = &self.tabs[idx].session {
+                    s.send(SessionCmd::Delete { items });
+                }
+            }
+            PaneAction::Mkdir if connected => {
+                self.dialog = Some(Dialog::Input {
+                    title: "Create directory".into(),
+                    label: format!("Name of the new directory in {cur}:"),
+                    value: "New directory".into(),
+                    kind: InputKind::MkdirRemote,
+                    tab: tab_id,
+                })
+            }
+            PaneAction::NewFile if connected => {
+                self.dialog = Some(Dialog::Input {
+                    title: "Create new file".into(),
+                    label: "File name:".into(),
+                    value: "new file.txt".into(),
+                    kind: InputKind::NewFileRemote,
+                    tab: tab_id,
+                })
+            }
+            PaneAction::Mkdir | PaneAction::NewFile => {}
+            PaneAction::Chmod(names) => {
+                let items: Vec<(String, bool)> = names
+                    .iter()
+                    .filter_map(|n| self.tabs[idx].remote.entry(n).map(|e| (rjoin(&cur, n), e.is_dir())))
+                    .collect();
+                let first_mode = names
+                    .first()
+                    .and_then(|n| self.tabs[idx].remote.entry(n))
+                    .and_then(|e| e.perms.as_deref().and_then(string_to_mode))
+                    .unwrap_or(0o644);
+                let mut bits = [false; 9];
+                for (i, b) in bits.iter_mut().enumerate() {
+                    *b = first_mode & (1 << (8 - i)) != 0;
+                }
+                self.dialog = Some(Dialog::Chmod {
+                    tab: tab_id,
+                    items,
+                    bits,
+                    numeric: format!("{first_mode:03o}"),
+                    recursive: false,
+                    apply: ChmodApply::All,
+                });
+            }
+            PaneAction::CopyPath(names) => {
+                let site = self.tabs[idx].site.clone();
+                let text = names
+                    .iter()
+                    .map(|n| {
+                        let p = rjoin(&cur, n);
+                        match &site {
+                            Some(s) if s.site.protocol != Protocol::S3 => {
+                                format!("{}://{}{}{}", s.site.protocol.short(), if s.site.user.is_empty() { String::new() } else { format!("{}@", s.site.user) }, s.site.host, p)
+                            }
+                            Some(_) => format!("s3:/{p}"),
+                            None => p,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.be.ctx.copy_text(text);
+            }
+            PaneAction::Dropped(p) => {
+                if p.tab == tab_id && p.from == Side::Local {
+                    self.queue_upload(idx, &p.names);
+                }
+            }
+            PaneAction::OsDropped(paths) => self.queue_upload_paths(idx, &paths, None),
+            PaneAction::AddBookmark => self.add_bookmark(idx),
+            PaneAction::Search => {
+                self.search = Some(SearchState { tab: tab_id, root: cur, pattern: "*".into(), results: Vec::new(), running: false, selected: None })
+            }
+            PaneAction::TreeLoad(path) => {
+                if connected && let Some(s) = &self.tabs[idx].session {
+                    s.send(SessionCmd::List { path });
+                } else {
+                    self.tabs[idx].remote.tree.failed(&path);
+                }
+            }
+            PaneAction::DroppedInto(dir, p) => {
+                if p.tab != tab_id || !connected {
+                    return;
+                }
+                match p.from {
+                    Side::Local => {
+                        let lcur = self.tabs[idx].local.path.clone();
+                        if lcur.is_empty() {
+                            return;
+                        }
+                        let paths: Vec<PathBuf> = p.names.iter().map(|n| Path::new(&lcur).join(n)).collect();
+                        self.queue_upload_paths(idx, &paths, Some(dir));
+                    }
+                    Side::Remote => {
+                        // move within the server
+                        let Some(s) = &self.tabs[idx].session else { return };
+                        for name in &p.names {
+                            let from = rjoin(&cur, name);
+                            let to = rjoin(&dir, name);
+                            if dir == from || dir.starts_with(&format!("{from}/")) {
+                                continue;
+                            }
+                            let is_dir = self.tabs[idx].remote.entry(name).is_some_and(|e| e.is_dir());
+                            s.send(SessionCmd::Rename { from, to, is_dir });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn add_bookmark(&mut self, idx: usize) {
+        let tab_id = self.tabs[idx].id;
+        let name = rname(&self.tabs[idx].remote.path).to_string();
+        self.dialog = Some(Dialog::Input {
+            title: "Add bookmark".into(),
+            label: "Bookmark name:".into(),
+            value: if name.is_empty() { "Bookmark".into() } else { name },
+            kind: InputKind::Bookmark,
+            tab: tab_id,
+        });
+    }
+
+    fn delete_local(&mut self, idx: usize, items: Vec<(String, bool)>) {
+        for (p, _) in items {
+            if let Err(e) = local::delete(Path::new(&p), self.settings.delete_to_trash) {
+                self.notify(format!("Delete failed: {e:#}"), true);
+            }
+        }
+        self.refresh_local(idx);
+    }
+
+    // ------------------------------------------------------------ UI: top area
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button(format!("{}  Site Manager...    Ctrl+S", ic::HARD_DRIVES)).clicked() {
+                    self.open_site_manager();
+                    ui.close();
+                }
+                if ui.button(format!("{}  New tab    Ctrl+T", ic::PLUS)).clicked() {
+                    let dir = self.tabs[self.active].local.path.clone();
+                    self.new_tab(dir);
+                    ui.close();
+                }
+                if ui.button(format!("{}  Close tab    Ctrl+W", ic::X)).clicked() {
+                    self.close_tab(self.active);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(format!("{}  Import FileZilla sites...", ic::DOWNLOAD_SIMPLE)).clicked() {
+                    ui.close();
+                    self.import_filezilla();
+                }
+                if ui.button(format!("{}  Export sites...", ic::UPLOAD_SIMPLE)).clicked() {
+                    ui.close();
+                    self.export_sites();
+                }
+                ui.separator();
+                if ui.button(format!("{}  Exit", ic::SIGN_OUT)).clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button("Edit", |ui| {
+                if ui.button(format!("{}  Settings...", ic::GEAR)).clicked() {
+                    self.settings_draft = Some(self.settings.clone());
+                    ui.close();
+                }
+                if ui.button(format!("{}  Clear private data (trusted keys)", ic::BROOM)).clicked() {
+                    *self.be.trust.lock() = Default::default();
+                    let _ = self.be.trust.lock().save();
+                    self.notify("Trusted host keys and certificates cleared", false);
+                    ui.close();
+                }
+            });
+            ui.menu_button("View", |ui| {
+                let tab = &mut self.tabs[self.active];
+                if ui.checkbox(&mut tab.compare, "Directory comparison").clicked() {
+                    ui.close();
+                }
+                let mut sb = tab.sync_browse;
+                if ui.checkbox(&mut sb, "Synchronized browsing").clicked() {
+                    tab.sync_browse = sb;
+                    tab.sync_base = if sb { Some((tab.local.path.clone(), tab.remote.path.clone())) } else { None };
+                    ui.close();
+                }
+                ui.separator();
+                if ui.checkbox(&mut self.settings.show_tree, "Directory trees").changed() {
+                    self.save_settings();
+                }
+                ui.checkbox(&mut self.settings.show_queue, "Transfer queue / log panel");
+                ui.separator();
+                ui.label("Theme");
+                let mut changed = false;
+                changed |= ui.radio_value(&mut self.settings.theme, ThemeChoice::Dark, "Dark").changed();
+                changed |= ui.radio_value(&mut self.settings.theme, ThemeChoice::Light, "Light").changed();
+                changed |= ui.radio_value(&mut self.settings.theme, ThemeChoice::System, "Follow system").changed();
+                if changed {
+                    self.save_settings();
+                }
+            });
+            ui.menu_button("Transfer", |ui| {
+                let label = if self.queue.paused { format!("{}  Process queue", ic::PLAY) } else { format!("{}  Pause queue", ic::PAUSE) };
+                if ui.button(label).clicked() {
+                    self.queue.paused = !self.queue.paused;
+                    ui.close();
+                }
+                if ui.button(format!("{}  Cancel all transfers", ic::X)).clicked() {
+                    self.queue.cancel_all();
+                    ui.close();
+                }
+                if ui.button(format!("{}  Retry failed transfers", ic::ARROW_COUNTER_CLOCKWISE)).clicked() {
+                    self.queue.retry_failed();
+                    ui.close();
+                }
+                ui.separator();
+                if ui.checkbox(&mut self.settings.speed_limit_enabled, "Speed limits enabled").changed() {
+                    self.apply_limits();
+                    self.save_settings();
+                }
+                ui.menu_button("Default overwrite action (downloads)", |ui| {
+                    for a in OverwriteAction::ALL {
+                        if ui.radio_value(&mut self.settings.default_overwrite_download, a, a.label()).clicked() {
+                            self.save_settings();
+                            ui.close();
+                        }
+                    }
+                });
+                ui.menu_button("Default overwrite action (uploads)", |ui| {
+                    for a in OverwriteAction::ALL {
+                        if ui.radio_value(&mut self.settings.default_overwrite_upload, a, a.label()).clicked() {
+                            self.save_settings();
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            ui.menu_button("Server", |ui| {
+                let idx = self.active;
+                let connected = self.tabs[idx].state == ConnState::Connected;
+                if ui.add_enabled(self.tabs[idx].site.is_some(), egui::Button::new(format!("{}  Reconnect", ic::PLUGS_CONNECTED))).clicked() {
+                    if let Some(p) = self.tabs[idx].site.clone() {
+                        self.disconnect(idx);
+                        self.tabs[idx].site = None;
+                        self.connect_site(p.site.clone(), Some(p.password.clone()), false);
+                    }
+                    ui.close();
+                }
+                if ui.add_enabled(self.tabs[idx].session.is_some(), egui::Button::new(format!("{}  Disconnect", ic::PLUGS))).clicked() {
+                    self.disconnect(idx);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.add_enabled(connected && self.tabs[idx].caps.raw_commands, egui::Button::new(format!("{}  Enter custom command...", ic::TERMINAL))).clicked() {
+                    self.dialog = Some(Dialog::Input {
+                        title: "Enter custom command".into(),
+                        label: "Raw FTP command (e.g. SITE HELP):".into(),
+                        value: String::new(),
+                        kind: InputKind::RawCommand,
+                        tab: self.tabs[idx].id,
+                    });
+                    ui.close();
+                }
+                if ui.add_enabled(connected, egui::Button::new(format!("{}  Search remote files...", ic::MAGNIFYING_GLASS))).clicked() {
+                    let cur = self.tabs[idx].remote.path.clone();
+                    self.search = Some(SearchState { tab: self.tabs[idx].id, root: cur, pattern: "*".into(), results: Vec::new(), running: false, selected: None });
+                    ui.close();
+                }
+            });
+            ui.menu_button("Bookmarks", |ui| {
+                let idx = self.active;
+                if ui.button(format!("{}  Add bookmark...", ic::BOOKMARK_SIMPLE)).clicked() {
+                    self.add_bookmark(idx);
+                    ui.close();
+                }
+                let site_id = self.tabs[idx].site.as_ref().map(|s| s.site.id);
+                let marks: Vec<Bookmark> = site_id.and_then(|id| self.sites.get(id)).map(|s| s.bookmarks.clone()).unwrap_or_default();
+                if !marks.is_empty() {
+                    ui.separator();
+                }
+                for b in marks {
+                    if ui.button(format!("{}  {}", ic::BOOKMARK_SIMPLE, b.name)).clicked() {
+                        if !b.local.is_empty() {
+                            self.navigate_local(idx, b.local.clone(), true, false);
+                        }
+                        if !b.remote.is_empty() {
+                            self.navigate_remote(idx, b.remote.clone(), true, false);
+                        }
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button("Help", |ui| {
+                if ui.button(format!("{}  About SWftp", ic::INFO)).clicked() {
+                    self.dialog = Some(Dialog::About);
+                    ui.close();
+                }
+                if ui.button(format!("{}  Open configuration folder", ic::FOLDER_OPEN)).clicked() {
+                    let _ = std::fs::create_dir_all(crate::config::config_dir());
+                    let _ = open::that_detached(crate::config::config_dir());
+                    ui.close();
+                }
+            });
+        });
+    }
+
+    fn open_site_manager(&mut self) {
+        let current = self.tabs[self.active].site.as_ref().map(|s| s.site.id);
+        self.site_manager = Some(SiteManager::new(&self.sites, current));
+    }
+
+    fn import_filezilla(&mut self) {
+        let default = crate::config::filezilla_sitemanager_path().filter(|p| p.exists());
+        let path = match default {
+            Some(p) => Some(p),
+            None => rfd::FileDialog::new().add_filter("FileZilla site manager", &["xml"]).set_title("Select FileZilla sitemanager.xml").pick_file(),
+        };
+        let Some(path) = path else { return };
+        match crate::config::import_filezilla(&path) {
+            Ok(sites) => {
+                let n = sites.len();
+                for mut s in sites {
+                    if let Some(p) = s.fallback_password.take() {
+                        s.store_password(&p);
+                    }
+                    s.folder = if s.folder.is_empty() { "FileZilla".into() } else { format!("FileZilla/{}", s.folder) };
+                    self.sites.sites.push(s);
+                }
+                let _ = self.sites.save();
+                self.dialog = Some(Dialog::Message { title: "Import complete".into(), text: format!("Imported {n} site(s) from\n{}", path.display()) });
+            }
+            Err(e) => self.dialog = Some(Dialog::Message { title: "Import failed".into(), text: format!("{e:#}") }),
+        }
+    }
+
+    fn export_sites(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).set_file_name("swftp-sites.json").save_file() else { return };
+        // passwords stay in the OS keyring and are not exported
+        let mut store = self.sites.clone();
+        for s in &mut store.sites {
+            s.fallback_password = None;
+        }
+        match serde_json::to_string_pretty(&store).map_err(anyhow::Error::from).and_then(|s| std::fs::write(&path, s).map_err(Into::into)) {
+            Ok(()) => self.notify(format!("Exported {} sites (without passwords)", store.sites.len()), false),
+            Err(e) => self.notify(format!("Export failed: {e}"), true),
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            // site manager button + dropdown
+            if ui
+                .add(egui::Button::new(RichText::new(format!("{}  Sites", ic::HARD_DRIVES)).strong()).fill(theme::ACCENT.gamma_multiply(0.85)))
+                .on_hover_text("Open the Site Manager (Ctrl+S)")
+                .clicked()
+            {
+                self.open_site_manager();
+            }
+            let mut to_connect = None;
+            ui.menu_button(ic::CARET_DOWN, |ui| {
+                ui.set_min_width(240.0);
+                if self.sites.sites.is_empty() {
+                    ui.weak("No saved sites yet");
+                }
+                let mut sites = self.sites.sites.clone();
+                sites.sort_by_key(|s| (s.folder.to_lowercase(), s.name.to_lowercase()));
+                let mut last_folder = None;
+                for s in sites {
+                    if last_folder.as_ref() != Some(&s.folder) && !s.folder.is_empty() {
+                        ui.label(RichText::new(format!("{}  {}", ic::FOLDER, s.folder)).weak());
+                    }
+                    last_folder = Some(s.folder.clone());
+                    if ui.button(format!("{}  {}", protocol_icon(s.protocol), s.name)).clicked() {
+                        to_connect = Some(s);
+                        ui.close();
+                    }
+                }
+            });
+            if let Some(s) = to_connect {
+                self.connect_site(s, None, false);
+            }
+            ui.separator();
+
+            egui::ComboBox::from_id_salt("qc-proto")
+                .width(70.0)
+                .selected_text(self.quick.protocol.short().to_uppercase())
+                .show_ui(ui, |ui| {
+                    for p in Protocol::ALL {
+                        ui.selectable_value(&mut self.quick.protocol, p, p.label());
+                    }
+                });
+            let host_hint = if self.quick.protocol == Protocol::S3 { "Endpoint (empty = AWS)" } else { "Host" };
+            let user_hint = if self.quick.protocol == Protocol::S3 { "Access key" } else { "Username" };
+            let pass_hint = if self.quick.protocol == Protocol::S3 { "Secret key" } else { "Password" };
+            let mut enter = false;
+            let r = ui.add(egui::TextEdit::singleline(&mut self.quick.host).hint_text(host_hint).desired_width(170.0));
+            enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.quick.user).hint_text(user_hint).desired_width(110.0));
+            enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.quick.pass).hint_text(pass_hint).password(true).desired_width(110.0));
+            enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.quick.port).hint_text("Port").desired_width(46.0));
+            enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.add(egui::Button::new(format!("{}  Quickconnect", ic::LIGHTNING))).clicked() || enter {
+                self.quick_connect();
+            }
+            let mut pick = None;
+            ui.menu_button(ic::CLOCK_COUNTER_CLOCKWISE, |ui| {
+                if self.settings.recent.is_empty() {
+                    ui.weak("No recent connections");
+                }
+                for r in &self.settings.recent {
+                    let label = format!(
+                        "{}://{}{}{}",
+                        r.protocol.short(),
+                        if r.user.is_empty() { String::new() } else { format!("{}@", r.user) },
+                        r.host,
+                        if r.port == 0 { String::new() } else { format!(":{}", r.port) }
+                    );
+                    if ui.button(label).clicked() {
+                        pick = Some(r.clone());
+                        ui.close();
+                    }
+                }
+                if !self.settings.recent.is_empty() {
+                    ui.separator();
+                    if ui.button("Clear history").clicked() {
+                        self.settings.recent.clear();
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Recent connections");
+            if let Some(r) = pick {
+                self.quick.protocol = r.protocol;
+                self.quick.host = r.host;
+                self.quick.user = r.user;
+                self.quick.port = if r.port == 0 { String::new() } else { r.port.to_string() };
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let dark = ui.visuals().dark_mode;
+                if theme::icon_button(ui, if dark { ic::SUN } else { ic::MOON }, "Toggle light/dark theme").clicked() {
+                    self.settings.theme = if dark { ThemeChoice::Light } else { ThemeChoice::Dark };
+                    self.save_settings();
+                }
+                if theme::icon_button(ui, ic::GEAR, "Settings").clicked() {
+                    self.settings_draft = Some(self.settings.clone());
+                }
+                let normal = ui.visuals().text_color();
+                let sel = |b: bool| if b { theme::ACCENT } else { normal };
+                if ui
+                    .add(egui::Button::new(RichText::new(ic::TREE_STRUCTURE).size(16.0).color(sel(self.settings.show_tree))).frame(false))
+                    .on_hover_text("Show directory trees")
+                    .clicked()
+                {
+                    self.settings.show_tree = !self.settings.show_tree;
+                    self.save_settings();
+                }
+                let tab = &mut self.tabs[self.active];
+                if ui
+                    .add(egui::Button::new(RichText::new(ic::GIT_DIFF).size(16.0).color(sel(tab.compare))).frame(false))
+                    .on_hover_text("Directory comparison (highlights differences)")
+                    .clicked()
+                {
+                    tab.compare = !tab.compare;
+                }
+                if ui
+                    .add(egui::Button::new(RichText::new(ic::ARROWS_LEFT_RIGHT).size(16.0).color(sel(tab.sync_browse))).frame(false))
+                    .on_hover_text("Synchronized browsing")
+                    .clicked()
+                {
+                    tab.sync_browse = !tab.sync_browse;
+                    tab.sync_base = if tab.sync_browse { Some((tab.local.path.clone(), tab.remote.path.clone())) } else { None };
+                }
+                let paused = self.queue.paused;
+                if ui
+                    .add(egui::Button::new(RichText::new(if paused { ic::PLAY } else { ic::PAUSE }).size(16.0).color(sel(paused))).frame(false))
+                    .on_hover_text(if paused { "Resume queue processing" } else { "Pause queue processing" })
+                    .clicked()
+                {
+                    self.queue.paused = !paused;
+                }
+            });
+        });
+    }
+
+    fn tab_strip(&mut self, ui: &mut egui::Ui) {
+        let mut close = None;
+        let mut new = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (i, t) in self.tabs.iter().enumerate() {
+                let active = i == self.active;
+                let color = match t.state {
+                    ConnState::Connected => theme::OK,
+                    ConnState::Connecting => theme::WARN,
+                    ConnState::Disconnected => ui.visuals().weak_text_color(),
+                };
+                let fill = if active { ui.visuals().widgets.active.bg_fill } else { ui.visuals().widgets.inactive.weak_bg_fill };
+                egui::Frame::new().fill(fill).corner_radius(egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                        if t.state == ConnState::Disconnected {
+                            ui.painter().circle_stroke(r.center(), 4.0, egui::Stroke::new(1.5, color));
+                        } else {
+                            ui.painter().circle_filled(r.center(), 4.5, color);
+                        }
+                        let title = if t.site.is_some() { t.title() } else { "Not connected".into() };
+                        if ui.add(egui::Label::new(RichText::new(title).strong()).sense(egui::Sense::click()).selectable(false)).clicked() {
+                            self.active = i;
+                        }
+                        if ui.add(egui::Button::new(RichText::new(ic::X).size(11.0)).frame(false)).on_hover_text("Close tab").clicked() {
+                            close = Some(i);
+                        }
+                    });
+                });
+            }
+            if theme::icon_button(ui, ic::PLUS, "New tab (Ctrl+T)").clicked() {
+                new = true;
+            }
+        });
+        if let Some(i) = close {
+            self.close_tab(i);
+        }
+        if new {
+            let dir = self.tabs[self.active].local.path.clone();
+            self.new_tab(dir);
+        }
+    }
+
+    fn compare_marks(tab: &Tab) -> (HashMap<String, Mark>, HashMap<String, Mark>) {
+        let mut lm = HashMap::new();
+        let mut rm = HashMap::new();
+        if !tab.compare || tab.state != ConnState::Connected {
+            return (lm, rm);
+        }
+        let remote: HashMap<&str, &Entry> = tab.remote.entries.iter().map(|e| (e.name.as_str(), e)).collect();
+        let local: HashMap<&str, &Entry> = tab.local.entries.iter().map(|e| (e.name.as_str(), e)).collect();
+        for (n, l) in &local {
+            match remote.get(n) {
+                None => {
+                    lm.insert(n.to_string(), Mark::Unique);
+                }
+                Some(r) if !l.is_dir() && !r.is_dir() => {
+                    if l.size != r.size {
+                        lm.insert(n.to_string(), Mark::Different);
+                        rm.insert(n.to_string(), Mark::Different);
+                    } else if let (Some(a), Some(b)) = (l.modified, r.modified) {
+                        let d = a.timestamp() - b.timestamp();
+                        if d > 60 {
+                            lm.insert(n.to_string(), Mark::Newer);
+                        } else if d < -60 {
+                            rm.insert(n.to_string(), Mark::Newer);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for n in remote.keys() {
+            if !local.contains_key(n) {
+                rm.insert(n.to_string(), Mark::Unique);
+            }
+        }
+        (lm, rm)
+    }
+
+    fn panes(&mut self, ui: &mut egui::Ui) {
+        let idx = self.active;
+        let (lm, rm) = Self::compare_marks(&self.tabs[idx]);
+        let dirs_first = self.settings.dirs_first;
+        let show_tree = self.settings.show_tree;
+        let mut la = Vec::new();
+        let mut ra = Vec::new();
+        let height = ui.available_height();
+        let tab = &mut self.tabs[idx];
+        let connected = tab.state == ConnState::Connected;
+        let caps = tab.caps;
+        let tab_id = tab.id;
+        let focus = tab.focus;
+        let busy = tab.busy;
+        ui.columns(2, |cols| {
+            let (left, right) = cols.split_at_mut(1);
+            let (lui, rui) = (&mut left[0], &mut right[0]);
+            theme::card(lui).show(lui, |ui| {
+                ui.set_min_size(egui::vec2(ui.available_width(), height - 14.0));
+                ui.set_max_height(height - 14.0);
+                la = tab.local.show(ui, tab_id, connected, caps, &lm, dirs_first, focus == Side::Local, false, show_tree);
+            });
+            theme::card(rui).show(rui, |ui| {
+                ui.set_min_size(egui::vec2(ui.available_width(), height - 14.0));
+                ui.set_max_height(height - 14.0);
+                match tab.state {
+                    ConnState::Disconnected if tab.site.is_none() || tab.remote.entries.is_empty() => {
+                        Self::welcome(ui, tab.remote.error.as_deref());
+                    }
+                    ConnState::Connecting => {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(ui.available_height() / 3.0);
+                            ui.add(egui::Spinner::new().size(28.0));
+                            ui.label(format!("Connecting to {} ...", tab.title()));
+                            if ui.button("Cancel").clicked() {
+                                tab.session = None;
+                                tab.state = ConnState::Disconnected;
+                            }
+                        });
+                    }
+                    _ => {
+                        ra = tab.remote.show(ui, tab_id, connected, caps, &rm, dirs_first, focus == Side::Remote, busy, show_tree);
+                    }
+                }
+            });
+        });
+        self.handle_pane_actions(idx, Side::Local, la);
+        self.handle_pane_actions(idx, Side::Remote, ra);
+    }
+
+    fn welcome(ui: &mut egui::Ui, error: Option<&str>) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() / 4.0);
+            ui.label(RichText::new(ic::CLOUD_ARROW_UP).size(56.0).color(theme::ACCENT));
+            ui.heading("Not connected");
+            ui.add_space(4.0);
+            ui.weak("Use Quickconnect above or open the Site Manager to connect to");
+            ui.weak("an FTP, FTPS, SFTP or Amazon S3 compatible server.");
+            if let Some(e) = error {
+                ui.add_space(10.0);
+                ui.colored_label(theme::ERR, format!("{}  {e}", ic::WARNING));
+            }
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            match &self.notice {
+                Some((text, err, at)) if at.elapsed().as_secs() < 8 => {
+                    let c = if *err { theme::ERR } else { ui.visuals().text_color() };
+                    ui.colored_label(c, if *err { format!("{}  {text}", ic::WARNING) } else { format!("{}  {text}", ic::INFO) });
+                }
+                _ => {
+                    let t = &self.tabs[self.active];
+                    let s = match t.state {
+                        ConnState::Connected => format!("{}  Connected to {}", ic::PLUGS_CONNECTED, t.site.as_ref().map(|s| s.site.display_host()).unwrap_or_default()),
+                        ConnState::Connecting => format!("{}  Connecting...", ic::PLUGS),
+                        ConnState::Disconnected => format!("{}  Not connected", ic::PLUGS),
+                    };
+                    ui.weak(s);
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let down = self.queue.speed(Direction::Download);
+                let up = self.queue.speed(Direction::Upload);
+                ui.label(format!("{} {}/s", ic::ARROW_UP, human_size(up as u64)));
+                ui.label(format!("{} {}/s", ic::ARROW_DOWN, human_size(down as u64)));
+                ui.separator();
+                let q = self.queue.active.len();
+                if q > 0 {
+                    ui.label(format!("Queue: {q} item(s), {}", human_size(self.queue.queued_bytes())));
+                } else {
+                    ui.weak("Queue: empty");
+                }
+                if self.queue.paused {
+                    ui.colored_label(theme::WARN, format!("{} paused", ic::PAUSE));
+                }
+                if self.settings.speed_limit_enabled {
+                    ui.colored_label(theme::WARN, format!("{} limited", ic::GAUGE));
+                }
+            });
+        });
+    }
+
+    fn bottom_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let failed = self.queue.failed.len();
+            let tabs = [
+                (BottomTab::Queue, format!("{}  Queued files ({})", ic::QUEUE, self.queue.active.len())),
+                (BottomTab::Failed, format!("{}  Failed transfers ({failed})", ic::WARNING)),
+                (BottomTab::Done, format!("{}  Successful transfers ({})", ic::CHECK, self.queue.finished.len())),
+                (BottomTab::Log, format!("{}  Message log", ic::LIST)),
+            ];
+            for (t, label) in tabs {
+                let txt = if t == BottomTab::Failed && failed > 0 { RichText::new(label).color(theme::ERR) } else { RichText::new(label) };
+                ui.selectable_value(&mut self.bottom, t, txt);
+            }
+        });
+        ui.separator();
+        match self.bottom {
+            BottomTab::Queue => queue_view::active(ui, &mut self.queue),
+            BottomTab::Failed => queue_view::failed(ui, &mut self.queue),
+            BottomTab::Done => queue_view::finished(ui, &mut self.queue),
+            BottomTab::Log => queue_view::log(ui, &self.be),
+        }
+    }
+
+    // ------------------------------------------------------------ dialogs
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.dialog.take() else { return };
+        let mut keep = true;
+        let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let modal = egui::Modal::new(egui::Id::new("dialog")).show(ctx, |ui| {
+            ui.set_min_width(360.0);
+            match &mut dialog {
+                Dialog::Input { title, label, value, kind, .. } => {
+                    ui.heading(title.as_str());
+                    ui.add_space(4.0);
+                    ui.label(label.as_str());
+                    let pw = matches!(kind, InputKind::AskPassword(..));
+                    let r = ui.add(egui::TextEdit::singleline(value).password(pw).desired_width(f32::INFINITY));
+                    if !r.has_focus() && !r.lost_focus() {
+                        r.request_focus();
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("OK").clicked() || enter {
+                            keep = false;
+                            return Some(true);
+                        }
+                        if ui.button("Cancel").clicked() || esc {
+                            keep = false;
+                        }
+                        None
+                    })
+                    .inner
+                }
+                Dialog::ConfirmDelete { items, side, .. } => {
+                    ui.heading(format!("{}  Confirm deletion", ic::TRASH));
+                    ui.add_space(4.0);
+                    let files = items.iter().filter(|i| !i.1).count();
+                    let dirs = items.len() - files;
+                    ui.label(format!(
+                        "Really delete {files} file(s) and {dirs} director{} {}?",
+                        if dirs == 1 { "y" } else { "ies" },
+                        if *side == Side::Remote { "from the server" } else if self.settings.delete_to_trash { "(to the recycle bin)" } else { "permanently" }
+                    ));
+                    if dirs > 0 {
+                        ui.colored_label(theme::WARN, "Directories will be deleted including all of their contents.");
+                    }
+                    egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                        for (p, d) in items.iter().take(50) {
+                            ui.weak(format!("{} {}", if *d { ic::FOLDER } else { ic::FILE }, p));
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(RichText::new("Delete").color(Color32::WHITE)).fill(theme::ERR)).clicked() || enter {
+                            keep = false;
+                            return Some(true);
+                        }
+                        if ui.button("Cancel").clicked() || esc {
+                            keep = false;
+                        }
+                        None
+                    })
+                    .inner
+                }
+                Dialog::Chmod { items, bits, numeric, recursive, apply, .. } => {
+                    ui.heading(format!("{}  Change file attributes", ic::LOCK_KEY));
+                    ui.label(format!("{} item(s) selected", items.len()));
+                    ui.add_space(6.0);
+                    let mut changed = false;
+                    egui::Grid::new("chmod").num_columns(4).spacing([16.0, 6.0]).show(ui, |ui| {
+                        ui.label("");
+                        ui.strong("Read");
+                        ui.strong("Write");
+                        ui.strong("Execute");
+                        ui.end_row();
+                        for (row, name) in ["Owner", "Group", "Public"].iter().enumerate() {
+                            ui.label(*name);
+                            for col in 0..3 {
+                                changed |= ui.checkbox(&mut bits[row * 3 + col], "").changed();
+                            }
+                            ui.end_row();
+                        }
+                    });
+                    let mut mode: u32 = bits.iter().enumerate().fold(0, |m, (i, b)| if *b { m | (1 << (8 - i)) } else { m });
+                    if changed {
+                        *numeric = format!("{mode:03o}");
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Numeric value:");
+                        if ui.add(egui::TextEdit::singleline(numeric).desired_width(60.0)).changed()
+                            && let Ok(m) = u32::from_str_radix(numeric.trim(), 8)
+                        {
+                            mode = m & 0o777;
+                            for (i, b) in bits.iter_mut().enumerate() {
+                                *b = mode & (1 << (8 - i)) != 0;
+                            }
+                        }
+                        ui.monospace(mode_to_string(mode, false, false));
+                    });
+                    if items.iter().any(|i| i.1) {
+                        ui.checkbox(recursive, "Recurse into subdirectories");
+                        if *recursive {
+                            ui.horizontal(|ui| {
+                                ui.radio_value(apply, ChmodApply::All, "All files and directories");
+                                ui.radio_value(apply, ChmodApply::FilesOnly, "Files only");
+                                ui.radio_value(apply, ChmodApply::DirsOnly, "Directories only");
+                            });
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("OK").clicked() || enter {
+                            keep = false;
+                            return Some(true);
+                        }
+                        if ui.button("Cancel").clicked() || esc {
+                            keep = false;
+                        }
+                        None
+                    })
+                    .inner
+                }
+                Dialog::Message { title, text } => {
+                    ui.heading(title.as_str());
+                    ui.add_space(4.0);
+                    ui.label(text.as_str());
+                    ui.add_space(8.0);
+                    if ui.button("OK").clicked() || enter || esc {
+                        keep = false;
+                    }
+                    None
+                }
+                Dialog::EditChanged { idx } => {
+                    let name = self.edits.get(*idx).map(|e| rname(&e.remote).to_string()).unwrap_or_default();
+                    ui.heading(format!("{}  File has changed", ic::PENCIL_SIMPLE));
+                    ui.label(format!("\"{name}\" was modified locally.\nUpload the changes to the server?"));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(format!("{}  Upload", ic::UPLOAD_SIMPLE)).clicked() || enter {
+                            keep = false;
+                            return Some(true);
+                        }
+                        if ui.button("Not now").clicked() || esc {
+                            keep = false;
+                            return Some(false);
+                        }
+                        if ui.button("Stop watching").clicked() {
+                            keep = false;
+                            return None;
+                        }
+                        None
+                    })
+                    .inner
+                }
+                Dialog::About => {
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new(ic::CLOUD_ARROW_UP).size(48.0).color(theme::ACCENT));
+                        ui.heading(format!("SWftp {}", env!("CARGO_PKG_VERSION")));
+                        ui.label("A modern FTP, FTPS, SFTP and Amazon S3 client.");
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(crate::about::COMPANY).strong().size(16.0));
+                        ui.weak(crate::about::TAGLINE);
+                        ui.add_space(6.0);
+                        ui.label(format!("{}  {}", ic::MAP_PIN, crate::about::LOCATION));
+                        ui.hyperlink_to(format!("{}  {}", ic::PHONE, crate::about::PHONE), crate::about::PHONE_URI);
+                        ui.hyperlink_to(format!("{}  {}", ic::GLOBE, crate::about::WEBSITE_LABEL), crate::about::WEBSITE);
+                        ui.add_space(6.0);
+                        ui.weak(crate::about::SERVICES);
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.weak(format!("© {} {}", crate::about::COPYRIGHT_YEAR, crate::about::COMPANY));
+                        ui.weak("Built with Rust, egui, suppaftp, russh and rust-s3.");
+                        ui.weak(format!("Configuration: {}", crate::config::config_dir().display()));
+                        ui.add_space(8.0);
+                        if ui.button("Close").clicked() || enter || esc {
+                            keep = false;
+                        }
+                    });
+                    None
+                }
+            }
+        });
+        let result = modal.inner;
+        if keep {
+            self.dialog = Some(dialog);
+            return;
+        }
+        // dialog closed: apply
+        match dialog {
+            Dialog::Input { value, kind, tab, .. } if result == Some(true) => self.apply_input(tab, kind, value),
+            Dialog::ConfirmDelete { tab, side, items } if result == Some(true) => {
+                let Some(idx) = self.tab_index(tab) else { return };
+                match side {
+                    Side::Local => self.delete_local(idx, items),
+                    Side::Remote => {
+                        if let Some(s) = &self.tabs[idx].session {
+                            s.send(SessionCmd::Delete { items });
+                        }
+                    }
+                }
+            }
+            Dialog::Chmod { tab, items, numeric, recursive, apply, .. } if result == Some(true) => {
+                let Some(idx) = self.tab_index(tab) else { return };
+                if let Ok(mode) = u32::from_str_radix(numeric.trim(), 8)
+                    && let Some(s) = &self.tabs[idx].session
+                {
+                    s.send(SessionCmd::Chmod { items, mode: mode & 0o7777, recursive, apply_to: apply });
+                }
+            }
+            Dialog::EditChanged { idx } => match result {
+                Some(true) => {
+                    if let Some(e) = self.edits.get_mut(idx) {
+                        e.prompting = false;
+                        let (local, remote, site) = (e.local.clone(), e.remote.clone(), e.site.clone());
+                        let size = std::fs::metadata(&local).map(|m| m.len()).unwrap_or(0);
+                        self.queue.add(NewTransfer {
+                            dir: Direction::Upload,
+                            kind: Kind::File,
+                            local,
+                            remote,
+                            size,
+                            site,
+                            after: After::Nothing,
+                            forced: Some(OverwriteAction::Overwrite),
+                            remote_mtime: None,
+                        });
+                    }
+                }
+                Some(false) => {
+                    if let Some(e) = self.edits.get_mut(idx) {
+                        e.prompting = false;
+                    }
+                }
+                None => {
+                    if idx < self.edits.len() {
+                        self.edits.remove(idx);
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn apply_input(&mut self, tab: u64, kind: InputKind, value: String) {
+        let value = value.trim().to_string();
+        if value.is_empty() && !matches!(kind, InputKind::AskPassword(..)) {
+            return;
+        }
+        if let InputKind::AskPassword(site, new_tab) = kind {
+            self.connect_site(*site, Some(value), new_tab);
+            return;
+        }
+        let Some(idx) = self.tab_index(tab) else { return };
+        let lcur = self.tabs[idx].local.path.clone();
+        let rcur = self.tabs[idx].remote.path.clone();
+        let send = |app: &Self, cmd: SessionCmd| {
+            if let Some(s) = &app.tabs[idx].session {
+                s.send(cmd);
+            }
+        };
+        match kind {
+            InputKind::MkdirLocal => {
+                if let Err(e) = std::fs::create_dir_all(Path::new(&lcur).join(&value)) {
+                    self.notify(format!("Could not create directory: {e}"), true);
+                }
+                self.refresh_local(idx);
+                self.tabs[idx].local.select_only(&value);
+            }
+            InputKind::NewFileLocal => {
+                let p = Path::new(&lcur).join(&value);
+                if p.exists() {
+                    self.notify("A file with that name already exists", true);
+                } else if let Err(e) = std::fs::write(&p, b"") {
+                    self.notify(format!("Could not create file: {e}"), true);
+                }
+                self.refresh_local(idx);
+                self.tabs[idx].local.select_only(&value);
+            }
+            InputKind::RenameLocal(old) => {
+                if old != value {
+                    if let Err(e) = std::fs::rename(Path::new(&lcur).join(&old), Path::new(&lcur).join(&value)) {
+                        self.notify(format!("Rename failed: {e}"), true);
+                    }
+                    self.refresh_local(idx);
+                    self.tabs[idx].local.select_only(&value);
+                }
+            }
+            InputKind::MkdirRemote => {
+                let path = if value.starts_with('/') { value.clone() } else { rjoin(&rcur, &value) };
+                send(self, SessionCmd::Mkdir { path });
+            }
+            InputKind::NewFileRemote => send(self, SessionCmd::CreateFile { path: rjoin(&rcur, &value) }),
+            InputKind::RenameRemote { old, is_dir } => {
+                if old != value {
+                    let to = if value.starts_with('/') { value.clone() } else { rjoin(&rcur, &value) };
+                    send(self, SessionCmd::Rename { from: rjoin(&rcur, &old), to, is_dir });
+                }
+            }
+            InputKind::RawCommand => send(self, SessionCmd::Raw(value)),
+            InputKind::Bookmark => {
+                let Some(site_id) = self.tabs[idx].site.as_ref().map(|s| s.site.id) else {
+                    self.notify("Bookmarks are stored per saved site; connect to a saved site first", true);
+                    return;
+                };
+                if let Some(s) = self.sites.sites.iter_mut().find(|s| s.id == site_id) {
+                    s.bookmarks.push(Bookmark { name: value, local: lcur, remote: rcur });
+                    let _ = self.sites.save();
+                    self.notify("Bookmark added", false);
+                } else {
+                    self.notify("Save this connection in the Site Manager to use bookmarks", true);
+                }
+            }
+            InputKind::AskPassword(..) => {}
+        }
+    }
+
+    fn prompts(&mut self, ctx: &egui::Context) {
+        if self.prompt.is_none()
+            && let Some(p) = self.be.take_prompt()
+        {
+            let action = match &p {
+                Prompt::Overwrite { .. } => OverwriteAction::Overwrite,
+                _ => OverwriteAction::Ask,
+            };
+            self.prompt = Some(PromptUi { prompt: p, apply_all: false, action, text: String::new() });
+        }
+        let Some(mut pu) = self.prompt.take() else { return };
+        let mut done: Option<Box<dyn FnOnce(Prompt, bool, OverwriteAction, String)>> = None;
+        egui::Modal::new(egui::Id::new("backend-prompt")).show(ctx, |ui| {
+            ui.set_max_width(520.0);
+            match &pu.prompt {
+                Prompt::HostKey { host, algorithm, fingerprint, changed_from, .. } => {
+                    if let Some(old) = changed_from {
+                        ui.heading(RichText::new(format!("{}  Host key mismatch!", ic::WARNING)).color(theme::ERR));
+                        ui.label(format!("The server's host key for {host} has CHANGED."));
+                        ui.colored_label(theme::ERR, "This could mean someone is intercepting the connection (man-in-the-middle attack), or the server was reinstalled.");
+                        ui.label(format!("Previously trusted: {old}"));
+                    } else {
+                        ui.heading(format!("{}  Unknown host key", ic::KEY));
+                        ui.label(format!("The server's host key for {host} is unknown. You have no guarantee that the server is the computer you think it is."));
+                    }
+                    ui.add_space(4.0);
+                    egui::Grid::new("hk").num_columns(2).show(ui, |ui| {
+                        ui.strong("Algorithm:");
+                        ui.monospace(algorithm.as_str());
+                        ui.end_row();
+                        ui.strong("Fingerprint:");
+                        ui.monospace(fingerprint.as_str());
+                        ui.end_row();
+                    });
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut pu.apply_all, "Always trust this host, add this key to the cache");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("OK").clicked() {
+                            let always = pu.apply_all;
+                            done = Some(Box::new(move |p, _, _, _| {
+                                if let Prompt::HostKey { reply, .. } = p {
+                                    let _ = reply.send(if always { TrustDecision::AcceptAlways } else { TrustDecision::AcceptOnce });
+                                }
+                            }));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            done = Some(Box::new(|p, _, _, _| {
+                                if let Prompt::HostKey { reply, .. } = p {
+                                    let _ = reply.send(TrustDecision::Reject);
+                                }
+                            }));
+                        }
+                    });
+                }
+                Prompt::Certificate { host, fingerprint, subject, error, .. } => {
+                    ui.heading(format!("{}  Unknown certificate", ic::SHIELD_WARNING));
+                    ui.label(format!("The server's certificate for {host} could not be verified:"));
+                    ui.colored_label(theme::WARN, error.as_str());
+                    ui.add_space(4.0);
+                    egui::Grid::new("cert").num_columns(2).show(ui, |ui| {
+                        ui.strong("Subject:");
+                        ui.label(subject.as_str());
+                        ui.end_row();
+                        ui.strong("SHA-256:");
+                        ui.add(egui::Label::new(RichText::new(fingerprint.as_str()).monospace().size(11.0)).wrap());
+                        ui.end_row();
+                    });
+                    ui.checkbox(&mut pu.apply_all, "Always trust this certificate in future sessions");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Trust").clicked() {
+                            let always = pu.apply_all;
+                            done = Some(Box::new(move |p, _, _, _| {
+                                if let Prompt::Certificate { reply, .. } = p {
+                                    let _ = reply.send(if always { TrustDecision::AcceptAlways } else { TrustDecision::AcceptOnce });
+                                }
+                            }));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            done = Some(Box::new(|p, _, _, _| {
+                                if let Prompt::Certificate { reply, .. } = p {
+                                    let _ = reply.send(TrustDecision::Reject);
+                                }
+                            }));
+                        }
+                    });
+                }
+                Prompt::Overwrite { download, source, target, .. } => {
+                    ui.heading(format!("{}  Target file already exists", ic::COPY));
+                    ui.add_space(4.0);
+                    let info = |ui: &mut egui::Ui, title: &str, f: &crate::backend::FileInfo| {
+                        ui.strong(title);
+                        ui.add(egui::Label::new(RichText::new(&f.path).monospace().size(11.5)).truncate());
+                        ui.weak(format!(
+                            "{}   {}",
+                            f.size.map(human_size).unwrap_or_default(),
+                            f.modified.map(|m| m.format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default()
+                        ));
+                    };
+                    info(ui, if *download { "Source file (server):" } else { "Source file (local):" }, source);
+                    ui.add_space(4.0);
+                    info(ui, "Target file:", target);
+                    ui.add_space(6.0);
+                    for a in OverwriteAction::ALL.iter().skip(1) {
+                        ui.radio_value(&mut pu.action, *a, a.label());
+                    }
+                    if pu.action == OverwriteAction::Rename {
+                        ui.horizontal(|ui| {
+                            ui.label("New name (empty = automatic):");
+                            ui.text_edit_singleline(&mut pu.text);
+                        });
+                    }
+                    ui.checkbox(&mut pu.apply_all, "Always use this action (for the rest of this queue)");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("OK").clicked() {
+                            done = Some(Box::new(|p, apply_all, action, text: String| {
+                                if let Prompt::Overwrite { reply, .. } = p {
+                                    let _ = reply.send(OverwriteReply {
+                                        action,
+                                        apply_to_all: apply_all,
+                                        new_name: if text.trim().is_empty() { None } else { Some(text) },
+                                    });
+                                }
+                            }));
+                        }
+                        if ui.button("Skip").clicked() {
+                            done = Some(Box::new(|p, _, _, _| {
+                                if let Prompt::Overwrite { reply, .. } = p {
+                                    let _ = reply.send(OverwriteReply { action: OverwriteAction::Skip, apply_to_all: false, new_name: None });
+                                }
+                            }));
+                        }
+                    });
+                }
+                Prompt::Password { site_name, message, .. } => {
+                    ui.heading(format!("{}  Authentication required", ic::KEY));
+                    ui.label(format!("{site_name}: {message}"));
+                    let r = ui.add(egui::TextEdit::singleline(&mut pu.text).password(true).desired_width(f32::INFINITY));
+                    if !r.has_focus() && !r.lost_focus() {
+                        r.request_focus();
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            done = Some(Box::new(|p, _, _, text| {
+                                if let Prompt::Password { reply, .. } = p {
+                                    let _ = reply.send(Some(text));
+                                }
+                            }));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            done = Some(Box::new(|p, _, _, _| {
+                                if let Prompt::Password { reply, .. } = p {
+                                    let _ = reply.send(None);
+                                }
+                            }));
+                        }
+                    });
+                }
+            }
+        });
+        match done {
+            Some(f) => {
+                let PromptUi { prompt, apply_all, action, text } = pu;
+                f(prompt, apply_all, action, text);
+            }
+            None => self.prompt = Some(pu),
+        }
+    }
+
+    fn search_window(&mut self, ctx: &egui::Context) {
+        let Some(mut s) = self.search.take() else { return };
+        let mut open = true;
+        let mut start = false;
+        let mut download: Option<Vec<crate::remote::TreeItem>> = None;
+        let mut goto: Option<String> = None;
+        egui::Window::new(format!("{}  Search remote files", ic::MAGNIFYING_GLASS))
+            .open(&mut open)
+            .default_size([640.0, 420.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Search in:");
+                    ui.add(egui::TextEdit::singleline(&mut s.root).desired_width(200.0));
+                    ui.label("Name:");
+                    let r = ui.add(egui::TextEdit::singleline(&mut s.pattern).hint_text("*.txt").desired_width(140.0));
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.add_enabled(!s.running, egui::Button::new("Search")).clicked() || enter && !s.running {
+                        start = true;
+                    }
+                    if s.running {
+                        ui.spinner();
+                    }
+                });
+                ui.weak(format!("{} result(s)", s.results.len()));
+                ui.separator();
+                egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 36.0).show(ui, |ui| {
+                    for (i, r) in s.results.iter().enumerate() {
+                        let icon = if r.is_dir { ic::FOLDER } else { ic::FILE };
+                        let resp = ui.selectable_label(s.selected == Some(i), format!("{icon}  {}   {}", r.remote, if r.is_dir { String::new() } else { human_size(r.size) }));
+                        if resp.clicked() {
+                            s.selected = Some(i);
+                        }
+                        if resp.double_clicked() {
+                            goto = Some(if r.is_dir { r.remote.clone() } else { rparent(&r.remote) });
+                        }
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(s.selected.is_some(), egui::Button::new(format!("{}  Download selected", ic::DOWNLOAD_SIMPLE))).clicked() {
+                        download = s.selected.map(|i| vec![s.results[i].clone()]);
+                    }
+                    if ui.add_enabled(!s.results.is_empty(), egui::Button::new(format!("{}  Download all files", ic::DOWNLOAD_SIMPLE))).clicked() {
+                        download = Some(s.results.iter().filter(|r| !r.is_dir).cloned().collect());
+                    }
+                    if ui.add_enabled(s.selected.is_some(), egui::Button::new(format!("{}  Go to folder", ic::FOLDER_OPEN))).clicked() {
+                        goto = s.selected.map(|i| rparent(&s.results[i].remote));
+                    }
+                });
+            });
+        let Some(idx) = self.tab_index(s.tab) else { return };
+        if start {
+            s.results.clear();
+            s.selected = None;
+            s.running = true;
+            if let Some(sess) = &self.tabs[idx].session {
+                sess.send(SessionCmd::Find { root: s.root.clone(), pattern: s.pattern.clone() });
+            }
+        }
+        if let Some(items) = download {
+            let local_dir = PathBuf::from(&self.tabs[idx].local.path);
+            if let Some(site) = self.tabs[idx].site.clone() {
+                for it in items.into_iter().filter(|i| !i.is_dir) {
+                    self.queue.add(NewTransfer {
+                        dir: Direction::Download,
+                        kind: Kind::File,
+                        local: local_dir.join(rname(&it.remote)),
+                        remote: it.remote,
+                        size: it.size,
+                        site: site.clone(),
+                        after: After::Nothing,
+                        forced: None,
+                        remote_mtime: it.modified,
+                    });
+                }
+            }
+        }
+        if let Some(p) = goto {
+            self.navigate_remote(idx, p, true, false);
+        }
+        if open {
+            self.search = Some(s);
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if self.dialog.is_some() || self.prompt.is_some() {
+            return;
+        }
+        let (ctrl_s, ctrl_t, ctrl_w, f5) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::S),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::T),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::W),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::F5),
+            )
+        });
+        if ctrl_s {
+            self.open_site_manager();
+        }
+        if ctrl_t {
+            let dir = self.tabs[self.active].local.path.clone();
+            self.new_tab(dir);
+        }
+        if ctrl_w {
+            self.close_tab(self.active);
+        }
+        let idx = self.active;
+        let side = self.tabs[idx].focus;
+        if f5 {
+            match side {
+                Side::Local => self.refresh_local(idx),
+                Side::Remote => self.refresh_remote(idx),
+            }
+        }
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let (del, f2, back, sel_all) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Delete),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::F2),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::A),
+            )
+        });
+        let pane = match side {
+            Side::Local => &mut self.tabs[idx].local,
+            Side::Remote => &mut self.tabs[idx].remote,
+        };
+        if sel_all {
+            pane.select_all();
+        }
+        let names = pane.selected_names();
+        let mut actions = Vec::new();
+        if del && !names.is_empty() {
+            actions.push(PaneAction::Delete(names.clone()));
+        }
+        if f2 && names.len() == 1 {
+            actions.push(PaneAction::Rename(names[0].clone()));
+        }
+        if back {
+            actions.push(PaneAction::Up);
+        }
+        self.handle_pane_actions(idx, side, actions);
+    }
+
+    fn site_manager_window(&mut self, ctx: &egui::Context) {
+        let Some(mut sm) = self.site_manager.take() else { return };
+        let action = sm.show(ctx, &mut self.sites);
+        match action {
+            SiteManagerAction::None => self.site_manager = Some(sm),
+            SiteManagerAction::Close => {}
+            SiteManagerAction::Connect(site, password, new_tab) => self.connect_site(*site, password, new_tab),
+        }
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.settings_draft.take() else { return };
+        match settings_view::show(ctx, &mut draft) {
+            settings_view::Outcome::Open => self.settings_draft = Some(draft),
+            settings_view::Outcome::Cancel => {}
+            settings_view::Outcome::Save => {
+                // keep runtime-managed fields
+                draft.recent = self.settings.recent.clone();
+                self.settings = draft;
+                for t in &mut self.tabs {
+                    t.local.show_hidden = self.settings.show_hidden_local;
+                    t.remote.show_hidden = self.settings.show_hidden_remote;
+                    t.remote.mark_dirty();
+                }
+                for i in 0..self.tabs.len() {
+                    self.refresh_local(i);
+                }
+                self.apply_limits();
+                self.save_settings();
+            }
+        }
+    }
+}
+
+fn protocol_icon(p: Protocol) -> &'static str {
+    match p {
+        Protocol::Ftp => ic::GLOBE,
+        Protocol::Sftp => ic::LOCK,
+        Protocol::S3 => ic::DATABASE,
+    }
+}
+
+impl eframe::App for SwApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // theme
+        let dark = match self.settings.theme {
+            ThemeChoice::Dark => true,
+            ThemeChoice::Light => false,
+            ThemeChoice::System => ctx.system_theme().map(|t| t == egui::Theme::Dark).unwrap_or(true),
+        };
+        if self.applied_theme != Some((dark, self.settings.ui_scale)) {
+            theme::apply(ctx, dark, self.settings.ui_scale);
+            self.applied_theme = Some((dark, self.settings.ui_scale));
+        }
+        self.process_sessions();
+        self.process_completed();
+        self.queue.pump(&self.be, &self.settings);
+        // keep repainting while things are moving
+        let busy = !self.queue.active.is_empty() || self.tabs.iter().any(|t| t.busy || t.state == ConnState::Connecting || t.refresh_remote_at.is_some() || t.refresh_local_at.is_some());
+        if busy || !self.edits.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        if self.notice.as_ref().is_some_and(|n| n.2.elapsed().as_secs() < 9) {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
+        egui::Panel::top("toolbar").frame(egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(egui::Margin::symmetric(8, 6))).show(ui, |ui| self.toolbar(ui));
+        egui::Panel::top("tabs").frame(egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 4, bottom: 0 }).fill(ctx.global_style().visuals.panel_fill)).show(ui, |ui| self.tab_strip(ui));
+        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        if self.settings.show_queue {
+            egui::Panel::bottom("queue").resizable(true).default_size(230.0).min_size(90.0).show(ui, |ui| self.bottom_panel(ui));
+        }
+        egui::CentralPanel::default().show(ui, |ui| self.panes(ui));
+
+        self.site_manager_window(&ctx);
+        self.settings_window(&ctx);
+        self.search_window(&ctx);
+        self.dialogs(&ctx);
+        self.prompts(&ctx);
+        self.shortcuts(&ctx);
+        if let Some(s) = &mut self.autoshot {
+            s.tick(&ctx);
+        }
+    }
+
+    fn on_exit(&mut self) {
+        self.save_settings();
+        self.queue.cancel_all();
+        let pool = self.queue.pool.clone();
+        let _ = self._rt.block_on(async move {
+            tokio::time::timeout(std::time::Duration::from_secs(2), pool.close_all()).await
+        });
+        let _ = std::fs::remove_dir_all(&self.temp_root);
+    }
+}

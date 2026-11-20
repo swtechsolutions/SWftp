@@ -1,0 +1,16 @@
+//! SWftp: a modern FTP / FTPS / SFTP / S3 client.
+//!
+//! The crate is split into a protocol + transfer engine (`remote`, `session`,
+//! `transfer`, `backend`, `config`) that has no UI dependency beyond an
+//! `egui::Context` used to request repaints, and the egui front-end (`app`, `ui`).
+
+pub mod about;
+pub mod app;
+pub mod backend;
+pub mod config;
+pub mod local;
+pub mod model;
+pub mod remote;
+pub mod session;
+pub mod transfer;
+pub mod ui;

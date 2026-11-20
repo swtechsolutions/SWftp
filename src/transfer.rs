@@ -1,0 +1,729 @@
+//! The transfer queue: concurrent uploads/downloads over pooled connections, with
+//! overwrite handling, resume, retries, speed limits and progress/ETA tracking.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc as std_mpsc;
+use std::time::{Instant, SystemTime};
+
+use anyhow::{Result, bail};
+use chrono::{DateTime, Local};
+use parking_lot::Mutex;
+use uuid::Uuid;
+
+use crate::backend::{Backend, FileInfo, LogLevel, OverwriteReply, Prompt, TransferCtl, is_cancelled};
+use crate::config::{OverwriteAction, Settings};
+use crate::model::{rjoin, rparent};
+use crate::remote::{self, Conn, ConnectParams};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Direction {
+    Download,
+    Upload,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    File,
+    /// Create an (empty) directory on the target side.
+    Mkdir,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Status {
+    Queued,
+    Running,
+    Done,
+    Skipped(String),
+    Failed(String),
+    Cancelled,
+}
+
+/// What to do after a download finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum After {
+    Nothing,
+    /// Open with the default application and watch for changes ("View/Edit").
+    Edit,
+}
+
+pub struct Transfer {
+    pub id: u64,
+    pub dir: Direction,
+    pub kind: Kind,
+    pub local: PathBuf,
+    pub remote: String,
+    pub size: u64,
+    pub site: Arc<ConnectParams>,
+    pub status: Status,
+    pub progress: Arc<AtomicU64>,
+    pub cancel: Arc<AtomicBool>,
+    pub started: Option<Instant>,
+    pub attempts: u32,
+    pub after: After,
+    pub forced: Option<OverwriteAction>,
+    pub remote_mtime: Option<DateTime<Local>>,
+    pub speed: f64,
+    last_sample: Option<(Instant, u64)>,
+    /// bytes already present when resuming (excluded from speed)
+    pub resumed_from: Arc<AtomicU64>,
+}
+
+impl Transfer {
+    pub fn done_bytes(&self) -> u64 {
+        self.progress.load(Ordering::Relaxed) + self.resumed_from.load(Ordering::Relaxed)
+    }
+    pub fn fraction(&self) -> f32 {
+        if self.size == 0 {
+            return if self.status == Status::Done { 1.0 } else { 0.0 };
+        }
+        (self.done_bytes() as f64 / self.size as f64).min(1.0) as f32
+    }
+    pub fn eta_secs(&self) -> f64 {
+        if self.speed <= 1.0 {
+            return f64::INFINITY;
+        }
+        (self.size.saturating_sub(self.done_bytes())) as f64 / self.speed
+    }
+}
+
+/// Spec for a new transfer.
+pub struct NewTransfer {
+    pub dir: Direction,
+    pub kind: Kind,
+    pub local: PathBuf,
+    pub remote: String,
+    pub size: u64,
+    pub site: Arc<ConnectParams>,
+    pub after: After,
+    pub forced: Option<OverwriteAction>,
+    pub remote_mtime: Option<DateTime<Local>>,
+}
+
+pub struct Completed {
+    pub dir: Direction,
+    pub ok: bool,
+    pub local: PathBuf,
+    pub remote: String,
+    pub site: Arc<ConnectParams>,
+    pub after: After,
+}
+
+enum Outcome {
+    Done,
+    Skipped(String),
+}
+
+struct Finished {
+    id: u64,
+    result: Result<Outcome, (String, bool)>, // (message, cancelled)
+}
+
+#[derive(Default)]
+pub struct Pool {
+    idle: tokio::sync::Mutex<HashMap<Uuid, Vec<(Conn, Instant)>>>,
+    made_dirs: Mutex<HashMap<Uuid, HashSet<String>>>,
+}
+
+impl Pool {
+    async fn get(&self, p: &ConnectParams, be: &Backend) -> Result<Conn> {
+        loop {
+            let candidate = {
+                let mut idle = self.idle.lock().await;
+                idle.get_mut(&p.site.id).and_then(|v| v.pop())
+            };
+            match candidate {
+                Some((mut c, since)) => {
+                    if since.elapsed().as_secs() < 20 || c.keepalive().await.is_ok() {
+                        return Ok(c);
+                    }
+                    c.close().await; // stale; try the next one
+                }
+                None => return remote::connect(p, be).await,
+            }
+        }
+    }
+
+    async fn put(&self, id: Uuid, c: Conn) {
+        let mut idle = self.idle.lock().await;
+        let v = idle.entry(id).or_default();
+        if v.len() < 10 {
+            v.push((c, Instant::now()));
+        }
+    }
+
+    pub async fn close_all(&self) {
+        let mut idle = self.idle.lock().await;
+        for (_, v) in idle.drain() {
+            for (mut c, _) in v {
+                c.close().await;
+            }
+        }
+    }
+
+    fn dir_known(&self, site: Uuid, dir: &str) -> bool {
+        self.made_dirs.lock().get(&site).is_some_and(|s| s.contains(dir))
+    }
+    fn mark_dir(&self, site: Uuid, dir: &str) {
+        self.made_dirs.lock().entry(site).or_default().insert(dir.to_string());
+    }
+}
+
+pub struct TransferQueue {
+    pub active: Vec<Transfer>,
+    pub finished: Vec<Transfer>,
+    pub failed: Vec<Transfer>,
+    pub paused: bool,
+    next_id: u64,
+    tx: std_mpsc::Sender<Finished>,
+    rx: std_mpsc::Receiver<Finished>,
+    pub pool: Arc<Pool>,
+    /// "apply to all" overwrite choices for [download, upload] in the current batch
+    overwrite_all: Arc<Mutex<[Option<OverwriteAction>; 2]>>,
+    /// serialises overwrite prompts so only one dialog is shown at a time
+    prompt_lock: Arc<tokio::sync::Mutex<()>>,
+    pub total_bytes_done: u64,
+}
+
+impl Default for TransferQueue {
+    fn default() -> Self {
+        let (tx, rx) = std_mpsc::channel();
+        Self {
+            active: Vec::new(),
+            finished: Vec::new(),
+            failed: Vec::new(),
+            paused: false,
+            next_id: 1,
+            tx,
+            rx,
+            pool: Arc::new(Pool::default()),
+            overwrite_all: Arc::new(Mutex::new([None, None])),
+            prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
+            total_bytes_done: 0,
+        }
+    }
+}
+
+impl TransferQueue {
+    pub fn add(&mut self, t: NewTransfer) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.active.push(Transfer {
+            id,
+            dir: t.dir,
+            kind: t.kind,
+            local: t.local,
+            remote: t.remote,
+            size: t.size,
+            site: t.site,
+            status: Status::Queued,
+            progress: Arc::new(AtomicU64::new(0)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            started: None,
+            attempts: 0,
+            after: t.after,
+            forced: t.forced,
+            remote_mtime: t.remote_mtime,
+            speed: 0.0,
+            last_sample: None,
+            resumed_from: Arc::new(AtomicU64::new(0)),
+        });
+        id
+    }
+
+    pub fn running(&self) -> usize {
+        self.active.iter().filter(|t| t.status == Status::Running).count()
+    }
+    pub fn queued(&self) -> usize {
+        self.active.iter().filter(|t| t.status == Status::Queued).count()
+    }
+    pub fn queued_bytes(&self) -> u64 {
+        self.active.iter().map(|t| t.size.saturating_sub(t.done_bytes())).sum()
+    }
+    pub fn speed(&self, dir: Direction) -> f64 {
+        self.active.iter().filter(|t| t.status == Status::Running && t.dir == dir).map(|t| t.speed).sum()
+    }
+
+    pub fn cancel(&mut self, id: u64) {
+        if let Some(pos) = self.active.iter().position(|t| t.id == id) {
+            let t = &mut self.active[pos];
+            t.cancel.store(true, Ordering::Relaxed);
+            if t.status == Status::Queued {
+                let mut t = self.active.remove(pos);
+                t.status = Status::Cancelled;
+                self.failed.push(t);
+            }
+        }
+    }
+
+    pub fn cancel_all(&mut self) {
+        let ids: Vec<u64> = self.active.iter().map(|t| t.id).collect();
+        for id in ids {
+            self.cancel(id);
+        }
+    }
+
+    pub fn move_item(&mut self, id: u64, to_top: bool) {
+        if let Some(pos) = self.active.iter().position(|t| t.id == id && t.status == Status::Queued) {
+            let t = self.active.remove(pos);
+            if to_top {
+                let first_q = self.active.iter().position(|t| t.status == Status::Queued).unwrap_or(self.active.len());
+                self.active.insert(first_q, t);
+            } else {
+                self.active.push(t);
+            }
+        }
+    }
+
+    pub fn retry_failed(&mut self) {
+        for mut t in self.failed.drain(..) {
+            t.status = Status::Queued;
+            t.attempts = 0;
+            t.cancel.store(false, Ordering::Relaxed);
+            t.progress.store(0, Ordering::Relaxed);
+            t.resumed_from.store(0, Ordering::Relaxed);
+            t.forced = t.forced.or(Some(OverwriteAction::Resume));
+            self.active.push(t);
+        }
+    }
+
+    pub fn retry_one(&mut self, id: u64) {
+        if let Some(pos) = self.failed.iter().position(|t| t.id == id) {
+            let mut t = self.failed.remove(pos);
+            t.status = Status::Queued;
+            t.attempts = 0;
+            t.cancel.store(false, Ordering::Relaxed);
+            t.progress.store(0, Ordering::Relaxed);
+            t.resumed_from.store(0, Ordering::Relaxed);
+            self.active.push(t);
+        }
+    }
+
+    /// Start queued transfers up to the configured concurrency.
+    pub fn pump(&mut self, be: &Backend, settings: &Settings) {
+        if self.active.is_empty() {
+            *self.overwrite_all.lock() = [None, None];
+        }
+        if self.paused {
+            return;
+        }
+        let max = settings.concurrent_transfers.clamp(1, 10);
+        let mut running = self.running();
+        let mut per_site: HashMap<Uuid, usize> = HashMap::new();
+        for t in self.active.iter().filter(|t| t.status == Status::Running) {
+            *per_site.entry(t.site.site.id).or_default() += 1;
+        }
+        // File transfers create their own parent directories, so Mkdir items (empty
+        // directories) need no ordering guarantees.
+        for i in 0..self.active.len() {
+            if running >= max {
+                break;
+            }
+            let t = &self.active[i];
+            let site_id = t.site.site.id;
+            if t.status != Status::Queued {
+                continue;
+            }
+            let site_max = if t.site.site.max_connections > 0 { t.site.site.max_connections as usize } else { max };
+            if per_site.get(&site_id).copied().unwrap_or(0) >= site_max {
+                continue;
+            }
+            *per_site.entry(site_id).or_default() += 1;
+            running += 1;
+            self.start(i, be, settings);
+        }
+    }
+
+    fn start(&mut self, idx: usize, be: &Backend, settings: &Settings) {
+        let t = &mut self.active[idx];
+        t.status = Status::Running;
+        t.started = Some(Instant::now());
+        t.attempts += 1;
+        t.progress.store(0, Ordering::Relaxed);
+        t.resumed_from.store(0, Ordering::Relaxed);
+        t.last_sample = None;
+        let job = Job {
+            id: t.id,
+            dir: t.dir,
+            kind: t.kind,
+            local: t.local.clone(),
+            remote: t.remote.clone(),
+            size: t.size,
+            site: t.site.clone(),
+            remote_mtime: t.remote_mtime,
+            policy: t.forced.unwrap_or(match t.dir {
+                Direction::Download => settings.default_overwrite_download,
+                Direction::Upload => settings.default_overwrite_upload,
+            }),
+            forced: t.forced.is_some(),
+            preserve_times: settings.preserve_timestamps,
+            ctl: TransferCtl {
+                progress: t.progress.clone(),
+                cancel: t.cancel.clone(),
+                limiter: if settings.speed_limit_enabled {
+                    Some(match t.dir {
+                        Direction::Download => be.limit_down.clone(),
+                        Direction::Upload => be.limit_up.clone(),
+                    })
+                } else {
+                    None
+                },
+            },
+            resumed_from: t.resumed_from.clone(),
+        };
+        let pool = self.pool.clone();
+        let tx = self.tx.clone();
+        let be2 = be.clone();
+        let ow = self.overwrite_all.clone();
+        let plock = self.prompt_lock.clone();
+        be.rt.spawn(async move {
+            let id = job.id;
+            let label = job.site.label();
+            let result = run_job(&job, &pool, &be2, &ow, &plock).await;
+            let result = match result {
+                Ok(o) => {
+                    match &o {
+                        Outcome::Done => be2.log(
+                            LogLevel::Success,
+                            &label,
+                            format!("{} {} finished", if job.dir == Direction::Download { "Download of" } else { "Upload of" }, job.remote),
+                        ),
+                        Outcome::Skipped(why) => be2.log(LogLevel::Status, &label, format!("Skipped {}: {why}", job.remote)),
+                    }
+                    Ok(o)
+                }
+                Err(e) => {
+                    let c = is_cancelled(&e);
+                    if !c {
+                        be2.log(LogLevel::Error, &label, format!("Transfer of {} failed: {e:#}", job.remote));
+                    }
+                    Err((format!("{e:#}"), c))
+                }
+            };
+            let _ = tx.send(Finished { id, result });
+            be2.ctx.request_repaint();
+        });
+    }
+
+    /// Process finished jobs and update speed estimates. Returns completed transfers.
+    pub fn poll(&mut self, retries: u32) -> Vec<Completed> {
+        let mut out = Vec::new();
+        while let Ok(f) = self.rx.try_recv() {
+            let Some(pos) = self.active.iter().position(|t| t.id == f.id) else { continue };
+            let mut t = self.active.remove(pos);
+            match f.result {
+                Ok(o) => {
+                    self.total_bytes_done += t.progress.load(Ordering::Relaxed);
+                    t.status = match o {
+                        Outcome::Done => Status::Done,
+                        Outcome::Skipped(s) => Status::Skipped(s),
+                    };
+                    out.push(Completed {
+                        dir: t.dir,
+                        ok: t.status == Status::Done,
+                        local: t.local.clone(),
+                        remote: t.remote.clone(),
+                        site: t.site.clone(),
+                        after: t.after,
+                    });
+                    t.speed = 0.0;
+                    self.finished.push(t);
+                    if self.finished.len() > 2000 {
+                        self.finished.drain(..500);
+                    }
+                }
+                Err((msg, cancelled)) => {
+                    if cancelled {
+                        t.status = Status::Cancelled;
+                        self.failed.push(t);
+                    } else if t.attempts <= retries {
+                        // retry later, resuming where we stopped
+                        t.status = Status::Queued;
+                        if t.forced.is_none() || t.forced == Some(OverwriteAction::Overwrite) {
+                            t.forced = Some(OverwriteAction::Resume);
+                        }
+                        self.active.push(t);
+                    } else {
+                        t.status = Status::Failed(msg);
+                        t.speed = 0.0;
+                        out.push(Completed {
+                            dir: t.dir,
+                            ok: false,
+                            local: t.local.clone(),
+                            remote: t.remote.clone(),
+                            site: t.site.clone(),
+                            after: t.after,
+                        });
+                        self.failed.push(t);
+                    }
+                }
+            }
+        }
+        // speed: exponentially weighted moving average
+        let now = Instant::now();
+        for t in self.active.iter_mut().filter(|t| t.status == Status::Running) {
+            let bytes = t.progress.load(Ordering::Relaxed);
+            match t.last_sample {
+                None => t.last_sample = Some((now, bytes)),
+                Some((at, b)) => {
+                    let dt = now.duration_since(at).as_secs_f64();
+                    if dt >= 0.5 {
+                        let inst = (bytes.saturating_sub(b)) as f64 / dt;
+                        t.speed = if t.speed == 0.0 { inst } else { t.speed * 0.6 + inst * 0.4 };
+                        t.last_sample = Some((now, bytes));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+struct Job {
+    id: u64,
+    dir: Direction,
+    kind: Kind,
+    local: PathBuf,
+    remote: String,
+    size: u64,
+    site: Arc<ConnectParams>,
+    remote_mtime: Option<DateTime<Local>>,
+    policy: OverwriteAction,
+    forced: bool,
+    preserve_times: bool,
+    ctl: TransferCtl,
+    resumed_from: Arc<AtomicU64>,
+}
+
+async fn run_job(
+    job: &Job,
+    pool: &Pool,
+    be: &Backend,
+    ow: &Mutex<[Option<OverwriteAction>; 2]>,
+    plock: &tokio::sync::Mutex<()>,
+) -> Result<Outcome> {
+    if job.kind == Kind::Mkdir && job.dir == Direction::Download {
+        tokio::fs::create_dir_all(&job.local).await?;
+        return Ok(Outcome::Done);
+    }
+    let mut conn = pool.get(&job.site, be).await?;
+    let r = run_with_conn(job, &mut conn, pool, be, ow, plock).await;
+    match &r {
+        Ok(_) => pool.put(job.site.site.id, conn).await,
+        Err(_) => conn.close().await, // state unknown after an error; don't reuse
+    }
+    r
+}
+
+fn local_info(path: &Path) -> Option<(u64, Option<DateTime<Local>>)> {
+    let m = std::fs::metadata(path).ok()?;
+    if m.is_dir() {
+        return None;
+    }
+    Some((m.len(), m.modified().ok().map(DateTime::<Local>::from)))
+}
+
+/// Resolve the overwrite action, prompting the user if needed.
+async fn decide(
+    job: &Job,
+    source: FileInfo,
+    target: FileInfo,
+    be: &Backend,
+    ow: &Mutex<[Option<OverwriteAction>; 2]>,
+    plock: &tokio::sync::Mutex<()>,
+) -> Result<(OverwriteAction, Option<String>)> {
+    let slot = if job.dir == Direction::Download { 0 } else { 1 };
+    if job.forced || job.policy != OverwriteAction::Ask {
+        return Ok((job.policy, None));
+    }
+    if let Some(a) = ow.lock()[slot] {
+        return Ok((a, None));
+    }
+    // one dialog at a time; re-check "apply to all" after waiting
+    let _g = plock.lock().await;
+    if let Some(a) = ow.lock()[slot] {
+        return Ok((a, None));
+    }
+    let reply = be
+        .ask(|reply| Prompt::Overwrite { download: job.dir == Direction::Download, source, target, reply })
+        .await
+        .unwrap_or(OverwriteReply { action: OverwriteAction::Skip, apply_to_all: false, new_name: None });
+    if reply.apply_to_all {
+        ow.lock()[slot] = Some(reply.action);
+    }
+    Ok((reply.action, reply.new_name))
+}
+
+fn newer(a: Option<DateTime<Local>>, b: Option<DateTime<Local>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.timestamp() > b.timestamp() + 1,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+async fn run_with_conn(
+    job: &Job,
+    conn: &mut Conn,
+    pool: &Pool,
+    be: &Backend,
+    ow: &Mutex<[Option<OverwriteAction>; 2]>,
+    plock: &tokio::sync::Mutex<()>,
+) -> Result<Outcome> {
+    let caps = conn.capabilities();
+    let site_id = job.site.site.id;
+
+    match job.dir {
+        Direction::Download => {
+            if let Some(parent) = job.local.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let mut local = job.local.clone();
+            let mut offset = 0u64;
+            if let Some((lsize, lmod)) = local_info(&local) {
+                let (action, new_name) = decide(
+                    job,
+                    FileInfo { path: job.remote.clone(), size: Some(job.size), modified: job.remote_mtime },
+                    FileInfo { path: local.to_string_lossy().to_string(), size: Some(lsize), modified: lmod },
+                    be,
+                    ow,
+                    plock,
+                )
+                .await?;
+                match action {
+                    OverwriteAction::Ask | OverwriteAction::Overwrite => {}
+                    OverwriteAction::Skip => return Ok(Outcome::Skipped("target exists".into())),
+                    OverwriteAction::OverwriteIfNewer => {
+                        if !newer(job.remote_mtime, lmod) {
+                            return Ok(Outcome::Skipped("target is up to date".into()));
+                        }
+                    }
+                    OverwriteAction::OverwriteIfDifferentSize => {
+                        if lsize == job.size {
+                            return Ok(Outcome::Skipped("same size".into()));
+                        }
+                    }
+                    OverwriteAction::Resume => {
+                        if job.size > 0 && lsize >= job.size {
+                            return Ok(Outcome::Skipped("already complete".into()));
+                        }
+                        offset = lsize;
+                    }
+                    OverwriteAction::Rename => {
+                        local = match new_name {
+                            Some(n) if !n.trim().is_empty() => local.with_file_name(n.trim()),
+                            _ => crate::local::unique_path(&local),
+                        };
+                    }
+                }
+            }
+            job.resumed_from.store(offset, Ordering::Relaxed);
+            conn.download(&job.remote, &local, offset, &job.ctl).await?;
+            if job.preserve_times
+                && let Some(t) = job.remote_mtime
+                && let Ok(f) = std::fs::File::options().write(true).open(&local)
+            {
+                let _ = f.set_modified(SystemTime::from(t));
+            }
+            Ok(Outcome::Done)
+        }
+        Direction::Upload => {
+            if job.kind == Kind::Mkdir {
+                if caps.needs_mkdir {
+                    ensure_remote_dir(conn, pool, site_id, &job.remote).await?;
+                }
+                return Ok(Outcome::Done);
+            }
+            if caps.needs_mkdir {
+                ensure_remote_dir(conn, pool, site_id, &rparent(&job.remote)).await?;
+            }
+            let mut remote_path = job.remote.clone();
+            let mut offset = 0u64;
+            let lmeta = std::fs::metadata(&job.local)?;
+            let lmod = lmeta.modified().ok().map(DateTime::<Local>::from);
+            if let Some(existing) = conn.stat(&remote_path).await? {
+                let (action, new_name) = decide(
+                    job,
+                    FileInfo { path: job.local.to_string_lossy().to_string(), size: Some(lmeta.len()), modified: lmod },
+                    FileInfo { path: remote_path.clone(), size: Some(existing.size), modified: existing.modified },
+                    be,
+                    ow,
+                    plock,
+                )
+                .await?;
+                match action {
+                    OverwriteAction::Ask | OverwriteAction::Overwrite => {}
+                    OverwriteAction::Skip => return Ok(Outcome::Skipped("target exists".into())),
+                    OverwriteAction::OverwriteIfNewer => {
+                        if !newer(lmod, existing.modified) {
+                            return Ok(Outcome::Skipped("target is up to date".into()));
+                        }
+                    }
+                    OverwriteAction::OverwriteIfDifferentSize => {
+                        if existing.size == lmeta.len() {
+                            return Ok(Outcome::Skipped("same size".into()));
+                        }
+                    }
+                    OverwriteAction::Resume => {
+                        if existing.size >= lmeta.len() {
+                            return Ok(Outcome::Skipped("already complete".into()));
+                        }
+                        if caps.resume_upload {
+                            offset = existing.size;
+                        }
+                    }
+                    OverwriteAction::Rename => {
+                        remote_path = match new_name {
+                            Some(n) if !n.trim().is_empty() => rjoin(&rparent(&remote_path), n.trim()),
+                            _ => unique_remote(conn, &remote_path).await?,
+                        };
+                    }
+                }
+            }
+            job.resumed_from.store(offset, Ordering::Relaxed);
+            conn.upload(&job.local, &remote_path, offset, &job.ctl).await?;
+            if job.preserve_times
+                && let Ok(m) = lmeta.modified()
+            {
+                let _ = conn.set_mtime(&remote_path, m).await;
+            }
+            Ok(Outcome::Done)
+        }
+    }
+}
+
+async fn unique_remote(conn: &mut Conn, path: &str) -> Result<String> {
+    let dir = rparent(path);
+    let name = crate::model::rname(path).to_string();
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (name.clone(), String::new()),
+    };
+    for n in 1..1000 {
+        let cand = rjoin(&dir, &format!("{stem} ({n}){ext}"));
+        if conn.stat(&cand).await?.is_none() {
+            return Ok(cand);
+        }
+    }
+    bail!("Could not find a free file name")
+}
+
+/// mkdir -p on the remote side, remembering which directories exist.
+async fn ensure_remote_dir(conn: &mut Conn, pool: &Pool, site: Uuid, dir: &str) -> Result<()> {
+    if dir.is_empty() || dir == "/" || pool.dir_known(site, dir) {
+        return Ok(());
+    }
+    let mut cur = String::new();
+    for part in dir.split('/').filter(|p| !p.is_empty()) {
+        cur = format!("{cur}/{part}");
+        if pool.dir_known(site, &cur) {
+            continue;
+        }
+        // Ignore errors: the directory may already exist (or be unlistable but writable).
+        let _ = conn.mkdir(&cur).await;
+        pool.mark_dir(site, &cur);
+    }
+    Ok(())
+}

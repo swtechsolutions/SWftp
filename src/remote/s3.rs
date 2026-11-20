@@ -1,0 +1,361 @@
+//! Amazon S3 and S3-compatible storage (MinIO, Wasabi, Backblaze B2, Cloudflare R2,
+//! DigitalOcean Spaces, Ceph, ...).
+//!
+//! Paths are presented as `/bucket/prefix/key`. The root lists buckets unless the
+//! site pins a single bucket. "Directories" are common prefixes; creating a folder
+//! writes an empty `prefix/` marker object, as the AWS console does.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
+use chrono::{DateTime, Local};
+use s3::bucket::Bucket;
+use s3::creds::Credentials;
+use s3::region::Region;
+use s3::BucketConfiguration;
+
+use super::{Capabilities, ConnectParams, RemoteFs};
+use crate::backend::{Backend, LogLevel, ProgressReader, ProgressWriter, TransferCtl};
+use crate::model::{Entry, EntryKind, LogonType, rname};
+
+pub struct S3Fs {
+    region: Region,
+    creds: Credentials,
+    path_style: bool,
+    fixed_bucket: Option<String>,
+    buckets: HashMap<String, Box<Bucket>>,
+    be: Backend,
+    label: String,
+}
+
+/// Split "/bucket/a/b" into ("bucket", "a/b").
+fn split(path: &str) -> (String, String) {
+    let p = path.trim_start_matches('/');
+    match p.split_once('/') {
+        Some((b, k)) => (b.to_string(), k.trim_end_matches('/').to_string()),
+        None => (p.to_string(), String::new()),
+    }
+}
+
+fn parse_time(s: &str) -> Option<DateTime<Local>> {
+    DateTime::parse_from_rfc3339(s)
+        .or_else(|_| DateTime::parse_from_rfc2822(s))
+        .ok()
+        .map(|d| d.with_timezone(&Local))
+}
+
+fn s3err(e: impl std::fmt::Display) -> anyhow::Error {
+    anyhow!("S3: {e}")
+}
+
+impl S3Fs {
+    pub async fn connect(p: &ConnectParams, be: &Backend) -> Result<Self> {
+        let site = &p.site;
+        let label = p.label();
+        let region_name = if site.s3_region.trim().is_empty() { "us-east-1".to_string() } else { site.s3_region.trim().to_string() };
+        let endpoint = if !site.s3_endpoint.trim().is_empty() {
+            site.s3_endpoint.trim().to_string()
+        } else {
+            site.host.trim().to_string()
+        };
+        let region = if endpoint.is_empty() {
+            region_name.parse::<Region>().map_err(s3err)?
+        } else {
+            let ep = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+                endpoint
+            } else {
+                format!("https://{endpoint}")
+            };
+            // honour a custom port given in the site's port field
+            let ep = if site.port != 0 && site.port != 443 && !ep.trim_start_matches("https://").trim_start_matches("http://").contains(':') {
+                format!("{ep}:{}", site.port)
+            } else {
+                ep
+            };
+            Region::Custom { region: region_name, endpoint: ep }
+        };
+        let creds = if site.logon == LogonType::Anonymous {
+            Credentials::anonymous().map_err(s3err)?
+        } else {
+            Credentials::new(Some(site.user.trim()), Some(p.password.trim()), None, None, None).map_err(s3err)?
+        };
+        let fixed_bucket = {
+            let b = site.s3_bucket.trim().trim_matches('/');
+            if b.is_empty() { None } else { Some(b.to_string()) }
+        };
+        let mut me = Self {
+            region,
+            creds,
+            path_style: site.s3_path_style,
+            fixed_bucket,
+            buckets: HashMap::new(),
+            be: be.clone(),
+            label,
+        };
+        // Verify the credentials early.
+        match me.fixed_bucket.clone() {
+            Some(b) => {
+                let bucket = me.bucket(&b)?;
+                bucket
+                    .list_page(String::new(), Some("/".into()), None, None, Some(1))
+                    .await
+                    .map_err(s3err)
+                    .with_context(|| format!("Cannot access bucket {b}"))?;
+            }
+            None => {
+                Bucket::list_buckets(me.region.clone(), me.creds.clone())
+                    .await
+                    .map_err(s3err)
+                    .context("Listing buckets failed (set a bucket in the site settings if your key cannot list all buckets)")?;
+            }
+        }
+        be.log(LogLevel::Status, &me.label, format!("S3 endpoint {} ready", me.region.endpoint()));
+        Ok(me)
+    }
+
+    fn bucket(&mut self, name: &str) -> Result<Box<Bucket>> {
+        if let Some(b) = self.buckets.get(name) {
+            return Ok(b.clone());
+        }
+        let mut b = Bucket::new(name, self.region.clone(), self.creds.clone()).map_err(s3err)?;
+        if self.path_style {
+            b = b.with_path_style();
+        }
+        self.buckets.insert(name.to_string(), b.clone());
+        Ok(b)
+    }
+
+    fn bucket_key(&mut self, path: &str) -> Result<(Box<Bucket>, String)> {
+        let (b, k) = split(path);
+        if b.is_empty() {
+            bail!("Operation not possible at the storage root; open a bucket first");
+        }
+        Ok((self.bucket(&b)?, k))
+    }
+
+    async fn list_all_keys(&mut self, bucket: &Bucket, prefix: &str) -> Result<Vec<String>> {
+        let results = bucket.list(prefix.to_string(), None).await.map_err(s3err)?;
+        Ok(results.into_iter().flat_map(|r| r.contents.into_iter().map(|o| o.key)).collect())
+    }
+}
+
+#[async_trait]
+impl RemoteFs for S3Fs {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities { chmod: false, raw_commands: false, resume_upload: false, needs_mkdir: false }
+    }
+
+    async fn home(&mut self) -> Result<String> {
+        Ok(match &self.fixed_bucket {
+            Some(b) => format!("/{b}"),
+            None => "/".to_string(),
+        })
+    }
+
+    async fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
+        let (bname, key) = split(path);
+        if bname.is_empty() {
+            self.be.log(LogLevel::Command, &self.label, "ListBuckets");
+            let resp = Bucket::list_buckets(self.region.clone(), self.creds.clone()).await.map_err(s3err)?;
+            let out: Vec<Entry> = resp
+                .buckets
+                .bucket
+                .iter()
+                .map(|b| Entry {
+                    name: b.name.clone(),
+                    kind: EntryKind::Dir,
+                    size: 0,
+                    modified: parse_time(&b.creation_date),
+                    perms: None,
+                    owner: None,
+                })
+                .collect();
+            return Ok(out);
+        }
+        let bucket = self.bucket(&bname)?;
+        let prefix = if key.is_empty() { String::new() } else { format!("{key}/") };
+        self.be.log(LogLevel::Command, &self.label, format!("ListObjectsV2 s3://{bname}/{prefix}"));
+        let pages = bucket.list(prefix.clone(), Some("/".to_string())).await.map_err(s3err)?;
+        let mut out = Vec::new();
+        for page in pages {
+            for cp in page.common_prefixes.unwrap_or_default() {
+                let name = cp.prefix.strip_prefix(&prefix).unwrap_or(&cp.prefix).trim_end_matches('/').to_string();
+                if !name.is_empty() {
+                    out.push(Entry { name, kind: EntryKind::Dir, size: 0, modified: None, perms: None, owner: None });
+                }
+            }
+            for o in page.contents {
+                if o.key == prefix {
+                    continue; // folder marker
+                }
+                let name = o.key.strip_prefix(&prefix).unwrap_or(&o.key).to_string();
+                if name.is_empty() || name.contains('/') {
+                    continue;
+                }
+                out.push(Entry {
+                    name,
+                    kind: EntryKind::File,
+                    size: o.size,
+                    modified: parse_time(&o.last_modified),
+                    perms: o.storage_class.clone(),
+                    owner: o.owner.as_ref().and_then(|ow| ow.display_name.clone()),
+                });
+            }
+        }
+        self.be.log(LogLevel::Status, &self.label, format!("Directory listing of {path} successful ({} entries)", out.len()));
+        Ok(out)
+    }
+
+    async fn stat(&mut self, path: &str) -> Result<Option<Entry>> {
+        let (bucket, key) = self.bucket_key(path)?;
+        if key.is_empty() {
+            return Ok(None);
+        }
+        match bucket.head_object(&key).await {
+            Ok((h, _)) => Ok(Some(Entry {
+                name: rname(path).to_string(),
+                kind: EntryKind::File,
+                size: h.content_length.unwrap_or(0).max(0) as u64,
+                modified: h.last_modified.as_deref().and_then(parse_time),
+                perms: None,
+                owner: None,
+            })),
+            Err(_) => Ok(None),
+        }
+    }
+
+    async fn mkdir(&mut self, path: &str) -> Result<()> {
+        let (bname, key) = split(path);
+        if key.is_empty() {
+            self.be.log(LogLevel::Command, &self.label, format!("CreateBucket {bname}"));
+            if let Region::Custom { region, .. } = &self.region
+                && region == "us-east-1"
+            {
+                // rust-s3 always sends a LocationConstraint for custom regions, but
+                // us-east-1 must be created without one (AWS, MinIO, Wasabi, moto...).
+                let bucket = self.bucket(&bname)?;
+                let url = bucket.presign_put("/", 300, None, None).await.map_err(s3err)?;
+                let resp = reqwest::Client::new().put(url).header(reqwest::header::CONTENT_LENGTH, "0").body(Vec::new()).send().await?;
+                if !resp.status().is_success() {
+                    let code = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    bail!("S3: CreateBucket failed ({code}): {body}");
+                }
+                return Ok(());
+            }
+            let cfg = BucketConfiguration::default();
+            if self.path_style {
+                Bucket::create_with_path_style(&bname, self.region.clone(), self.creds.clone(), cfg).await.map_err(s3err)?;
+            } else {
+                Bucket::create(&bname, self.region.clone(), self.creds.clone(), cfg).await.map_err(s3err)?;
+            }
+            return Ok(());
+        }
+        let bucket = self.bucket(&bname)?;
+        self.be.log(LogLevel::Command, &self.label, format!("PutObject s3://{bname}/{key}/"));
+        bucket.put_object(format!("{key}/"), &[]).await.map_err(s3err)?;
+        Ok(())
+    }
+
+    async fn delete_file(&mut self, path: &str) -> Result<()> {
+        let (bucket, key) = self.bucket_key(path)?;
+        self.be.log(LogLevel::Command, &self.label, format!("DeleteObject {key}"));
+        bucket.delete_object(&key).await.map_err(s3err)?;
+        Ok(())
+    }
+
+    async fn delete_dir(&mut self, path: &str) -> Result<()> {
+        let (bname, key) = split(path);
+        let bucket = self.bucket(&bname)?;
+        if key.is_empty() {
+            self.be.log(LogLevel::Command, &self.label, format!("DeleteBucket {bname}"));
+            bucket.delete().await.map_err(s3err)?;
+            self.buckets.remove(&bname);
+            return Ok(());
+        }
+        // remove the folder marker if present; prefixes vanish by themselves
+        let _ = bucket.delete_object(format!("{key}/")).await;
+        Ok(())
+    }
+
+    async fn rename(&mut self, from: &str, to: &str, is_dir: bool) -> Result<()> {
+        let (fb, fk) = split(from);
+        let (tb, tk) = split(to);
+        if fb != tb {
+            bail!("Moving between buckets is not supported");
+        }
+        if fk.is_empty() {
+            bail!("Buckets cannot be renamed");
+        }
+        let bucket = self.bucket(&fb)?;
+        if !is_dir {
+            self.be.log(LogLevel::Command, &self.label, format!("CopyObject {fk} -> {tk}"));
+            bucket.copy_object_internal(&fk, &tk).await.map_err(s3err)?;
+            bucket.delete_object(&fk).await.map_err(s3err)?;
+            return Ok(());
+        }
+        let src_prefix = format!("{fk}/");
+        let dst_prefix = format!("{tk}/");
+        let keys = self.list_all_keys(&bucket, &src_prefix).await?;
+        for k in &keys {
+            let nk = format!("{dst_prefix}{}", &k[src_prefix.len()..]);
+            self.be.log(LogLevel::Command, &self.label, format!("CopyObject {k} -> {nk}"));
+            bucket.copy_object_internal(k, &nk).await.map_err(s3err)?;
+        }
+        for k in &keys {
+            bucket.delete_object(k).await.map_err(s3err)?;
+        }
+        Ok(())
+    }
+
+    async fn download(&mut self, remote: &str, local: &Path, offset: u64, ctl: &TransferCtl) -> Result<()> {
+        let (bucket, key) = self.bucket_key(remote)?;
+        self.be.log(LogLevel::Command, &self.label, format!("GetObject {key}"));
+        let mut file = if offset > 0 {
+            let mut f = tokio::fs::OpenOptions::new().write(true).open(local).await?;
+            f.set_len(offset).await?;
+            use tokio::io::AsyncSeekExt;
+            f.seek(std::io::SeekFrom::Start(offset)).await?;
+            f
+        } else {
+            tokio::fs::File::create(local).await.with_context(|| format!("Cannot create {}", local.display()))?
+        };
+        let mut w = ProgressWriter::new(&mut file, ctl.clone());
+        let r = if offset > 0 {
+            bucket.get_object_range_to_writer(&key, offset, None, &mut w).await
+        } else {
+            bucket.get_object_to_writer(&key, &mut w).await
+        };
+        if ctl.cancelled() {
+            bail!(crate::backend::Cancelled);
+        }
+        r.map_err(s3err)?;
+        use tokio::io::AsyncWriteExt;
+        file.flush().await?;
+        Ok(())
+    }
+
+    async fn upload(&mut self, local: &Path, remote: &str, _offset: u64, ctl: &TransferCtl) -> Result<()> {
+        let (bucket, key) = self.bucket_key(remote)?;
+        if key.is_empty() {
+            bail!("Files must be uploaded into a bucket");
+        }
+        self.be.log(LogLevel::Command, &self.label, format!("PutObject {key}"));
+        let file = tokio::fs::File::open(local).await.with_context(|| format!("Cannot open {}", local.display()))?;
+        let mut r = ProgressReader::new(file, ctl.clone());
+        let res = bucket.put_object_stream(&mut r, &key).await;
+        if ctl.cancelled() {
+            bail!(crate::backend::Cancelled);
+        }
+        res.map_err(s3err)?;
+        Ok(())
+    }
+
+    async fn keepalive(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn close(&mut self) {}
+}

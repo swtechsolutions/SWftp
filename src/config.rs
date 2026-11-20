@@ -1,0 +1,705 @@
+//! Persistent configuration: saved sites (Site Manager), application settings and
+//! trusted host keys / certificates. Passwords are kept in the OS credential store
+//! (Windows Credential Manager, macOS Keychain, Secret Service on Linux).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::model::{FtpEncryption, FtpMode, LogonType, Protocol};
+
+const KEYRING_SERVICE: &str = "SWftp";
+/// Keyring service used before the app was renamed from SkyFTP; read once and migrated.
+const LEGACY_KEYRING_SERVICE: &str = "SkyFTP";
+
+pub fn config_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("SWFTP_CONFIG_DIR") {
+        return PathBuf::from(d);
+    }
+    let dir = directories::ProjectDirs::from("ca", "Southwest Tech Solutions", "SWftp")
+        .map(|d| d.config_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from(".swftp"));
+    migrate_legacy_config(&dir);
+    dir
+}
+
+/// Copy the configuration of the old "SkyFTP" name into the new folder (once, if the new one
+/// doesn't exist yet). The old folder is left in place.
+fn migrate_legacy_config(new_dir: &Path) {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| {
+        if new_dir.exists() {
+            return;
+        }
+        let Some(old) = directories::ProjectDirs::from("io", "SkyFTP", "SkyFTP").map(|d| d.config_dir().to_path_buf()) else {
+            return;
+        };
+        let Ok(rd) = std::fs::read_dir(&old) else { return };
+        if std::fs::create_dir_all(new_dir).is_err() {
+            return;
+        }
+        for item in rd.flatten() {
+            if item.file_type().is_ok_and(|t| t.is_file()) {
+                let _ = std::fs::copy(item.path(), new_dir.join(item.file_name()));
+            }
+        }
+        log::info!("Migrated configuration from {}", old.display());
+    });
+}
+
+static LOAD_WARNINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Problems found while loading configuration files (shown to the user at startup).
+pub fn take_load_warnings() -> Vec<String> {
+    LOAD_WARNINGS.lock().map(|mut w| std::mem::take(&mut *w)).unwrap_or_default()
+}
+
+fn load_json<T: for<'de> Deserialize<'de> + Default>(name: &str) -> T {
+    let path = config_dir().join(name);
+    match std::fs::read_to_string(&path) {
+        Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
+            log::warn!("Could not parse {}: {e}", path.display());
+            // Move the unreadable file aside under a unique name so it is never overwritten
+            // by the next save, and tell the user where it went.
+            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+            let backup = path.with_extension(format!("json.broken-{stamp}"));
+            let kept = std::fs::rename(&path, &backup).is_ok();
+            if let Ok(mut w) = LOAD_WARNINGS.lock() {
+                w.push(if kept {
+                    format!("{} could not be read ({e}).
+It was moved to {} and defaults are used.", path.display(), backup.display())
+                } else {
+                    format!("{} could not be read ({e}); defaults are used.", path.display())
+                });
+            }
+            T::default()
+        }),
+        Err(_) => T::default(),
+    }
+}
+
+fn save_json<T: Serialize>(name: &str, value: &T) -> Result<()> {
+    let dir = config_dir();
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join(name);
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(value)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- sites
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Bookmark {
+    pub name: String,
+    pub local: String,
+    pub remote: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Site {
+    pub id: Uuid,
+    pub name: String,
+    /// Folder in the site manager tree ("" = top level). Nested with '/'.
+    pub folder: String,
+    pub protocol: Protocol,
+    pub host: String,
+    pub port: u16,
+    pub logon: LogonType,
+    pub user: String,
+    /// Only used when the OS keyring is unavailable (or for imported sites until saved).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_password: Option<String>,
+    // FTP
+    pub encryption: FtpEncryption,
+    pub ftp_mode: FtpMode,
+    pub accept_invalid_certs: bool,
+    // SFTP
+    pub key_file: String,
+    // S3
+    pub s3_region: String,
+    pub s3_endpoint: String,
+    pub s3_bucket: String,
+    pub s3_path_style: bool,
+    // General
+    pub local_dir: String,
+    pub remote_dir: String,
+    pub sync_browsing: bool,
+    pub max_connections: u32,
+    pub comments: String,
+    pub bookmarks: Vec<Bookmark>,
+    pub color: Option<[u8; 3]>,
+}
+
+impl Default for Site {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: "New site".into(),
+            folder: String::new(),
+            protocol: Protocol::Ftp,
+            host: String::new(),
+            port: 0,
+            logon: LogonType::Normal,
+            user: String::new(),
+            fallback_password: None,
+            encryption: FtpEncryption::ExplicitIfAvailable,
+            ftp_mode: FtpMode::Passive,
+            accept_invalid_certs: false,
+            key_file: String::new(),
+            s3_region: "us-east-1".into(),
+            s3_endpoint: String::new(),
+            s3_bucket: String::new(),
+            s3_path_style: false,
+            local_dir: String::new(),
+            remote_dir: String::new(),
+            sync_browsing: false,
+            max_connections: 0,
+            comments: String::new(),
+            bookmarks: Vec::new(),
+            color: None,
+        }
+    }
+}
+
+impl Site {
+    pub fn effective_port(&self) -> u16 {
+        if self.port == 0 {
+            self.protocol.default_port(self.encryption)
+        } else {
+            self.port
+        }
+    }
+
+    pub fn display_host(&self) -> String {
+        match self.protocol {
+            Protocol::S3 if self.host.is_empty() && self.s3_endpoint.is_empty() => {
+                format!("s3://{}", self.s3_bucket)
+            }
+            Protocol::S3 if self.host.is_empty() => self.s3_endpoint.clone(),
+            _ => format!("{}://{}:{}", self.protocol.short(), self.host, self.effective_port()),
+        }
+    }
+
+    /// Read the stored password from the OS keyring (or fallback field).
+    pub fn load_password(&self) -> Option<String> {
+        let account = self.id.to_string();
+        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &account)
+            && let Ok(p) = entry.get_password()
+        {
+            return Some(p);
+        }
+        // Password saved under the old app name: move it to the new keyring entry.
+        if let Ok(old) = keyring::Entry::new(LEGACY_KEYRING_SERVICE, &account)
+            && let Ok(p) = old.get_password()
+        {
+            if keyring::Entry::new(KEYRING_SERVICE, &account).and_then(|e| e.set_password(&p)).is_ok() {
+                let _ = old.delete_credential();
+            }
+            return Some(p);
+        }
+        self.fallback_password.clone()
+    }
+
+    /// Store the password. Returns true if it went into the secure store.
+    pub fn store_password(&mut self, password: &str) -> bool {
+        if password.is_empty() {
+            self.forget_password();
+            return true;
+        }
+        match keyring::Entry::new(KEYRING_SERVICE, &self.id.to_string())
+            .and_then(|e| e.set_password(password))
+        {
+            Ok(()) => {
+                self.fallback_password = None;
+                true
+            }
+            Err(e) => {
+                log::warn!("OS keyring unavailable ({e}); storing password in config file");
+                self.fallback_password = Some(password.to_string());
+                false
+            }
+        }
+    }
+
+    pub fn forget_password(&mut self) {
+        for service in [KEYRING_SERVICE, LEGACY_KEYRING_SERVICE] {
+            if let Ok(entry) = keyring::Entry::new(service, &self.id.to_string()) {
+                let _ = entry.delete_credential();
+            }
+        }
+        self.fallback_password = None;
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SiteStore {
+    pub sites: Vec<Site>,
+    /// Folders that exist even when empty.
+    #[serde(default)]
+    pub folders: Vec<String>,
+}
+
+impl SiteStore {
+    pub fn load() -> Self {
+        load_json("sites.json")
+    }
+    pub fn save(&self) -> Result<()> {
+        save_json("sites.json", self)
+    }
+    pub fn get(&self, id: Uuid) -> Option<&Site> {
+        self.sites.iter().find(|s| s.id == id)
+    }
+    pub fn all_folders(&self) -> Vec<String> {
+        let mut set: Vec<String> = self.folders.clone();
+        for s in &self.sites {
+            if !s.folder.is_empty() && !set.contains(&s.folder) {
+                set.push(s.folder.clone());
+            }
+        }
+        set.sort_by_key(|f| f.to_lowercase());
+        set
+    }
+}
+
+// ---------------------------------------------------------------- settings
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ThemeChoice {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum OverwriteAction {
+    #[default]
+    Ask,
+    Overwrite,
+    OverwriteIfNewer,
+    OverwriteIfDifferentSize,
+    Resume,
+    Rename,
+    Skip,
+}
+
+impl OverwriteAction {
+    pub const ALL: [OverwriteAction; 7] = [
+        OverwriteAction::Ask,
+        OverwriteAction::Overwrite,
+        OverwriteAction::OverwriteIfNewer,
+        OverwriteAction::OverwriteIfDifferentSize,
+        OverwriteAction::Resume,
+        OverwriteAction::Rename,
+        OverwriteAction::Skip,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            OverwriteAction::Ask => "Ask",
+            OverwriteAction::Overwrite => "Overwrite",
+            OverwriteAction::OverwriteIfNewer => "Overwrite if source newer",
+            OverwriteAction::OverwriteIfDifferentSize => "Overwrite if size differs",
+            OverwriteAction::Resume => "Resume",
+            OverwriteAction::Rename => "Rename (keep both)",
+            OverwriteAction::Skip => "Skip",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RecentConnection {
+    pub protocol: Protocol,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: ThemeChoice,
+    pub ui_scale: f32,
+    pub concurrent_transfers: usize,
+    pub retries: u32,
+    pub timeout_secs: u64,
+    pub keepalive: bool,
+    pub default_overwrite_download: OverwriteAction,
+    pub default_overwrite_upload: OverwriteAction,
+    pub show_hidden_local: bool,
+    pub show_hidden_remote: bool,
+    pub confirm_delete: bool,
+    pub speed_limit_enabled: bool,
+    /// KiB/s, 0 = unlimited
+    pub speed_limit_down: u64,
+    pub speed_limit_up: u64,
+    pub dirs_first: bool,
+    pub preserve_timestamps: bool,
+    pub delete_to_trash: bool,
+    pub recent: Vec<RecentConnection>,
+    pub last_local_dir: String,
+    pub show_log: bool,
+    pub show_queue: bool,
+    pub show_tree: bool,
+    pub external_editor: String,
+    pub follow_symlinks: bool,
+    pub remember_quickconnect_password: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeChoice::Dark,
+            ui_scale: 1.0,
+            concurrent_transfers: 3,
+            retries: 2,
+            timeout_secs: 20,
+            keepalive: true,
+            default_overwrite_download: OverwriteAction::Ask,
+            default_overwrite_upload: OverwriteAction::Ask,
+            show_hidden_local: false,
+            show_hidden_remote: true,
+            confirm_delete: true,
+            speed_limit_enabled: false,
+            speed_limit_down: 0,
+            speed_limit_up: 0,
+            dirs_first: true,
+            preserve_timestamps: true,
+            delete_to_trash: true,
+            recent: Vec::new(),
+            last_local_dir: String::new(),
+            show_log: true,
+            show_queue: true,
+            show_tree: true,
+            external_editor: String::new(),
+            follow_symlinks: true,
+            remember_quickconnect_password: false,
+        }
+    }
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        load_json("settings.json")
+    }
+    pub fn save(&self) -> Result<()> {
+        save_json("settings.json", self)
+    }
+    pub fn push_recent(&mut self, r: RecentConnection) {
+        self.recent.retain(|x| x != &r);
+        self.recent.insert(0, r);
+        self.recent.truncate(10);
+    }
+}
+
+// ---------------------------------------------------------------- trust store
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustDecision {
+    Reject,
+    AcceptOnce,
+    AcceptAlways,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct TrustStore {
+    /// "host:port" -> "SHA256:..." SSH host key fingerprint
+    #[serde(default)]
+    pub ssh_hosts: HashMap<String, String>,
+    /// "host:port" -> list of trusted SHA-256 certificate fingerprints
+    #[serde(default)]
+    pub certs: HashMap<String, Vec<String>>,
+    #[serde(skip)]
+    session: HashSet<String>,
+}
+
+pub enum HostKeyStatus {
+    Trusted,
+    Unknown,
+    Changed { old: String },
+}
+
+impl TrustStore {
+    pub fn load() -> Self {
+        load_json("trust.json")
+    }
+    pub fn save(&self) -> Result<()> {
+        save_json("trust.json", self)
+    }
+
+    pub fn ssh_status(&self, host: &str, fingerprint: &str) -> HostKeyStatus {
+        if self.session.contains(&format!("ssh|{host}|{fingerprint}")) {
+            return HostKeyStatus::Trusted;
+        }
+        match self.ssh_hosts.get(host) {
+            Some(fp) if fp == fingerprint => HostKeyStatus::Trusted,
+            Some(fp) => HostKeyStatus::Changed { old: fp.clone() },
+            None => HostKeyStatus::Unknown,
+        }
+    }
+
+    pub fn trust_ssh(&mut self, host: &str, fingerprint: &str, always: bool) {
+        if always {
+            self.ssh_hosts.insert(host.to_string(), fingerprint.to_string());
+            let _ = self.save();
+        } else {
+            self.session.insert(format!("ssh|{host}|{fingerprint}"));
+        }
+    }
+
+    pub fn cert_trusted(&self, host: &str, fingerprint: &str) -> bool {
+        self.session.contains(&format!("tls|{host}|{fingerprint}"))
+            || self
+                .certs
+                .get(host)
+                .is_some_and(|v| v.iter().any(|f| f == fingerprint))
+    }
+
+    pub fn trust_cert(&mut self, host: &str, fingerprint: &str, always: bool) {
+        if always {
+            let v = self.certs.entry(host.to_string()).or_default();
+            if !v.iter().any(|f| f == fingerprint) {
+                v.push(fingerprint.to_string());
+            }
+            let _ = self.save();
+        } else {
+            self.session.insert(format!("tls|{host}|{fingerprint}"));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- FileZilla import
+
+/// Location of FileZilla's site manager file on this platform.
+pub fn filezilla_sitemanager_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("FileZilla").join("sitemanager.xml"))
+    }
+    #[cfg(not(windows))]
+    {
+        directories::BaseDirs::new().map(|b| b.config_dir().join("filezilla").join("sitemanager.xml"))
+    }
+}
+
+/// Decode FileZilla's server-path encoding, e.g. "1 0 4 home 3 web" -> "/home/web".
+fn decode_fz_path(s: &str) -> String {
+    let s = s.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if s.starts_with('/') {
+        return s.to_string();
+    }
+    let mut rest = s;
+    let next_token = |rest: &mut &str| -> Option<String> {
+        let r = rest.trim_start();
+        let end = r.find(' ').unwrap_or(r.len());
+        let tok = r[..end].to_string();
+        *rest = &r[end..];
+        if tok.is_empty() { None } else { Some(tok) }
+    };
+    let _server_type = next_token(&mut rest);
+    let prefix_len: usize = next_token(&mut rest).and_then(|t| t.parse().ok()).unwrap_or(0);
+    if prefix_len > 0 {
+        rest = rest.trim_start();
+        rest = &rest[prefix_len.min(rest.len())..];
+    }
+    let mut segments = Vec::new();
+    loop {
+        let Some(len_tok) = next_token(&mut rest) else { break };
+        let Ok(len) = len_tok.parse::<usize>() else { break };
+        let r = rest.strip_prefix(' ').unwrap_or(rest);
+        if len > r.len() {
+            break;
+        }
+        segments.push(r[..len].to_string());
+        rest = &r[len..];
+    }
+    format!("/{}", segments.join("/"))
+}
+
+/// Parse a FileZilla `sitemanager.xml` into sites.
+pub fn import_filezilla(path: &Path) -> Result<Vec<Site>> {
+    use base64::Engine;
+    use quick_xml::events::Event;
+    use quick_xml::reader::Reader;
+
+    let xml = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut reader = Reader::from_str(&xml);
+    reader.config_mut().trim_text(true);
+
+    let mut sites = Vec::new();
+    let mut folder_stack: Vec<String> = Vec::new();
+    let mut in_server = false;
+    let mut cur: HashMap<String, String> = HashMap::new();
+    let mut cur_tag = String::new();
+    let mut pass_base64 = false;
+    let mut awaiting_folder_name = false;
+    let mut depth_tags: Vec<String> = Vec::new();
+
+    loop {
+        match reader.read_event()? {
+            Event::Start(e) => {
+                let name = e.name().as_ref().to_string();
+                depth_tags.push(name.clone());
+                match name.as_str() {
+                    "Folder" => {
+                        folder_stack.push(String::new());
+                        awaiting_folder_name = true;
+                    }
+                    "Server" => {
+                        in_server = true;
+                        cur.clear();
+                        awaiting_folder_name = false;
+                    }
+                    _ if in_server => {
+                        cur_tag = name.clone();
+                        if name == "Pass" {
+                            pass_base64 = e.attributes().flatten().any(|a| {
+                                a.key.as_ref() == "encoding" && a.value.as_ref() == "base64"
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ev @ (Event::Text(_) | Event::GeneralRef(_)) => {
+                let text = match ev {
+                    Event::Text(t) => t.xml_content(quick_xml::XmlVersion::Implicit1_0).to_string(),
+                    Event::GeneralRef(r) => match &*r {
+                        "amp" => "&".into(),
+                        "lt" => "<".into(),
+                        "gt" => ">".into(),
+                        "quot" => "\"".into(),
+                        "apos" => "'".into(),
+                        other => other
+                            .strip_prefix("#x")
+                            .and_then(|h| u32::from_str_radix(h, 16).ok())
+                            .or_else(|| other.strip_prefix('#').and_then(|d| d.parse().ok()))
+                            .and_then(char::from_u32)
+                            .map(String::from)
+                            .unwrap_or_default(),
+                    },
+                    _ => unreachable!(),
+                };
+                if in_server && !cur_tag.is_empty() {
+                    cur.entry(cur_tag.clone()).or_default().push_str(&text);
+                } else if awaiting_folder_name && depth_tags.last().map(|s| s.as_str()) == Some("Folder") {
+                    if let Some(last) = folder_stack.last_mut() {
+                        last.push_str(text.trim());
+                    }
+                }
+            }
+            Event::End(e) => {
+                let name = e.name().as_ref().to_string();
+                depth_tags.pop();
+                match name.as_str() {
+                    "Folder" => {
+                        folder_stack.pop();
+                    }
+                    "Server" => {
+                        in_server = false;
+                        let get = |k: &str| cur.get(k).cloned().unwrap_or_default();
+                        let fz_proto: u32 = get("Protocol").parse().unwrap_or(0);
+                        let (protocol, encryption) = match fz_proto {
+                            1 => (Protocol::Sftp, FtpEncryption::ExplicitIfAvailable),
+                            3 => (Protocol::Ftp, FtpEncryption::Implicit),
+                            4 => (Protocol::Ftp, FtpEncryption::RequireExplicit),
+                            6 => (Protocol::Ftp, FtpEncryption::Plain),
+                            5 => (Protocol::S3, FtpEncryption::ExplicitIfAvailable),
+                            _ => (Protocol::Ftp, FtpEncryption::ExplicitIfAvailable),
+                        };
+                        let logon = match get("Logontype").parse::<u32>().unwrap_or(1) {
+                            0 => LogonType::Anonymous,
+                            2 | 3 => LogonType::AskPassword,
+                            5 => LogonType::KeyFile,
+                            _ => LogonType::Normal,
+                        };
+                        let pass_raw = get("Pass");
+                        let password = if pass_base64 {
+                            base64::engine::general_purpose::STANDARD
+                                .decode(pass_raw.trim())
+                                .ok()
+                                .and_then(|b| String::from_utf8(b).ok())
+                                .unwrap_or_default()
+                        } else {
+                            pass_raw
+                        };
+                        let name = get("Name");
+                        let site = Site {
+                            name: if name.is_empty() { get("Host") } else { name },
+                            folder: folder_stack.iter().filter(|f| !f.is_empty()).cloned().collect::<Vec<_>>().join("/"),
+                            protocol,
+                            encryption,
+                            host: get("Host"),
+                            port: get("Port").parse().unwrap_or(0),
+                            logon,
+                            user: get("User"),
+                            fallback_password: if password.is_empty() { None } else { Some(password) },
+                            ftp_mode: match get("PasvMode").as_str() {
+                                "MODE_ACTIVE" => FtpMode::Active,
+                                _ => FtpMode::Passive,
+                            },
+                            key_file: get("Keyfile"),
+                            local_dir: get("LocalDir"),
+                            remote_dir: decode_fz_path(&get("RemoteDir")),
+                            sync_browsing: get("SyncBrowsing") == "1",
+                            comments: get("Comments"),
+                            ..Site::default()
+                        };
+                        sites.push(site);
+                        cur.clear();
+                    }
+                    _ => cur_tag.clear(),
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(sites)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fz_path() {
+        assert_eq!(decode_fz_path("1 0 4 home 3 web"), "/home/web");
+        assert_eq!(decode_fz_path("1 0 8 my files"), "/my files");
+        assert_eq!(decode_fz_path(""), "");
+    }
+
+    #[test]
+    fn fz_import() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<FileZilla3><Servers>
+  <Folder expanded="1">Work
+    <Server><Host>ftp.example.com</Host><Port>21</Port><Protocol>4</Protocol><Type>0</Type>
+      <User>bob</User><Pass encoding="base64">c2VjcmV0</Pass><Logontype>1</Logontype>
+      <Name>Example</Name><RemoteDir>1 0 4 home</RemoteDir></Server>
+  </Folder>
+  <Server><Host>sftp.example.com</Host><Port>22</Port><Protocol>1</Protocol><User>al</User><Logontype>2</Logontype><Name>S</Name></Server>
+</Servers></FileZilla3>"#;
+        let dir = std::env::temp_dir().join(format!("swftp-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("sm.xml");
+        std::fs::write(&p, xml).unwrap();
+        let sites = import_filezilla(&p).unwrap();
+        assert_eq!(sites.len(), 2);
+        assert_eq!(sites[0].folder, "Work");
+        assert_eq!(sites[0].encryption, FtpEncryption::RequireExplicit);
+        assert_eq!(sites[0].fallback_password.as_deref(), Some("secret"));
+        assert_eq!(sites[0].remote_dir, "/home");
+        assert_eq!(sites[1].protocol, Protocol::Sftp);
+        assert_eq!(sites[1].logon, LogonType::AskPassword);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
