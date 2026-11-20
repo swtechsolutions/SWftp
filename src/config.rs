@@ -57,10 +57,11 @@ pub fn take_load_warnings() -> Vec<String> {
     LOAD_WARNINGS.lock().map(|mut w| std::mem::take(&mut *w)).unwrap_or_default()
 }
 
-fn load_json<T: for<'de> Deserialize<'de> + Default>(name: &str) -> T {
+pub(crate) fn load_json<T: for<'de> Deserialize<'de> + Default>(name: &str) -> T {
     let path = config_dir().join(name);
     match std::fs::read_to_string(&path) {
-        Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
+        // Editors such as Notepad / PowerShell may prepend a UTF-8 byte-order mark.
+        Ok(s) => serde_json::from_str(s.strip_prefix('\u{feff}').unwrap_or(&s)).unwrap_or_else(|e| {
             log::warn!("Could not parse {}: {e}", path.display());
             // Move the unreadable file aside under a unique name so it is never overwritten
             // by the next save, and tell the user where it went.
@@ -81,7 +82,7 @@ It was moved to {} and defaults are used.", path.display(), backup.display())
     }
 }
 
-fn save_json<T: Serialize>(name: &str, value: &T) -> Result<()> {
+pub(crate) fn save_json<T: Serialize + ?Sized>(name: &str, value: &T) -> Result<()> {
     let dir = config_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join(name);

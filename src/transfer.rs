@@ -11,20 +11,21 @@ use std::time::{Instant, SystemTime};
 use anyhow::{Result, bail};
 use chrono::{DateTime, Local};
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::backend::{Backend, FileInfo, LogLevel, OverwriteReply, Prompt, TransferCtl, is_cancelled};
-use crate::config::{OverwriteAction, Settings};
+use crate::config::{OverwriteAction, Settings, Site};
 use crate::model::{rjoin, rparent};
 use crate::remote::{self, Conn, ConnectParams};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Direction {
     Download,
     Upload,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     File,
     /// Create an (empty) directory on the target side.
@@ -100,6 +101,42 @@ pub struct NewTransfer {
     pub after: After,
     pub forced: Option<OverwriteAction>,
     pub remote_mtime: Option<DateTime<Local>>,
+}
+
+/// State of a transfer as saved in `queue.json` so the queue survives a restart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SavedState {
+    Queued,
+    Failed(String),
+    Cancelled,
+}
+
+/// A queued or failed transfer as written to disk. Never contains a password: the site is
+/// stored without its fallback password and secrets are looked up again on restore.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedTransfer {
+    pub dir: Direction,
+    pub kind: Kind,
+    pub local: PathBuf,
+    pub remote: String,
+    pub size: u64,
+    pub site: Site,
+    #[serde(default)]
+    pub remote_mtime: Option<DateTime<Local>>,
+    #[serde(default)]
+    pub forced: Option<OverwriteAction>,
+    pub state: SavedState,
+}
+
+const QUEUE_FILE: &str = "queue.json";
+
+/// Transfers saved by the previous session (empty if none).
+pub fn load_saved() -> Vec<SavedTransfer> {
+    crate::config::load_json(QUEUE_FILE)
+}
+
+pub fn save_saved(items: &[SavedTransfer]) -> Result<()> {
+    crate::config::save_json(QUEUE_FILE, &items)
 }
 
 pub struct Completed {
@@ -231,6 +268,94 @@ impl TransferQueue {
             resumed_from: Arc::new(AtomicU64::new(0)),
         });
         id
+    }
+
+    /// Queued, running and failed transfers in a form that can be saved to disk.
+    /// "View/Edit" downloads are temporary and left out; running transfers come back as
+    /// queued and resume where they stopped.
+    pub fn snapshot(&self) -> Vec<SavedTransfer> {
+        let saved = |t: &Transfer, state: SavedState| {
+            let mut site = t.site.site.clone();
+            site.fallback_password = None;
+            let mut forced = t.forced;
+            if t.status == Status::Running && matches!(forced, None | Some(OverwriteAction::Overwrite)) {
+                forced = Some(OverwriteAction::Resume);
+            }
+            SavedTransfer {
+                dir: t.dir,
+                kind: t.kind,
+                local: t.local.clone(),
+                remote: t.remote.clone(),
+                size: t.size,
+                site,
+                remote_mtime: t.remote_mtime,
+                forced,
+                state,
+            }
+        };
+        let active = self.active.iter().filter(|t| t.after == After::Nothing).map(|t| saved(t, SavedState::Queued));
+        let failed = self.failed.iter().filter(|t| t.after == After::Nothing).map(|t| {
+            saved(
+                t,
+                match &t.status {
+                    Status::Failed(m) => SavedState::Failed(m.clone()),
+                    _ => SavedState::Cancelled,
+                },
+            )
+        });
+        active.chain(failed).collect()
+    }
+
+    /// Cheap fingerprint of what [`snapshot`](Self::snapshot) would save, used to decide
+    /// when the queue file needs rewriting. Ignores progress and queued→running changes.
+    pub fn persist_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for (list, t) in self.active.iter().map(|t| (0u8, t)).chain(self.failed.iter().map(|t| (1u8, t))) {
+            if t.after != After::Nothing {
+                continue;
+            }
+            (list, t.id, t.forced.map(|f| f as u8)).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Re-add transfers saved by a previous session. `params` supplies the connection
+    /// details (with the password resolved) for each saved site.
+    pub fn restore(&mut self, items: Vec<SavedTransfer>, mut params: impl FnMut(&Site) -> Arc<ConnectParams>) {
+        for s in items {
+            let site = params(&s.site);
+            self.add(NewTransfer {
+                dir: s.dir,
+                kind: s.kind,
+                local: s.local,
+                remote: s.remote,
+                size: s.size,
+                site,
+                after: After::Nothing,
+                forced: s.forced,
+                remote_mtime: s.remote_mtime,
+            });
+            let status = match s.state {
+                SavedState::Queued => continue,
+                SavedState::Failed(m) => Status::Failed(m),
+                SavedState::Cancelled => Status::Cancelled,
+            };
+            if let Some(mut t) = self.active.pop() {
+                t.status = status;
+                self.failed.push(t);
+            }
+        }
+    }
+
+    /// Supply connection details (e.g. a password typed in later) for every queued or
+    /// failed transfer of one site.
+    pub fn set_site_params(&mut self, site_id: Uuid, params: Arc<ConnectParams>) {
+        for t in self.active.iter_mut().chain(self.failed.iter_mut()) {
+            if t.site.site.id == site_id && t.status != Status::Running {
+                t.site = params.clone();
+            }
+        }
     }
 
     pub fn running(&self) -> usize {
@@ -726,4 +851,66 @@ async fn ensure_remote_dir(conn: &mut Conn, pool: &Pool, site: Uuid, dir: &str) 
         pool.mark_dir(site, &cur);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params(name: &str) -> Arc<ConnectParams> {
+        let site = Site { name: name.into(), host: "example.com".into(), fallback_password: Some("hunter2".into()), ..Site::default() };
+        Arc::new(ConnectParams { site, password: "hunter2".into() })
+    }
+
+    fn item(q: &mut TransferQueue, site: &Arc<ConnectParams>, remote: &str, after: After) -> u64 {
+        q.add(NewTransfer {
+            dir: Direction::Download,
+            kind: Kind::File,
+            local: PathBuf::from(format!("C:/tmp{remote}")),
+            remote: remote.into(),
+            size: 42,
+            site: site.clone(),
+            after,
+            forced: None,
+            remote_mtime: None,
+        })
+    }
+
+    #[test]
+    fn snapshot_roundtrip_without_secrets() {
+        let a = params("A");
+        let mut q = TransferQueue::default();
+        item(&mut q, &a, "/one", After::Nothing);
+        let running = item(&mut q, &a, "/two", After::Nothing);
+        let cancelled = item(&mut q, &a, "/three", After::Nothing);
+        item(&mut q, &a, "/edit-temp", After::Edit);
+        q.active.iter_mut().find(|t| t.id == running).unwrap().status = Status::Running;
+        q.cancel(cancelled);
+
+        let fp = q.persist_fingerprint();
+        let saved = q.snapshot();
+        let json = serde_json::to_string(&saved).unwrap();
+        assert!(!json.contains("hunter2"), "password leaked into queue file");
+        assert_eq!(saved.len(), 3, "View/Edit downloads are not persisted");
+        let two = saved.iter().find(|s| s.remote == "/two").unwrap();
+        assert_eq!(two.state, SavedState::Queued);
+        assert_eq!(two.forced, Some(OverwriteAction::Resume), "interrupted transfers resume");
+
+        // Starting a transfer must not count as a change worth saving.
+        q.active[0].status = Status::Running;
+        assert_eq!(q.persist_fingerprint(), fp);
+
+        let loaded: Vec<SavedTransfer> = serde_json::from_str(&json).unwrap();
+        let mut r = TransferQueue::default();
+        let b = params("B");
+        r.restore(loaded, |_| b.clone());
+        assert_eq!(r.queued(), 2);
+        assert_eq!(r.failed.len(), 1);
+        assert_eq!(r.failed[0].status, Status::Cancelled);
+        assert_eq!(r.active[0].remote, "/one", "order is kept");
+
+        let c = params("C");
+        r.set_site_params(b.site.id, c.clone());
+        assert!(r.active.iter().chain(&r.failed).all(|t| Arc::ptr_eq(&t.site, &c)));
+    }
 }

@@ -44,6 +44,7 @@ Built for Windows first; everything is pure Rust (rustls + ring, russh, egui), s
 - Resume for FTP (REST/APPE), SFTP (offset) and S3 downloads (ranged GET). Automatic retries resume where they stopped.
 - Speed limits (download/upload, KiB/s), pause/resume the queue, cancel, move to top/bottom, retry failed, failed/successful lists.
 - Timestamps preserved in both directions (where the server allows).
+- The queue survives restarts: queued and failed transfers are saved and come back paused at the next start (interrupted transfers resume). Passwords are never written to the queue file; if one isn't stored, it is asked for when the queue resumes.
 - Message log with command/response/error colouring.
 
 ## Building
@@ -78,6 +79,7 @@ Platform specifics are already handled in code: config lives in `~/.config/swftp
 | `sites.json` | Site Manager entries and folders (no passwords) |
 | `settings.json` | Preferences, recent connections |
 | `trust.json` | Trusted SSH host keys and TLS certificate fingerprints |
+| `queue.json` | Pending and failed transfers from the last session (no passwords) |
 
 Location: `%APPDATA%\Southwest Tech Solutions\SWftp\config` on Windows, `~/.config/swftp` on Linux. Override it with `SWFTP_CONFIG_DIR`. Settings and saved passwords from the earlier *SkyFTP* name are carried over automatically on first start. *Help → Open configuration folder* opens it.
 

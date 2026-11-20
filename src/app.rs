@@ -1,6 +1,6 @@
 //! The application: connection tabs, dual panes, transfer queue, log and dialogs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
@@ -15,7 +15,7 @@ use crate::local;
 use crate::model::{Entry, FtpEncryption, LogonType, Protocol, human_size, mode_to_string, rjoin, rname, rparent, string_to_mode};
 use crate::remote::{Capabilities, ConnectParams};
 use crate::session::{self, ChmodApply, SessionCmd, SessionEvent, SessionHandle};
-use crate::transfer::{After, Direction, Kind, NewTransfer, TransferQueue};
+use crate::transfer::{self, After, Direction, Kind, NewTransfer, TransferQueue};
 use crate::ui::pane::{Mark, Pane, PaneAction, Side};
 use crate::ui::site_manager::{SiteManager, SiteManagerAction};
 use crate::ui::{queue_view, settings_view, theme};
@@ -71,6 +71,8 @@ enum InputKind {
     RawCommand,
     Bookmark,
     AskPassword(Box<Site>, bool),
+    /// Password for transfers restored from the last session.
+    QueuePassword(Box<Site>),
 }
 
 enum Dialog {
@@ -132,6 +134,10 @@ pub struct SwApp {
     next_tab: u64,
     next_tree: u64,
     queue: TransferQueue,
+    /// Sites of restored transfers whose password must be asked before they can run.
+    queue_needs_password: HashSet<Uuid>,
+    queue_saved_fp: u64,
+    queue_saved_at: Instant,
     quick: Quick,
     site_manager: Option<SiteManager>,
     settings_draft: Option<Settings>,
@@ -176,6 +182,9 @@ impl SwApp {
             next_tab: 1,
             next_tree: 1,
             queue: TransferQueue::default(),
+            queue_needs_password: HashSet::new(),
+            queue_saved_fp: 0,
+            queue_saved_at: Instant::now(),
             quick: Quick { protocol: Protocol::Ftp, host: String::new(), user: String::new(), pass: String::new(), port: String::new() },
             site_manager: None,
             settings_draft: None,
@@ -194,6 +203,7 @@ impl SwApp {
         app.apply_limits();
         app.new_tab(local_start);
         app.be.log(LogLevel::Status, "SWftp", format!("SWftp {} ready", env!("CARGO_PKG_VERSION")));
+        app.restore_queue();
         let warnings = crate::config::take_load_warnings();
         if !warnings.is_empty() {
             app.dialog = Some(Dialog::Message { title: "Configuration problem".into(), text: warnings.join("
@@ -213,6 +223,100 @@ impl SwApp {
             app.quick_connect();
         }
         app
+    }
+
+    // ------------------------------------------------------------ queue persistence
+
+    /// Load transfers left over from the last session. They come back paused (like
+    /// FileZilla) so nothing connects until the user chooses "Process queue".
+    fn restore_queue(&mut self) {
+        let saved = transfer::load_saved();
+        if saved.is_empty() {
+            return;
+        }
+        let mut cache: HashMap<Uuid, Arc<ConnectParams>> = HashMap::new();
+        let mut needs = HashSet::new();
+        let sites = &self.sites;
+        self.queue.restore(saved, |s| {
+            cache
+                .entry(s.id)
+                .or_insert_with(|| {
+                    // Prefer the Site Manager's current copy so edits made since are honoured.
+                    let stored = sites.get(s.id);
+                    let site = stored.cloned().unwrap_or_else(|| s.clone());
+                    let password = match site.logon {
+                        LogonType::Anonymous | LogonType::Agent => Some(String::new()),
+                        LogonType::AskPassword => None,
+                        _ => site.load_password().or_else(|| stored.map(|_| String::new())),
+                    };
+                    if password.is_none() {
+                        needs.insert(site.id);
+                    }
+                    Arc::new(ConnectParams { site, password: password.unwrap_or_default() })
+                })
+                .clone()
+        });
+        self.queue_needs_password = needs;
+        self.queue_saved_fp = self.queue.persist_fingerprint();
+        let queued = self.queue.queued();
+        let failed = self.queue.failed.len();
+        if queued > 0 {
+            self.queue.paused = true;
+            self.bottom = BottomTab::Queue;
+            let msg = format!("Restored {queued} queued transfer(s) from the last session — press Resume to start them");
+            self.be.log(LogLevel::Status, "SWftp", msg.clone());
+            self.notify(msg, false);
+        } else if failed > 0 {
+            self.be.log(LogLevel::Status, "SWftp", format!("Restored {failed} failed transfer(s) from the last session"));
+        }
+    }
+
+    /// Write the queue to disk when it has changed (at most every two seconds).
+    fn autosave_queue(&mut self, ctx: &egui::Context) {
+        let fp = self.queue.persist_fingerprint();
+        if fp == self.queue_saved_fp {
+            return;
+        }
+        let wait = std::time::Duration::from_secs(2);
+        if self.queue_saved_at.elapsed() < wait {
+            ctx.request_repaint_after(wait - self.queue_saved_at.elapsed());
+            return;
+        }
+        self.save_queue();
+    }
+
+    fn save_queue(&mut self) {
+        self.queue_saved_fp = self.queue.persist_fingerprint();
+        self.queue_saved_at = Instant::now();
+        if let Err(e) = transfer::save_saved(&self.queue.snapshot()) {
+            self.be.log(LogLevel::Error, "SWftp", format!("Saving the transfer queue failed: {e:#}"));
+        }
+    }
+
+    /// Restored transfers can't run until their password is known: if the queue is about
+    /// to process one, pause and ask for it.
+    fn check_queue_passwords(&mut self) {
+        if self.queue.paused || self.queue_needs_password.is_empty() {
+            return;
+        }
+        let waiting = self
+            .queue
+            .active
+            .iter()
+            .find(|t| t.status == transfer::Status::Queued && self.queue_needs_password.contains(&t.site.site.id))
+            .map(|t| t.site.site.clone());
+        let Some(site) = waiting else { return };
+        self.queue.paused = true;
+        if self.dialog.is_some() {
+            return; // another dialog is open; the user can resume the queue afterwards
+        }
+        self.dialog = Some(Dialog::Input {
+            title: format!("Password for {}", if site.name.is_empty() { &site.host } else { &site.name }),
+            label: format!("Queued transfers from the last session need the password for {}@{}", site.user, site.display_host()),
+            value: String::new(),
+            kind: InputKind::QueuePassword(Box::new(site)),
+            tab: 0,
+        });
     }
 
     fn apply_limits(&self) {
@@ -1762,7 +1866,7 @@ impl SwApp {
                     ui.heading(title.as_str());
                     ui.add_space(4.0);
                     ui.label(label.as_str());
-                    let pw = matches!(kind, InputKind::AskPassword(..));
+                    let pw = matches!(kind, InputKind::AskPassword(..) | InputKind::QueuePassword(..));
                     let r = ui.add(egui::TextEdit::singleline(value).password(pw).desired_width(f32::INFINITY));
                     if !r.has_focus() && !r.lost_focus() {
                         r.request_focus();
@@ -1994,6 +2098,14 @@ impl SwApp {
     }
 
     fn apply_input(&mut self, tab: u64, kind: InputKind, value: String) {
+        if let InputKind::QueuePassword(site) = kind {
+            // Passwords are used exactly as typed (no trimming).
+            self.queue_needs_password.remove(&site.id);
+            self.queue.set_site_params(site.id, Arc::new(ConnectParams { site: *site, password: value }));
+            // Resume; any other site still missing a password is asked for next.
+            self.queue.paused = false;
+            return;
+        }
         let value = value.trim().to_string();
         if value.is_empty() && !matches!(kind, InputKind::AskPassword(..)) {
             return;
@@ -2062,7 +2174,7 @@ impl SwApp {
                     self.notify("Save this connection in the Site Manager to use bookmarks", true);
                 }
             }
-            InputKind::AskPassword(..) => {}
+            InputKind::AskPassword(..) | InputKind::QueuePassword(..) => {}
         }
     }
 
@@ -2440,7 +2552,9 @@ impl eframe::App for SwApp {
         }
         self.process_sessions();
         self.process_completed();
+        self.check_queue_passwords();
         self.queue.pump(&self.be, &self.settings);
+        self.autosave_queue(ctx);
         // keep repainting while things are moving
         let busy = !self.queue.active.is_empty() || self.tabs.iter().any(|t| t.busy || t.state == ConnState::Connecting || t.refresh_remote_at.is_some() || t.refresh_local_at.is_some());
         if busy || !self.edits.is_empty() {
@@ -2475,6 +2589,8 @@ impl eframe::App for SwApp {
 
     fn on_exit(&mut self) {
         self.save_settings();
+        // Save before cancelling, which would otherwise mark everything as cancelled.
+        self.save_queue();
         self.queue.cancel_all();
         let pool = self.queue.pool.clone();
         let _ = self._rt.block_on(async move {
