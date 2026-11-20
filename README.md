@@ -62,6 +62,24 @@ Built for Windows first; everything is pure Rust (rustls + ring, russh, egui), s
    ```
    The self-contained executable is `target\release\swftp.exe`. No DLLs or runtime are needed beyond what Windows ships with.
 
+### Windows installer
+
+```
+winget install JRSoftware.InnoSetup        # once
+powershell -ExecutionPolicy Bypass -File installer\build.ps1
+```
+
+This builds the release exe and `dist\SWftp-<version>-setup.exe` (the version comes from `Cargo.toml`). The installer adds a Start menu entry, an optional desktop shortcut and an uninstaller in *Apps & features*, and closes and restarts a running SWftp when upgrading. It installs for all users by default, or just for the current user without admin rights.
+
+Unattended installs for deployment:
+
+```
+SWftp-0.1.0-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS        (or /CURRENTUSER)
+"C:\Program Files\SWftp\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES               (uninstall)
+```
+
+Uninstalling keeps settings, saved sites and stored passwords, as FileZilla does. The installer is not code-signed, so Windows SmartScreen will warn on first run until it is signed with a code-signing certificate.
+
 ### Linux
 
 ```bash

@@ -1,0 +1,31 @@
+# Builds the SWftp installers into dist\.
+#   powershell -ExecutionPolicy Bypass -File installer\build.ps1
+# Needs Rust plus Inno Setup 6 (winget install JRSoftware.InnoSetup).
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location $root
+$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+
+$version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+Write-Host "SWftp $version"
+
+cargo build --release
+if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+cargo run --quiet --example write_icon -- installer\swftp.ico
+if ($LASTEXITCODE -ne 0) { throw "writing the icon failed" }
+New-Item -ItemType Directory -Force dist | Out-Null
+
+$iscc = @(
+    (Get-Command iscc -ErrorAction SilentlyContinue).Source,
+    "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+    "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+    "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+if ($iscc) {
+    & $iscc /Q "/DAppVersion=$version" installer\swftp.iss
+    if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+    Write-Host "Built dist\SWftp-$version-setup.exe"
+} else {
+    Write-Warning "Inno Setup not found; skipping the .exe installer"
+}
