@@ -1842,6 +1842,9 @@ impl SwApp {
     }
 
     fn bottom_panel(&mut self, ui: &mut egui::Ui) {
+        // An egui panel takes the height of its contents, so with a short view (e.g. the empty
+        // queue message) a drag-resize would snap back. Claim the full dragged height.
+        ui.set_min_height(ui.max_rect().height());
         ui.horizontal(|ui| {
             let failed = self.queue.failed.len();
             let tabs = [
