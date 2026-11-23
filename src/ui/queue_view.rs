@@ -25,6 +25,8 @@ fn table(ui: &mut egui::Ui, id: &str, items: &[Transfer], show_progress: bool) -
         .striped(true)
         .resizable(true)
         .auto_shrink([false, false])
+        // the default (200px) keeps the bottom panel from being dragged smaller
+        .min_scrolled_height(0.0)
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
         .sense(egui::Sense::click())
         .column(Column::exact(24.0))
@@ -204,7 +206,7 @@ pub fn log(ui: &mut egui::Ui, be: &Backend) {
     });
     let row_h = 18.0;
     let n = be.with_log(|l| l.len());
-    egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show_rows(ui, row_h, n, |ui, range| {
+    egui::ScrollArea::vertical().auto_shrink([false, false]).min_scrolled_height(0.0).stick_to_bottom(true).show_rows(ui, row_h, n, |ui, range| {
         be.with_log(|l| {
             for line in l.range(range) {
                 let (tag, color) = match line.level {
