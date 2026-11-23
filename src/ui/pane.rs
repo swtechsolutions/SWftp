@@ -337,6 +337,11 @@ impl Pane {
         let text_color = ui.visuals().text_color();
         let weak = ui.visuals().weak_text_color();
 
+        // The background catches clicks, drops and the context menu on the empty area. It must be
+        // registered *before* the rows: egui gives clicks to the widget registered last, so a
+        // background added after the table would swallow every row click and right-click.
+        let bg_rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), avail.max(60.0)));
+        let bg = ui.interact(bg_rect, ui.id().with(("pane-bg", tab_id, is_local)), Sense::click());
         let table_resp = ui
             .scope(|ui| {
                 ui.set_min_height(avail.max(60.0));
@@ -473,8 +478,7 @@ impl Pane {
             })
             .response;
 
-        // background interactions: drop target + empty-area context menu
-        let bg = ui.interact(table_resp.rect, ui.id().with(("pane-bg", tab_id, is_local)), Sense::click());
+        // background interactions: drop target + empty-area context menu (registered above)
         if let Some(p) = bg.dnd_hover_payload::<DragPayload>()
             && p.from != self.side
         {
@@ -746,3 +750,65 @@ pub fn natord(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pane() -> Pane {
+        let mut p = Pane::new(Side::Remote, "/".into(), false);
+        let e = Entry { name: "sub".into(), kind: EntryKind::Dir, size: 0, modified: None, perms: None, owner: None };
+        p.set_entries("/".into(), vec![e], false);
+        p
+    }
+
+    /// Run frames with the given pointer events (one batch per frame) and collect the actions.
+    fn run(p: &mut Pane, frames: Vec<Vec<egui::Event>>) -> Vec<PaneAction> {
+        let ctx = egui::Context::default();
+        let mut out = Vec::new();
+        for (i, events) in std::iter::once(Vec::new()).chain(frames).enumerate() {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))),
+                time: Some(i as f64 * 0.05),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    out.extend(p.show(ui, 1, true, Capabilities::default(), &HashMap::new(), true, true, false, false));
+                });
+            });
+        }
+        out
+    }
+
+    fn click(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE },
+        ]
+    }
+
+    /// Rows must receive clicks: the pane background (empty-area menu, drop target) used to be
+    /// registered on top of the table and swallowed every row click.
+    #[test]
+    fn double_click_and_right_click_reach_rows() {
+        let mut found = false;
+        for y in (10..300).step_by(4) {
+            let pos = egui::pos2(60.0, y as f32);
+            let mut p = pane();
+            let b = egui::PointerButton::Primary;
+            let acts = run(&mut p, vec![click(pos, b, true), click(pos, b, false), click(pos, b, true), click(pos, b, false)]);
+            if acts.iter().any(|a| matches!(a, PaneAction::Activate(n) if n == "sub")) {
+                found = true;
+                // a right-click on the same row selects it (and opens the row menu)
+                let mut p = pane();
+                let b = egui::PointerButton::Secondary;
+                run(&mut p, vec![click(pos, b, true), click(pos, b, false)]);
+                assert!(p.selected.contains("sub"), "right-click did not reach the row");
+                break;
+            }
+        }
+        assert!(found, "double-clicking a folder row never produced Activate");
+    }
+}

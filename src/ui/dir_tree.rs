@@ -183,17 +183,40 @@ impl DirTree {
             self.synced = Some(current.clone());
         }
 
+        // The folders leading to the current one are always shown, even while (or if) their
+        // parents' listings are missing: a server may refuse to list "/" or a parent folder, and
+        // the folder you landed in must still be visible in the tree.
+        let mut chain: HashMap<String, String> = HashMap::new(); // parent -> child on the path
+        {
+            let mut cur = current.clone();
+            while let Some(par) = self.parent(&cur) {
+                chain.insert(par.clone(), cur);
+                cur = par;
+            }
+        }
+
         // Flatten the visible part of the tree (depth-first), loading open folders on the way.
         let mut rows: Vec<(String, usize)> = Vec::new();
+        let mut has_kids: HashSet<String> = HashSet::new();
         let mut stack = vec![(self.root(), 0usize)];
         while let Some((p, depth)) = stack.pop() {
             if self.expanded.contains(&p) {
                 self.ensure_loaded(&p, &current, show_hidden, &mut actions);
-                if let Some(kids) = self.children.get(&p) {
-                    for k in kids.iter().rev() {
-                        stack.push((k.clone(), depth + 1));
-                    }
+                let mut kids = self.children.get(&p).cloned().unwrap_or_default();
+                if let Some(c) = chain.get(&p)
+                    && !kids.contains(c)
+                {
+                    kids.push(c.clone());
+                    kids.sort_by(|a, b| natord(a, b));
                 }
+                if !kids.is_empty() {
+                    has_kids.insert(p.clone());
+                }
+                for k in kids.into_iter().rev() {
+                    stack.push((k, depth + 1));
+                }
+            } else if chain.contains_key(&p) {
+                has_kids.insert(p.clone());
             }
             rows.push((p, depth));
         }
@@ -218,7 +241,7 @@ impl DirTree {
                 for (p, depth) in &rows[range.clone()] {
                     let is_current = *p == current;
                     let is_open = self.expanded.contains(p);
-                    let known_empty = self.children.get(p).is_some_and(|k| k.is_empty());
+                    let known_empty = !has_kids.contains(p) && self.children.get(p).is_some_and(|k| k.is_empty());
                     let loading = self.requested.contains(p);
                     let label = self.label(p);
 
