@@ -207,6 +207,11 @@ async fn exec(conn: &mut Conn, cmd: &SessionCmd, cx: &Ctx) -> Result<()> {
             }
         }
         SessionCmd::Rename { from, to, is_dir } => {
+            // Many FTP servers and S3 silently replace an existing target. A case-only change
+            // is allowed (on case-insensitive servers the target "exists" as the source).
+            if !to.eq_ignore_ascii_case(from) && conn.stat(to).await?.is_some() {
+                anyhow::bail!("Cannot rename to {to}: it already exists");
+            }
             conn.rename(from, to, *is_dir).await?;
             cx.send(SessionEvent::Changed { dir: rparent(from) });
             if rparent(from) != rparent(to) {
@@ -235,6 +240,9 @@ async fn exec(conn: &mut Conn, cmd: &SessionCmd, cx: &Ctx) -> Result<()> {
             }
         }
         SessionCmd::CreateFile { path } => {
+            if conn.stat(path).await?.is_some() {
+                anyhow::bail!("{path} already exists");
+            }
             let tmp = std::env::temp_dir().join(format!("swftp-empty-{}", uuid::Uuid::new_v4()));
             std::fs::write(&tmp, b"")?;
             let ctl = TransferCtl { progress: Default::default(), cancel: Default::default(), limiter: None, ascii: false };
