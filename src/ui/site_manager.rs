@@ -103,13 +103,14 @@ impl SiteManager {
     pub fn show(&mut self, ctx: &egui::Context, store: &mut SiteStore) -> SiteManagerAction {
         let mut action = SiteManagerAction::None;
         let mut open = true;
+        let mut dbl_connect = false;
         egui::Window::new(format!("{}  Site Manager", ic::HARD_DRIVES))
             .open(&mut open)
             .default_size([900.0, 560.0])
             .min_size([700.0, 420.0])
             .collapsible(false)
             .show(ctx, |ui| {
-                egui::Panel::left("sm-tree").resizable(true).default_size(260.0).show(ui, |ui| self.tree(ui, store));
+                egui::Panel::left("sm-tree").resizable(true).default_size(260.0).show(ui, |ui| dbl_connect = self.tree(ui, store));
                 egui::Panel::bottom("sm-buttons").show(ui, |ui| {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -148,6 +149,13 @@ impl SiteManager {
                 });
                 egui::CentralPanel::default().show(ui, |ui| self.editor(ui, store));
             });
+        // double-clicking a site connects to it, like the Connect button
+        if dbl_connect {
+            self.save_draft(store);
+            if let Some(d) = &self.draft {
+                action = SiteManagerAction::Connect(Box::new(d.clone()), self.pw_for_connect(d), false);
+            }
+        }
         if !open {
             if self.dirty {
                 self.save_draft(store);
@@ -165,7 +173,8 @@ impl SiteManager {
         }
     }
 
-    fn tree(&mut self, ui: &mut egui::Ui, store: &mut SiteStore) {
+    /// Draws the site list; returns true when a site was double-clicked (connect to it).
+    fn tree(&mut self, ui: &mut egui::Ui, store: &mut SiteStore) -> bool {
         ui.horizontal(|ui| {
             if ui.button(format!("{}  New site", ic::PLUS)).clicked() {
                 if self.dirty {
@@ -296,6 +305,7 @@ impl SiteManager {
             }
             self.select(store, id);
         }
+        dbl.is_some()
     }
 
     fn editor(&mut self, ui: &mut egui::Ui, store: &SiteStore) {
