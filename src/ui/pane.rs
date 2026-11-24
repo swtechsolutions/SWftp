@@ -773,11 +773,13 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| {
+            let mut output = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     out.extend(p.show(ui, 1, true, Capabilities::default(), &HashMap::new(), true, true, false, false));
                 });
             });
+            // No renderer here: discard the font-atlas updates, or epaint panics on drop in debug builds.
+            output.textures_delta.clear();
         }
         out
     }
