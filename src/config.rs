@@ -671,8 +671,7 @@ fn decode_fz_path(s: &str) -> String {
         rest = &rest[prefix_len.min(rest.len())..];
     }
     let mut segments = Vec::new();
-    loop {
-        let Some(len_tok) = next_token(&mut rest) else { break };
+    while let Some(len_tok) = next_token(&mut rest) {
         let Ok(len) = len_tok.parse::<usize>() else { break };
         let r = rest.strip_prefix(' ').unwrap_or(rest);
         if len > r.len() {
@@ -750,11 +749,10 @@ pub fn import_filezilla(path: &Path) -> Result<Vec<Site>> {
                 };
                 if in_server && !cur_tag.is_empty() {
                     cur.entry(cur_tag.clone()).or_default().push_str(&text);
-                } else if awaiting_folder_name && depth_tags.last().map(|s| s.as_str()) == Some("Folder") {
-                    if let Some(last) = folder_stack.last_mut() {
+                } else if awaiting_folder_name && depth_tags.last().map(|s| s.as_str()) == Some("Folder")
+                    && let Some(last) = folder_stack.last_mut() {
                         last.push_str(text.trim());
                     }
-                }
             }
             Event::End(e) => {
                 let name = e.name().as_ref().to_string();

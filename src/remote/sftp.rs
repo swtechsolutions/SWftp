@@ -201,11 +201,10 @@ impl SftpFs {
         be.log(LogLevel::Command, label, "Authenticating via SSH agent");
         #[cfg(windows)]
         {
-            if let Ok(mut agent) = AgentClient::connect_pageant().await {
-                if Self::try_agent(handle, user, &mut agent).await? {
+            if let Ok(mut agent) = AgentClient::connect_pageant().await
+                && Self::try_agent(handle, user, &mut agent).await? {
                     return Ok(true);
                 }
-            }
             if let Ok(mut agent) = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
                 return Self::try_agent(handle, user, &mut agent).await;
             }

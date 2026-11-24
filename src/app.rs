@@ -86,6 +86,9 @@ enum Dialog {
     License { third_party: bool, lines: Vec<&'static str> },
 }
 
+/// Callback that answers a backend prompt: (prompt, apply to all, overwrite action, text input).
+type PromptReply = Box<dyn FnOnce(Prompt, bool, OverwriteAction, String)>;
+
 struct PromptUi {
     prompt: Prompt,
     apply_all: bool,
@@ -558,8 +561,8 @@ impl SwApp {
 
     fn navigate_local(&mut self, idx: usize, path: String, push: bool, sync: bool) {
         let tab = &mut self.tabs[idx];
-        if Self::navigate_local_pane(tab, path.clone(), push) && sync && tab.sync_browse {
-            if let Some((lb, rb)) = tab.sync_base.clone()
+        if Self::navigate_local_pane(tab, path.clone(), push) && sync && tab.sync_browse
+            && let Some((lb, rb)) = tab.sync_base.clone()
                 && let Ok(rel) = Path::new(&tab.local.path).strip_prefix(&lb)
             {
                 let mut r = rb.clone();
@@ -568,7 +571,6 @@ impl SwApp {
                 }
                 self.navigate_remote(idx, r, push, false);
             }
-        }
     }
 
     fn navigate_remote(&mut self, idx: usize, path: String, push: bool, sync: bool) {
@@ -2274,7 +2276,7 @@ impl SwApp {
             self.prompt = Some(PromptUi { prompt: p, apply_all: false, action, text: String::new() });
         }
         let Some(mut pu) = self.prompt.take() else { return };
-        let mut done: Option<Box<dyn FnOnce(Prompt, bool, OverwriteAction, String)>> = None;
+        let mut done: Option<PromptReply> = None;
         egui::Modal::new(egui::Id::new("backend-prompt")).show(ctx, |ui| {
             ui.set_max_width(520.0);
             match &pu.prompt {
