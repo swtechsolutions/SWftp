@@ -133,6 +133,8 @@ impl Pane {
         self.path = path.clone();
         self.path_edit = path;
         self.entries = entries;
+        // `view` holds indices into the old entries; drop it so nothing reads it before rebuild.
+        self.view.clear();
         self.loading = false;
         self.error = None;
         if !(keep_selection && same_dir) {
@@ -147,7 +149,9 @@ impl Pane {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.view.clear();
         self.selected.clear();
+        self.anchor = None;
         self.view_dirty = true;
         self.tree.reset();
     }
@@ -789,6 +793,21 @@ mod tests {
             egui::Event::PointerMoved(pos),
             egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE },
         ]
+    }
+
+    /// Disconnecting clears the remote pane, which then isn't drawn (the welcome screen shows
+    /// instead), so the cached view was never rebuilt and keyboard shortcuts indexed past the
+    /// end of the empty entry list.
+    #[test]
+    fn cleared_pane_has_no_stale_view() {
+        let mut p = pane();
+        p.select_all();
+        assert_eq!(p.selected_names(), vec!["sub".to_string()]);
+        p.clear();
+        assert!(p.selected_names().is_empty());
+        p.select_all();
+        p.set_entries("/".into(), Vec::new(), false);
+        assert!(p.selected_names().is_empty());
     }
 
     /// Rows must receive clicks: the pane background (empty-area menu, drop target) used to be
