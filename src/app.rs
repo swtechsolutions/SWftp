@@ -2229,7 +2229,13 @@ impl SwApp {
             }
             InputKind::RenameLocal(old) => {
                 if old != value {
-                    if let Err(e) = std::fs::rename(Path::new(&lcur).join(&old), Path::new(&lcur).join(&value)) {
+                    let (src, dst) = (Path::new(&lcur).join(&old), Path::new(&lcur).join(&value));
+                    // fs::rename replaces an existing file; only allow that for a case-only
+                    // change of the same name (on Windows the target "exists" as the source).
+                    let same_file = std::fs::canonicalize(&src).ok().is_some_and(|s| std::fs::canonicalize(&dst).ok() == Some(s));
+                    if dst.exists() && !same_file {
+                        self.notify(format!("\"{value}\" already exists"), true);
+                    } else if let Err(e) = std::fs::rename(src, dst) {
                         self.notify(format!("Rename failed: {e}"), true);
                     }
                     self.refresh_local(idx);
