@@ -75,7 +75,10 @@ impl S3Fs {
                 format!("https://{endpoint}")
             };
             // honour a custom port given in the site's port field
-            let ep = if site.port != 0 && site.port != 443 && !ep.trim_start_matches("https://").trim_start_matches("http://").contains(':') {
+            let authority = ep.trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or("");
+            // "host:port" or "[v6]:port" (a bare "[v6]" has colons but no port)
+            let has_port = authority.rsplit_once(':').is_some_and(|(h, p)| p.parse::<u16>().is_ok() && (!h.contains(':') || h.ends_with(']')));
+            let ep = if site.port != 0 && site.port != 443 && !has_port {
                 format!("{ep}:{}", site.port)
             } else {
                 ep

@@ -301,9 +301,140 @@ pub fn filter_match(filter: &str, name: &str) -> bool {
     }
 }
 
+/// What the Quickconnect host field (a bare host or a URL) asks for.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QuickTarget {
+    /// Set when the text starts with a scheme (`ftp://`, `ftps://`, `sftp://`, `s3://`).
+    pub protocol: Option<Protocol>,
+    /// `ftps://` means implicit TLS (as in FileZilla).
+    pub implicit_tls: bool,
+    pub user: Option<String>,
+    pub password: Option<String>,
+    /// Host name or IP address, without IPv6 brackets.
+    pub host: String,
+    pub port: Option<u16>,
+    /// Remote directory, starting with '/'; empty if none was given.
+    pub path: String,
+}
+
+/// Decode `%XX` escapes (so user names and passwords can contain `@`, `:` or `/`).
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse the Quickconnect host field, e.g. `sftp://user:pa/ss@[2001:db8::1]:2222/srv/www`,
+/// `user@example.com@host`, `::1` or `host:21`.
+pub fn parse_quick(input: &str) -> QuickTarget {
+    let mut t = QuickTarget::default();
+    let mut rest = input.trim();
+    for (pfx, p) in [("sftp://", Protocol::Sftp), ("ftps://", Protocol::Ftp), ("ftp://", Protocol::Ftp), ("s3://", Protocol::S3)] {
+        if rest.len() >= pfx.len() && rest[..pfx.len()].eq_ignore_ascii_case(pfx) {
+            t.protocol = Some(p);
+            t.implicit_tls = pfx == "ftps://";
+            rest = &rest[pfx.len()..];
+            break;
+        }
+    }
+    // User info ends at the last '@' before the path. A password may contain '/' (then the
+    // text before the first '/' has a ':'), and a user name may contain '@' (an e-mail).
+    let first_slash = rest.find('/');
+    let at = match first_slash {
+        // "user:pa/ss@host", but not "host:21/path@x" or "[::1]/path"
+        Some(s) if !rest.starts_with('[') && rest[..s].split_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_err()) => rest.rfind('@'),
+        Some(s) => rest[..s].rfind('@'),
+        None => rest.rfind('@'),
+    };
+    if let Some(at) = at {
+        let info = &rest[..at];
+        match info.split_once(':') {
+            Some((u, p)) => {
+                t.user = Some(percent_decode(u));
+                t.password = Some(percent_decode(p));
+            }
+            None => t.user = Some(percent_decode(info)),
+        }
+        rest = &rest[at + 1..];
+    }
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    t.path = if path == "/" { String::new() } else { path.to_string() };
+    if let Some(inner) = hostport.strip_prefix('[') {
+        // [IPv6]:port
+        match inner.split_once(']') {
+            Some((h, after)) => {
+                t.host = h.to_string();
+                t.port = after.strip_prefix(':').and_then(|p| p.parse().ok());
+            }
+            None => t.host = inner.to_string(),
+        }
+    } else if hostport.matches(':').count() > 1 {
+        t.host = hostport.to_string(); // bare IPv6 address: no port possible
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) if p.parse::<u16>().is_ok() => {
+                t.host = h.to_string();
+                t.port = p.parse().ok();
+            }
+            _ => t.host = hostport.to_string(),
+        }
+    }
+    t
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_targets() {
+        let t = parse_quick("sftp://bob:pa/ss@host.example:2222/srv/www");
+        assert_eq!(t.protocol, Some(Protocol::Sftp));
+        assert_eq!((t.user.as_deref(), t.password.as_deref()), (Some("bob"), Some("pa/ss")));
+        assert_eq!((t.host.as_str(), t.port, t.path.as_str()), ("host.example", Some(2222), "/srv/www"));
+
+        let t = parse_quick("ftp://me@example.com:p@ss@ftp.example.com/dir");
+        assert_eq!((t.user.as_deref(), t.password.as_deref()), (Some("me@example.com"), Some("p@ss")));
+        assert_eq!((t.host.as_str(), t.path.as_str()), ("ftp.example.com", "/dir"));
+
+        let t = parse_quick("ftp://u:a%2Fb%40c@h");
+        assert_eq!((t.password.as_deref(), t.host.as_str()), (Some("a/b@c"), "h"));
+
+        let t = parse_quick("ftps://[2001:db8::1]:990/pub");
+        assert!(t.implicit_tls);
+        assert_eq!((t.host.as_str(), t.port, t.path.as_str()), ("2001:db8::1", Some(990), "/pub"));
+
+        let t = parse_quick("user@[::1]");
+        assert_eq!((t.user.as_deref(), t.host.as_str(), t.port), (Some("user"), "::1", None));
+
+        let t = parse_quick("fe80::1");
+        assert_eq!((t.host.as_str(), t.port), ("fe80::1", None));
+
+        let t = parse_quick("host:21");
+        assert_eq!((t.protocol, t.host.as_str(), t.port, t.user), (None, "host", Some(21), None));
+
+        // a path containing '@' without user info
+        let t = parse_quick("ftp://host/mail@archive");
+        assert_eq!((t.user, t.host.as_str(), t.path.as_str()), (None, "host", "/mail@archive"));
+        let t = parse_quick("host:21/mail@archive");
+        assert_eq!((t.user, t.host.as_str(), t.port, t.path.as_str()), (None, "host", Some(21), "/mail@archive"));
+    }
 
     #[test]
     fn paths() {

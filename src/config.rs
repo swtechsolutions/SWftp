@@ -189,7 +189,7 @@ impl Site {
                 format!("s3://{}", self.s3_bucket)
             }
             Protocol::S3 if self.host.is_empty() => self.s3_endpoint.clone(),
-            _ => format!("{}://{}:{}", self.protocol.short(), self.host, self.effective_port()),
+            _ => format!("{}://{}", self.protocol.short(), crate::remote::proxy::host_port(&self.host, self.effective_port())),
         }
     }
 

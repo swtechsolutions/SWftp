@@ -440,48 +440,29 @@ impl SwApp {
     }
 
     fn quick_connect(&mut self) {
-        let mut host = self.quick.host.trim().to_string();
-        let mut protocol = self.quick.protocol;
+        // accept URLs like sftp://user:pass@host:2222/path or ftp://[2001:db8::1]:21
+        let t = crate::model::parse_quick(&self.quick.host);
+        let protocol = t.protocol.unwrap_or(self.quick.protocol);
+        let host = t.host;
+        let remote_dir = t.path;
+        let port = t.port.unwrap_or_else(|| self.quick.port.trim().parse().unwrap_or(0));
         let mut user = self.quick.user.trim().to_string();
-        let mut port: u16 = self.quick.port.trim().parse().unwrap_or(0);
-        // accept URLs like sftp://user@host:2222/path
-        let mut remote_dir = String::new();
-        for (pfx, p) in [("sftp://", Protocol::Sftp), ("ftps://", Protocol::Ftp), ("ftp://", Protocol::Ftp), ("s3://", Protocol::S3)] {
-            if let Some(rest) = host.strip_prefix(pfx) {
-                protocol = p;
-                host = rest.to_string();
-            }
-        }
-        if let Some((h, path)) = host.split_once('/') {
-            remote_dir = format!("/{path}");
-            host = h.to_string();
-        }
-        if let Some((u, h)) = host.rsplit_once('@') {
-            if user.is_empty() {
-                match u.split_once(':') {
-                    Some((name, pass)) => {
-                        user = name.to_string();
-                        if self.quick.pass.is_empty() {
-                            self.quick.pass = pass.to_string();
-                        }
-                    }
-                    None => user = u.to_string(),
-                }
-            }
-            host = h.to_string();
-        }
-        if let Some((h, p)) = host.rsplit_once(':')
-            && let Ok(p) = p.parse()
+        if user.is_empty()
+            && let Some(u) = t.user
         {
-            port = p;
-            host = h.to_string();
+            user = u;
+            if self.quick.pass.is_empty()
+                && let Some(p) = t.password
+            {
+                self.quick.pass = p;
+            }
         }
         if host.is_empty() && protocol != Protocol::S3 {
             self.notify("Enter a host name to connect", true);
             return;
         }
         self.quick.protocol = protocol;
-        let implicit = self.quick.host.trim().starts_with("ftps://");
+        let implicit = t.implicit_tls;
         self.quick.host = host.clone();
         self.quick.user = user.clone();
         self.quick.port = if port == 0 { String::new() } else { port.to_string() };
@@ -501,7 +482,7 @@ impl SwApp {
         }
         if protocol == Protocol::S3 {
             // In quick connect the host field is the endpoint (empty = AWS) and user/pass are the keys.
-            site.s3_endpoint = host.clone();
+            site.s3_endpoint = if host.contains(':') { format!("[{host}]") } else { host.clone() };
             site.host.clear();
             site.name = if host.is_empty() { "Amazon S3".into() } else { host.clone() };
         }
@@ -1226,7 +1207,7 @@ impl SwApp {
                         let p = rjoin(&cur, n);
                         match &site {
                             Some(s) if s.site.protocol != Protocol::S3 => {
-                                format!("{}://{}{}{}", s.site.protocol.short(), if s.site.user.is_empty() { String::new() } else { format!("{}@", s.site.user) }, s.site.host, p)
+                                format!("{}://{}{}{}", s.site.protocol.short(), if s.site.user.is_empty() { String::new() } else { format!("{}@", s.site.user) }, if s.site.host.contains(':') { format!("[{}]", s.site.host) } else { s.site.host.clone() }, p)
                             }
                             Some(_) => format!("s3:/{p}"),
                             None => p,
