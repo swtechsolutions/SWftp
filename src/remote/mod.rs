@@ -98,6 +98,17 @@ pub async fn connect(p: &ConnectParams, be: &Backend) -> Result<Conn> {
     }
 }
 
+/// Whether renaming `from` to `to` would replace a different, existing file or directory.
+pub async fn rename_target_taken(conn: &mut Conn, from: &str, to: &str) -> Result<bool> {
+    if to.eq_ignore_ascii_case(from) {
+        // A case-only change. On a case-insensitive server the target "exists" as the source
+        // itself, so look for an entry with exactly the new name instead.
+        let name = crate::model::rname(to);
+        return Ok(conn.list(&crate::model::rparent(to)).await?.iter().any(|e| e.name == name));
+    }
+    Ok(conn.stat(to).await?.is_some())
+}
+
 /// A file found by a recursive walk of a remote directory.
 #[derive(Debug, Clone)]
 pub struct TreeItem {

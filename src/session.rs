@@ -207,9 +207,8 @@ async fn exec(conn: &mut Conn, cmd: &SessionCmd, cx: &Ctx) -> Result<()> {
             }
         }
         SessionCmd::Rename { from, to, is_dir } => {
-            // Many FTP servers and S3 silently replace an existing target. A case-only change
-            // is allowed (on case-insensitive servers the target "exists" as the source).
-            if !to.eq_ignore_ascii_case(from) && conn.stat(to).await?.is_some() {
+            // Many FTP servers and S3 silently replace an existing target.
+            if remote::rename_target_taken(conn, from, to).await? {
                 anyhow::bail!("Cannot rename to {to}: it already exists");
             }
             conn.rename(from, to, *is_dir).await?;

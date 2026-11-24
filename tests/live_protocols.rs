@@ -150,6 +150,15 @@ async fn exercise(p: ConnectParams, be: &Backend, base: &str) {
     let renamed = rjoin(&dir, "renamed.bin");
     c.rename(&remote_file, &renamed, false).await.expect("rename file");
     assert!(c.stat(&renamed).await.unwrap().is_some());
+    // rename guard: an existing target is detected; a case-only change of the same file is
+    // allowed on case-insensitive servers, but not when both names exist on case-sensitive ones
+    let other = rjoin(&dir, "other.bin");
+    c.upload(&src, &other, 0, &ctl()).await.expect("upload other");
+    assert!(remote::rename_target_taken(&mut c, &renamed, &other).await.unwrap(), "existing target");
+    let upper = rjoin(&dir, "RENAMED.bin");
+    let taken = remote::rename_target_taken(&mut c, &renamed, &upper).await.unwrap();
+    assert!(!taken, "case-only rename of a file with no differently-cased twin");
+    c.delete_file(&other).await.expect("delete other");
     let sub2 = rjoin(&dir, "sub2");
     c.rename(&rjoin(&dir, "sub"), &sub2, true).await.expect("rename dir");
     let l = c.list(&sub2).await.expect("list sub2");
