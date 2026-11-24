@@ -154,3 +154,21 @@ src/
 ```
 
 All network I/O runs on a Tokio runtime. The UI thread never blocks: it sends commands to sessions and the queue, and receives events and progress through channels and atomics.
+
+## License
+
+Copyright © 2026 Southwest Tech Solutions.
+
+SWftp is free software: you can redistribute it and/or modify it under the terms of the **GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version**. See [LICENSE](LICENSE) for the full text.
+
+SWftp is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+SWftp includes open-source components under their own licenses (mostly MIT and Apache-2.0). They are listed with their license texts in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt). The installer installs both files, and both can be read in the program under *Help → About*. After changing dependencies, regenerate the notices with:
+
+```
+cargo run --release --example third_party_notices -- THIRD-PARTY-NOTICES.txt
+```
+
+(`installer\build.ps1` does this automatically.)
+
+The license covers the code, not the names: "SWftp", "Southwest Tech Solutions" and their logos may not be used to brand or endorse modified versions without permission.

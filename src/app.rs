@@ -82,6 +82,8 @@ enum Dialog {
     Message { title: String, text: String },
     EditChanged { idx: usize },
     About,
+    /// Full license text opened from About (`third_party`: the dependency notices).
+    License { third_party: bool, lines: Vec<&'static str> },
 }
 
 struct PromptUi {
@@ -210,7 +212,7 @@ impl SwApp {
 
 ") });
         }
-        // Developer / automation aid: SWFTP_OPEN=sites|sites-transfer|settings|settings-connection|about
+        // Developer / automation aid: SWFTP_OPEN=sites|sites-transfer|settings|settings-connection|about|license|third-party
         // opens a window at startup
         match std::env::var("SWFTP_OPEN").as_deref() {
             Ok("sites") => app.open_site_manager(),
@@ -226,6 +228,8 @@ impl SwApp {
                 app.settings_draft = Some(app.settings.clone());
             }
             Ok("about") => app.dialog = Some(Dialog::About),
+            Ok("license") => app.dialog = Some(Dialog::License { third_party: false, lines: crate::about::LICENSE_TEXT.lines().collect() }),
+            Ok("third-party") => app.dialog = Some(Dialog::License { third_party: true, lines: crate::about::THIRD_PARTY_TEXT.lines().collect() }),
             _ => {}
         }
         // Developer / automation aid: SWFTP_AUTOCONNECT=sftp://user:pass@host:port/path
@@ -1887,6 +1891,7 @@ impl SwApp {
         let mut keep = true;
         let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut next: Option<Dialog> = None;
         let modal = egui::Modal::new(egui::Id::new("dialog")).show(ctx, |ui| {
             ui.set_min_width(360.0);
             match &mut dialog {
@@ -2053,10 +2058,58 @@ impl SwApp {
                         ui.separator();
                         ui.add_space(4.0);
                         ui.weak(format!("© {} {}", crate::about::COPYRIGHT_YEAR, crate::about::COMPANY));
+                        ui.add_space(4.0);
+                        ui.label(format!("{}  Licensed under the {}.", ic::SCALES, crate::about::LICENSE_NAME));
+                        ui.weak("SWftp is free software: you can redistribute it and/or modify it under the terms");
+                        ui.weak("of that license. It comes with ABSOLUTELY NO WARRANTY.");
+                        ui.hyperlink_to(format!("{}  Source code: {}", ic::CODE, crate::about::SOURCE_LABEL), crate::about::SOURCE_URL);
+                        ui.add_space(4.0);
                         ui.weak("Built with Rust, egui, suppaftp, russh and rust-s3.");
                         ui.weak(format!("Configuration: {}", crate::config::config_dir().display()));
                         ui.add_space(8.0);
-                        if ui.button("Close").clicked() || enter || esc {
+                        ui.horizontal(|ui| {
+                            // centre the button row
+                            let w = 330.0;
+                            ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                            if ui.button(format!("{}  View license", ic::SCALES)).clicked() {
+                                next = Some(Dialog::License { third_party: false, lines: crate::about::LICENSE_TEXT.lines().collect() });
+                            }
+                            if ui.button(format!("{}  Third-party licenses", ic::LIST)).clicked() {
+                                next = Some(Dialog::License { third_party: true, lines: crate::about::THIRD_PARTY_TEXT.lines().collect() });
+                            }
+                            if ui.button("Close").clicked() || enter || esc {
+                                keep = false;
+                            }
+                        });
+                    });
+                    None
+                }
+                Dialog::License { third_party, lines } => {
+                    let screen = ui.ctx().content_rect();
+                    let w = (screen.width() - 120.0).clamp(360.0, 760.0);
+                    let h = (screen.height() - 220.0).max(200.0);
+                    ui.set_width(w);
+                    ui.heading(if *third_party { "Third-party licenses" } else { crate::about::LICENSE_NAME });
+                    if *third_party {
+                        ui.weak("Open-source components included in SWftp and their license texts.");
+                    } else {
+                        ui.hyperlink_to(crate::about::LICENSE_URL, crate::about::LICENSE_URL);
+                    }
+                    ui.add_space(4.0);
+                    let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
+                    egui::Frame::new().fill(ui.visuals().extreme_bg_color).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                        egui::ScrollArea::both().auto_shrink([false, false]).max_height(h).min_scrolled_height(h).show_rows(ui, row_h, lines.len(), |ui, range| {
+                            for line in &lines[range] {
+                                ui.add(egui::Label::new(RichText::new(*line).monospace()).extend());
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(format!("{}  Back", ic::ARROW_LEFT)).clicked() {
+                            next = Some(Dialog::About);
+                        }
+                        if ui.button("Close").clicked() || esc {
                             keep = false;
                         }
                     });
@@ -2065,6 +2118,10 @@ impl SwApp {
             }
         });
         let result = modal.inner;
+        if let Some(d) = next {
+            self.dialog = Some(d);
+            return;
+        }
         if keep {
             self.dialog = Some(dialog);
             return;

@@ -23,7 +23,7 @@ fn main() {
         .set("FileDescription", "SWftp - FTP / FTPS / SFTP / S3 client")
         .set("InternalName", "swftp")
         .set("OriginalFilename", "swftp.exe")
-        .set("LegalCopyright", "\u{a9} 2026 Southwest Tech Solutions")
+        .set("LegalCopyright", "\u{a9} 2026 Southwest Tech Solutions. Licensed under the GNU GPL v3 or later.")
         .set("FileVersion", version)
         .set("ProductVersion", version);
 

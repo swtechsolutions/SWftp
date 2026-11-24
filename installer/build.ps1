@@ -10,6 +10,9 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
 $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 Write-Host "SWftp $version"
 
+# Refresh the dependency license notices first: they are embedded in the exe (Help > About).
+cargo run --release --quiet --example third_party_notices -- THIRD-PARTY-NOTICES.txt
+if ($LASTEXITCODE -ne 0) { throw "writing THIRD-PARTY-NOTICES.txt failed" }
 cargo build --release
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 cargo run --quiet --example write_icon -- installer\swftp.ico
