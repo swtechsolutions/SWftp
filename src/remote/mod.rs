@@ -139,18 +139,26 @@ pub async fn delete_recursive(conn: &mut Conn, path: &str, is_dir: bool, be: &Ba
         be.log(LogLevel::Command, label, format!("Deleting {path}"));
         return conn.delete_file(path).await;
     }
-    let mut items = Vec::new();
-    walk(conn, path, "", &mut items, false).await?;
-    // files first, then directories deepest-first
-    for it in items.iter().filter(|i| !i.is_dir) {
-        be.log(LogLevel::Command, label, format!("Deleting {}", it.remote));
-        conn.delete_file(&it.remote).await?;
+    // Files (and symlinks, including links to directories: the link is removed, never the
+    // target's contents) are deleted while walking; directories afterwards, deepest first.
+    let mut dirs = Vec::new();
+    let mut stack = vec![path.to_string()];
+    while let Some(dir) = stack.pop() {
+        for e in conn.list(&dir).await? {
+            let p = rjoin(&dir, &e.name);
+            if e.is_dir() && !e.is_link() {
+                stack.push(p);
+            } else {
+                be.log(LogLevel::Command, label, format!("Deleting {p}"));
+                conn.delete_file(&p).await?;
+            }
+        }
+        dirs.push(dir);
     }
-    let mut dirs: Vec<&TreeItem> = items.iter().filter(|i| i.is_dir).collect();
-    dirs.sort_by_key(|d| std::cmp::Reverse(d.remote.matches('/').count()));
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
     for d in dirs {
-        be.log(LogLevel::Command, label, format!("Removing directory {}", d.remote));
-        conn.delete_dir(&d.remote).await?;
+        be.log(LogLevel::Command, label, format!("Removing directory {d}"));
+        conn.delete_dir(&d).await?;
     }
     Ok(())
 }
