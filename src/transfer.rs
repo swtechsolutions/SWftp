@@ -70,9 +70,27 @@ pub struct Transfer {
     last_sample: Option<(Instant, u64)>,
     /// bytes already present when resuming (excluded from speed)
     pub resumed_from: Arc<AtomicU64>,
+    /// The (local, remote) paths actually written by the last attempt, once the overwrite
+    /// decision was made (they differ from `local`/`remote` after a rename).
+    resolved: Arc<Mutex<Option<(PathBuf, String)>>>,
 }
 
 impl Transfer {
+    /// After an interrupted attempt: if it had already written data to its target, make the
+    /// next attempt resume that target. If nothing was written, the original overwrite
+    /// decision is kept, so an unrelated existing file is never "resumed" (appended to).
+    fn prepare_resume(&mut self) {
+        let resolved = self.resolved.lock().take();
+        if self.progress.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if let Some((local, remote)) = resolved {
+            self.local = local;
+            self.remote = remote;
+        }
+        self.forced = Some(OverwriteAction::Resume);
+    }
+
     pub fn done_bytes(&self) -> u64 {
         self.progress.load(Ordering::Relaxed) + self.resumed_from.load(Ordering::Relaxed)
     }
@@ -266,6 +284,7 @@ impl TransferQueue {
             speed: 0.0,
             last_sample: None,
             resumed_from: Arc::new(AtomicU64::new(0)),
+            resolved: Arc::new(Mutex::new(None)),
         });
         id
     }
@@ -277,15 +296,19 @@ impl TransferQueue {
         let saved = |t: &Transfer, state: SavedState| {
             let mut site = t.site.site.clone();
             site.fallback_password = None;
-            let mut forced = t.forced;
-            if t.status == Status::Running && matches!(forced, None | Some(OverwriteAction::Overwrite)) {
+            let (mut forced, mut local, mut remote) = (t.forced, t.local.clone(), t.remote.clone());
+            // A running transfer that has written data resumes its target after a restart.
+            if t.status == Status::Running && t.progress.load(Ordering::Relaxed) > 0 {
                 forced = Some(OverwriteAction::Resume);
+                if let Some((l, r)) = t.resolved.lock().clone() {
+                    (local, remote) = (l, r);
+                }
             }
             SavedTransfer {
                 dir: t.dir,
                 kind: t.kind,
-                local: t.local.clone(),
-                remote: t.remote.clone(),
+                local,
+                remote,
                 size: t.size,
                 site,
                 remote_mtime: t.remote_mtime,
@@ -409,7 +432,6 @@ impl TransferQueue {
             t.cancel.store(false, Ordering::Relaxed);
             t.progress.store(0, Ordering::Relaxed);
             t.resumed_from.store(0, Ordering::Relaxed);
-            t.forced = t.forced.or(Some(OverwriteAction::Resume));
             self.active.push(t);
         }
     }
@@ -468,6 +490,7 @@ impl TransferQueue {
         t.attempts += 1;
         t.progress.store(0, Ordering::Relaxed);
         t.resumed_from.store(0, Ordering::Relaxed);
+        *t.resolved.lock() = None;
         t.last_sample = None;
         let ascii = t.site.site.protocol == crate::model::Protocol::Ftp
             && t.kind == Kind::File
@@ -506,6 +529,7 @@ impl TransferQueue {
                 ascii,
             },
             resumed_from: t.resumed_from.clone(),
+            resolved: t.resolved.clone(),
         };
         let pool = self.pool.clone();
         let tx = self.tx.clone();
@@ -550,6 +574,9 @@ impl TransferQueue {
             match f.result {
                 Ok(o) => {
                     self.total_bytes_done += t.progress.load(Ordering::Relaxed);
+                    if let Some((local, remote)) = t.resolved.lock().take() {
+                        (t.local, t.remote) = (local, remote);
+                    }
                     t.status = match o {
                         Outcome::Done => Status::Done,
                         Outcome::Skipped(s) => Status::Skipped(s),
@@ -569,15 +596,13 @@ impl TransferQueue {
                     }
                 }
                 Err((msg, cancelled)) => {
+                    t.prepare_resume();
                     if cancelled {
                         t.status = Status::Cancelled;
                         self.failed.push(t);
                     } else if t.attempts <= retries {
                         // retry later, resuming where we stopped
                         t.status = Status::Queued;
-                        if t.forced.is_none() || t.forced == Some(OverwriteAction::Overwrite) {
-                            t.forced = Some(OverwriteAction::Resume);
-                        }
                         self.active.push(t);
                     } else {
                         t.status = Status::Failed(msg);
@@ -629,6 +654,7 @@ struct Job {
     preserve_times: bool,
     ctl: TransferCtl,
     resumed_from: Arc<AtomicU64>,
+    resolved: Arc<Mutex<Option<(PathBuf, String)>>>,
 }
 
 async fn run_job(
@@ -756,6 +782,7 @@ async fn run_with_conn(
                 }
             }
             job.resumed_from.store(offset, Ordering::Relaxed);
+            *job.resolved.lock() = Some((local.clone(), job.remote.clone()));
             conn.download(&job.remote, &local, offset, &job.ctl).await?;
             if job.preserve_times
                 && let Some(t) = job.remote_mtime
@@ -820,6 +847,7 @@ async fn run_with_conn(
                 }
             }
             job.resumed_from.store(offset, Ordering::Relaxed);
+            *job.resolved.lock() = Some((job.local.clone(), remote_path.clone()));
             conn.upload(&job.local, &remote_path, offset, &job.ctl).await?;
             if job.preserve_times
                 && let Ok(m) = lmeta.modified()
@@ -896,7 +924,9 @@ mod tests {
         let running = item(&mut q, &a, "/two", After::Nothing);
         let cancelled = item(&mut q, &a, "/three", After::Nothing);
         item(&mut q, &a, "/edit-temp", After::Edit);
-        q.active.iter_mut().find(|t| t.id == running).unwrap().status = Status::Running;
+        let t = q.active.iter_mut().find(|t| t.id == running).unwrap();
+        t.status = Status::Running;
+        t.progress.store(10, Ordering::Relaxed); // has written data
         q.cancel(cancelled);
 
         let fp = q.persist_fingerprint();
@@ -924,5 +954,26 @@ mod tests {
         let c = params("C");
         r.set_site_params(b.site.id, c.clone());
         assert!(r.active.iter().chain(&r.failed).all(|t| Arc::ptr_eq(&t.site, &c)));
+    }
+
+    /// A failed or cancelled attempt that never wrote anything must not turn into a
+    /// resume: that would append to (or skip) an unrelated file already at the target.
+    #[test]
+    fn resume_only_after_data_was_written() {
+        let a = params("A");
+        let mut q = TransferQueue::default();
+        let untouched = item(&mut q, &a, "/untouched", After::Nothing);
+        let partial = item(&mut q, &a, "/partial", After::Nothing);
+        q.cancel(untouched); // cancelled while still queued
+        let t = q.active.iter_mut().find(|t| t.id == partial).unwrap();
+        t.progress.store(1000, Ordering::Relaxed);
+        *t.resolved.lock() = Some((PathBuf::from("C:/tmp/partial (1)"), "/partial".into()));
+        t.prepare_resume();
+        assert_eq!(t.forced, Some(OverwriteAction::Resume));
+        assert_eq!(t.local, PathBuf::from("C:/tmp/partial (1)"), "resumes the renamed target");
+
+        q.retry_failed();
+        let t = q.active.iter().find(|t| t.id == untouched).unwrap();
+        assert_eq!(t.forced, None, "nothing was written, so the overwrite policy applies again");
     }
 }
