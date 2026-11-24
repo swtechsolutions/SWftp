@@ -1327,7 +1327,12 @@ impl SwApp {
                     self.export_sites();
                 }
                 ui.separator();
-                if ui.button(format!("{}  Exit", ic::SIGN_OUT)).clicked() {
+                let has_session = self.tabs[self.active].session.is_some();
+                if ui.add_enabled(has_session, egui::Button::new(format!("{}  Disconnect", ic::PLUGS))).clicked() {
+                    self.disconnect(self.active);
+                    ui.close();
+                }
+                if ui.button(format!("{}  Exit", ic::POWER)).clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
@@ -1607,6 +1612,14 @@ impl SwApp {
                 self.quick.host = r.host;
                 self.quick.user = r.user;
                 self.quick.port = if r.port == 0 { String::new() } else { r.port.to_string() };
+            }
+            let has_session = self.tabs[self.active].session.is_some();
+            if ui
+                .add_enabled(has_session, egui::Button::new(format!("{}  Disconnect", ic::PLUGS)))
+                .on_hover_text("Disconnect this tab from the server")
+                .clicked()
+            {
+                self.disconnect(self.active);
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
