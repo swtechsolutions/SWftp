@@ -452,6 +452,8 @@ impl TransferQueue {
     pub fn pump(&mut self, be: &Backend, settings: &Settings) {
         if self.active.is_empty() {
             *self.overwrite_all.lock() = [None, None];
+            // Forget which remote directories exist: they may be deleted before the next batch.
+            self.pool.made_dirs.lock().clear();
         }
         if self.paused {
             return;
