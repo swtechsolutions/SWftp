@@ -74,7 +74,7 @@ This builds the release exe and `dist\SWftp-<version>-setup.exe` (the version co
 Unattended installs for deployment:
 
 ```
-SWftp-0.1.4-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS        (or /CURRENTUSER)
+SWftp-0.1.5-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS        (or /CURRENTUSER)
 "C:\Program Files\SWftp\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES               (uninstall)
 ```
 
