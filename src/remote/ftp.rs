@@ -365,6 +365,9 @@ impl RemoteFs for FtpFs {
     }
 
     async fn stat(&mut self, path: &str) -> Result<Option<Entry>> {
+        // Many servers (ProFTPD, vsftpd) refuse SIZE in ASCII mode, which would make an
+        // existing file look absent (and get overwritten without asking) after a text transfer.
+        self.set_ascii(false).await?;
         match self.s.size(path).await {
             Ok(size) => {
                 let modified = self.s.mdtm(path).await.ok().and_then(jiff_to_local);
