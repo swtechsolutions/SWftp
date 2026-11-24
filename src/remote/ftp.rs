@@ -127,6 +127,7 @@ impl FtpFs {
                 .map_err(Into::into)
         };
 
+        let mut tls = site.encryption != FtpEncryption::Plain;
         let mut s: Stream = match site.encryption {
             FtpEncryption::Implicit => {
                 let c = connector(p, be, &host_key)?;
@@ -167,6 +168,7 @@ impl FtpFs {
                                         String::from_utf8_lossy(&r.body).trim()
                                     ),
                                 );
+                                tls = false;
                                 open_plain(&mut proxy_peer).await?
                             }
                             Err(e) => return Err(tls_error(e)),
@@ -175,7 +177,7 @@ impl FtpFs {
                 }
             }
         };
-        if !matches!(site.encryption, FtpEncryption::Plain) {
+        if tls {
             be.log(LogLevel::Status, &label, "TLS connection established");
         }
 
