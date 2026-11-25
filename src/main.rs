@@ -28,6 +28,19 @@ fn set_taskbar_icon(cc: &eframe::CreationContext) {
     }
 }
 
+/// Windows caches each exe's icon by path, and the taskbar prefers that cached copy over the
+/// window's own icon. After a rebuild or an upgrade in place it keeps showing the old icon, so
+/// tell the shell our exe has changed before the window appears.
+#[cfg(windows)]
+fn refresh_shell_icon() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{SHCNE_UPDATEITEM, SHCNF_FLUSHNOWAIT, SHCNF_PATHW, SHChangeNotify};
+    let Ok(exe) = std::env::current_exe() else { return };
+    let wide: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call.
+    unsafe { SHChangeNotify(SHCNE_UPDATEITEM as i32, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, wide.as_ptr().cast(), std::ptr::null()) };
+}
+
 /// Append a crash report to `crash.log` in the config folder. Release builds have no console,
 /// and a debug build's console closes with the process, so this is the only lasting trace.
 fn write_crash_log(what: &str) {
@@ -40,6 +53,8 @@ fn write_crash_log(what: &str) {
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    refresh_shell_icon();
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let thread = std::thread::current().name().unwrap_or("<unnamed>").to_string();

@@ -50,7 +50,7 @@ flate2 = "1"
 
 [target.'cfg(windows)'.dependencies]
 # Setting the taskbar (big) window icon, which eframe leaves to Windows' cached exe icon.
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
 raw-window-handle = "0.6"
 
 [build-dependencies]
