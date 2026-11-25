@@ -136,7 +136,7 @@ impl SiteManager {
                                 }
                             }
                             if ui
-                                .add_enabled(can, egui::Button::new(RichText::new(format!("{}  Connect", ic::PLUGS_CONNECTED)).strong()).fill(theme::ACCENT.gamma_multiply(0.85)))
+                                .add_enabled(can, egui::Button::new(RichText::new(format!("{}  Connect", ic::PLUGS_CONNECTED)).strong()).fill(theme::accent().gamma_multiply(0.85)))
                                 .clicked()
                             {
                                 self.save_draft(store);

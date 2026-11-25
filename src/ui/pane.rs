@@ -328,7 +328,7 @@ impl Pane {
             if resp.dragged() {
                 self.tree.height += resp.drag_delta().y;
             }
-            let color = if resp.hovered() || resp.dragged() { theme::ACCENT } else { ui.visuals().widgets.noninteractive.bg_stroke.color };
+            let color = if resp.hovered() || resp.dragged() { theme::accent() } else { ui.visuals().widgets.noninteractive.bg_stroke.color };
             ui.painter().hline(rect.x_range(), rect.center().y, egui::Stroke::new(1.0, color));
         }
 
@@ -486,7 +486,7 @@ impl Pane {
         if let Some(p) = bg.dnd_hover_payload::<DragPayload>()
             && p.from != self.side
         {
-            ui.painter().rect_stroke(table_resp.rect, 8.0, egui::Stroke::new(2.0, theme::ACCENT), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(table_resp.rect, 8.0, egui::Stroke::new(2.0, theme::accent()), egui::StrokeKind::Inside);
         }
         if let Some(p) = bg.dnd_release_payload::<DragPayload>()
             && p.from != self.side

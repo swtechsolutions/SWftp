@@ -8,6 +8,7 @@ pub mod about;
 pub mod app;
 pub mod backend;
 pub mod config;
+pub mod icon;
 pub mod local;
 pub mod model;
 pub mod remote;

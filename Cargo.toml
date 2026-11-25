@@ -48,6 +48,11 @@ trash = "5"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }
 flate2 = "1"
 
+[target.'cfg(windows)'.dependencies]
+# Setting the taskbar (big) window icon, which eframe leaves to Windows' cached exe icon.
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+raw-window-handle = "0.6"
+
 [build-dependencies]
 winresource = "0.1"
 

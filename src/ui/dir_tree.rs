@@ -255,7 +255,7 @@ impl DirTree {
                         painter.rect_filled(rect, 4.0, hover_bg);
                     }
                     if drag.is_some() {
-                        painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, theme::ACCENT), egui::StrokeKind::Inside);
+                        painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, theme::accent()), egui::StrokeKind::Inside);
                     }
 
                     let x0 = rect.left() + 4.0 + INDENT * *depth as f32;

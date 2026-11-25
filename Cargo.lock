@@ -5290,6 +5290,7 @@ dependencies = [
  "open",
  "parking_lot",
  "quick-xml 0.42.0",
+ "raw-window-handle",
  "reqwest",
  "rfd",
  "ring",
@@ -5307,6 +5308,7 @@ dependencies = [
  "trash",
  "uuid",
  "webpki-roots",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 

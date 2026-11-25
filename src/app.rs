@@ -153,7 +153,9 @@ pub struct SwApp {
     last_edit_check: Instant,
     bottom: BottomTab,
     notice: Option<(String, bool, Instant)>,
-    applied_theme: Option<(bool, f32)>,
+    applied_theme: Option<(theme::Palette, f32)>,
+    /// The app icon, shown on the welcome screen and in the About box.
+    logo: egui::TextureHandle,
     temp_root: PathBuf,
     autoshot: Option<crate::ui::screenshot::AutoShot>,
     auto_download: Option<String>,
@@ -201,6 +203,11 @@ impl SwApp {
             bottom: BottomTab::Queue,
             notice: None,
             applied_theme: None,
+            logo: cc.egui_ctx.load_texture(
+                "swftp-logo",
+                egui::ColorImage::from_rgba_unmultiplied([128, 128], &crate::icon::render_icon_rgba(128)),
+                egui::TextureOptions::LINEAR,
+            ),
             temp_root,
             autoshot: crate::ui::screenshot::AutoShot::from_env(),
             auto_download: std::env::var("SWFTP_AUTODOWNLOAD").ok(),
@@ -1357,6 +1364,7 @@ impl SwApp {
                 changed |= ui.radio_value(&mut self.settings.theme, ThemeChoice::Dark, "Dark").changed();
                 changed |= ui.radio_value(&mut self.settings.theme, ThemeChoice::Light, "Light").changed();
                 changed |= ui.radio_value(&mut self.settings.theme, ThemeChoice::System, "Follow system").changed();
+                changed |= ui.radio_value(&mut self.settings.theme, ThemeChoice::Southwest, "Southwest").changed();
                 if changed {
                     self.save_settings();
                 }
@@ -1512,7 +1520,7 @@ impl SwApp {
         ui.horizontal(|ui| {
             // site manager button + dropdown
             if ui
-                .add(egui::Button::new(RichText::new(format!("{}  Sites", ic::HARD_DRIVES)).strong()).fill(theme::ACCENT.gamma_multiply(0.85)))
+                .add(egui::Button::new(RichText::new(format!("{}  Sites", ic::HARD_DRIVES)).strong()).fill(theme::accent().gamma_multiply(0.85)))
                 .on_hover_text("Open the Site Manager (Ctrl+S)")
                 .clicked()
             {
@@ -1619,7 +1627,7 @@ impl SwApp {
                     self.settings_draft = Some(self.settings.clone());
                 }
                 let normal = ui.visuals().text_color();
-                let sel = |b: bool| if b { theme::ACCENT } else { normal };
+                let sel = |b: bool| if b { theme::accent() } else { normal };
                 if ui
                     .add(egui::Button::new(RichText::new(ic::TREE_STRUCTURE).size(16.0).color(sel(self.settings.show_tree))).frame(false))
                     .on_hover_text("Show directory trees")
@@ -1751,6 +1759,7 @@ impl SwApp {
         let tab_id = tab.id;
         let focus = tab.focus;
         let busy = tab.busy;
+        let logo = self.logo.id();
         ui.columns(2, |cols| {
             let (left, right) = cols.split_at_mut(1);
             let (lui, rui) = (&mut left[0], &mut right[0]);
@@ -1764,7 +1773,7 @@ impl SwApp {
                 ui.set_max_height(height - 14.0);
                 match tab.state {
                     ConnState::Disconnected if tab.site.is_none() || tab.remote.entries.is_empty() => {
-                        Self::welcome(ui, tab.remote.error.as_deref());
+                        Self::welcome(ui, logo, tab.remote.error.as_deref());
                     }
                     ConnState::Connecting => {
                         ui.vertical_centered(|ui| {
@@ -1787,10 +1796,10 @@ impl SwApp {
         self.handle_pane_actions(idx, Side::Remote, ra);
     }
 
-    fn welcome(ui: &mut egui::Ui, error: Option<&str>) {
+    fn welcome(ui: &mut egui::Ui, logo: egui::TextureId, error: Option<&str>) {
         ui.vertical_centered(|ui| {
             ui.add_space(ui.available_height() / 4.0);
-            ui.label(RichText::new(ic::CLOUD_ARROW_UP).size(56.0).color(theme::ACCENT));
+            ui.add(egui::Image::new((logo, egui::vec2(72.0, 72.0))));
             ui.heading("Not connected");
             ui.add_space(4.0);
             ui.weak("Use Quickconnect above or open the Site Manager to connect to");
@@ -1870,6 +1879,7 @@ impl SwApp {
     // ------------------------------------------------------------ dialogs
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        let logo = self.logo.id();
         let Some(mut dialog) = self.dialog.take() else { return };
         let mut keep = true;
         let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
@@ -2023,7 +2033,7 @@ impl SwApp {
                 }
                 Dialog::About => {
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new(ic::CLOUD_ARROW_UP).size(48.0).color(theme::ACCENT));
+                        ui.add(egui::Image::new((logo, egui::vec2(64.0, 64.0))));
                         ui.heading(format!("SWftp {}", env!("CARGO_PKG_VERSION")));
                         ui.label("A modern FTP, FTPS, SFTP and Amazon S3 client.");
                         ui.add_space(10.0);
@@ -2618,14 +2628,18 @@ fn protocol_icon(p: Protocol) -> &'static str {
 impl eframe::App for SwApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // theme
-        let dark = match self.settings.theme {
-            ThemeChoice::Dark => true,
-            ThemeChoice::Light => false,
-            ThemeChoice::System => ctx.system_theme().map(|t| t == egui::Theme::Dark).unwrap_or(true),
+        let palette = match self.settings.theme {
+            ThemeChoice::Dark => theme::Palette::Dark,
+            ThemeChoice::Light => theme::Palette::Light,
+            ThemeChoice::Southwest => theme::Palette::Southwest,
+            ThemeChoice::System => match ctx.system_theme() {
+                Some(egui::Theme::Light) => theme::Palette::Light,
+                _ => theme::Palette::Dark,
+            },
         };
-        if self.applied_theme != Some((dark, self.settings.ui_scale)) {
-            theme::apply(ctx, dark, self.settings.ui_scale);
-            self.applied_theme = Some((dark, self.settings.ui_scale));
+        if self.applied_theme != Some((palette, self.settings.ui_scale)) {
+            theme::apply(ctx, palette, self.settings.ui_scale);
+            self.applied_theme = Some((palette, self.settings.ui_scale));
         }
         self.process_sessions();
         self.process_completed();

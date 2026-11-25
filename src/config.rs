@@ -282,6 +282,8 @@ pub enum ThemeChoice {
     Dark,
     Light,
     System,
+    /// Southwest Tech Solutions brand colours.
+    Southwest,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -47,7 +47,7 @@ fn table(ui: &mut egui::Ui, id: &str, items: &[Transfer], show_progress: bool) -
                 let t = &items[row.index()];
                 row.col(|ui| {
                     let (icon, c) = match (t.dir, t.kind) {
-                        (Direction::Download, Kind::File) => (ic::ARROW_DOWN, theme::ACCENT),
+                        (Direction::Download, Kind::File) => (ic::ARROW_DOWN, theme::accent()),
                         (Direction::Upload, Kind::File) => (ic::ARROW_UP, theme::OK),
                         (_, Kind::Mkdir) => (ic::FOLDER_PLUS, theme::WARN),
                     };
@@ -211,7 +211,7 @@ pub fn log(ui: &mut egui::Ui, be: &Backend) {
             for line in l.range(range) {
                 let (tag, color) = match line.level {
                     LogLevel::Status => ("Status:  ", ui.visuals().text_color()),
-                    LogLevel::Command => ("Command: ", theme::ACCENT),
+                    LogLevel::Command => ("Command: ", theme::accent()),
                     LogLevel::Response => ("Response:", theme::OK),
                     LogLevel::Error => ("Error:   ", theme::ERR),
                     LogLevel::Success => ("Status:  ", theme::OK),

@@ -203,6 +203,7 @@ fn interface_page(ui: &mut egui::Ui, s: &mut Settings) {
             ui.radio_value(&mut s.theme, ThemeChoice::Dark, "Dark");
             ui.radio_value(&mut s.theme, ThemeChoice::Light, "Light");
             ui.radio_value(&mut s.theme, ThemeChoice::System, "System");
+            ui.radio_value(&mut s.theme, ThemeChoice::Southwest, "Southwest");
         });
         ui.end_row();
         ui.label("Interface scale:");
