@@ -78,10 +78,20 @@ pub struct Transfer {
 impl Transfer {
     /// After an interrupted attempt: if it had already written data to its target, make the
     /// next attempt resume that target. If nothing was written, the original overwrite
-    /// decision is kept, so an unrelated existing file is never "resumed" (appended to).
+    /// decision is kept, so an unrelated existing file is never "resumed" (appended to). The
+    /// exception is a "Rename" to a new name: that target is this transfer's own (at most an
+    /// empty file it created), so it is reused rather than leaving it behind and picking
+    /// `name (2)` next time.
     fn prepare_resume(&mut self) {
         let resolved = self.resolved.lock().take();
         if self.progress.load(Ordering::Relaxed) == 0 {
+            if let Some((local, remote)) = resolved
+                && (local != self.local || remote != self.remote)
+            {
+                self.local = local;
+                self.remote = remote;
+                self.forced = Some(OverwriteAction::Overwrite);
+            }
             return;
         }
         if let Some((local, remote)) = resolved {
@@ -977,5 +987,21 @@ mod tests {
         q.retry_failed();
         let t = q.active.iter().find(|t| t.id == untouched).unwrap();
         assert_eq!(t.forced, None, "nothing was written, so the overwrite policy applies again");
+
+        // nothing written, but the attempt had renamed its target: reuse that name
+        let renamed = item(&mut q, &a, "/renamed", After::Nothing);
+        let t = q.active.iter_mut().find(|t| t.id == renamed).unwrap();
+        let original = t.local.clone();
+        let own = original.with_file_name("renamed (1)");
+        *t.resolved.lock() = Some((own.clone(), "/renamed".into()));
+        t.prepare_resume();
+        assert_eq!((&t.local, t.forced), (&own, Some(OverwriteAction::Overwrite)), "reuses its own renamed target");
+
+        // nothing written to the original target: unchanged
+        let plain = item(&mut q, &a, "/plain", After::Nothing);
+        let t = q.active.iter_mut().find(|t| t.id == plain).unwrap();
+        *t.resolved.lock() = Some((t.local.clone(), t.remote.clone()));
+        t.prepare_resume();
+        assert_eq!(t.forced, None);
     }
 }
