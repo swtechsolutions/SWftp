@@ -41,13 +41,22 @@ fn refresh_shell_icon() {
     unsafe { SHChangeNotify(SHCNE_UPDATEITEM as i32, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, wide.as_ptr().cast(), std::ptr::null()) };
 }
 
-/// Append a crash report to `crash.log` in the config folder. Release builds have no console,
-/// and a debug build's console closes with the process, so this is the only lasting trace.
-fn write_crash_log(what: &str) {
+/// Once `crash.log` grows past this, it is moved to `crash.old.log` (replacing an older one), so
+/// the two files together stay under about twice this size.
+const CRASH_LOG_LIMIT: u64 = 1024 * 1024;
+
+/// Append a crash report to `log` (`crash.log` in the config folder). Release builds have no
+/// console, and a debug build's console closes with the process, so this is the only lasting
+/// trace. Panics the app survives (in a background task) are recorded too.
+fn write_crash_log(log: &std::path::Path, what: &str) {
     use std::io::Write;
-    let dir = swftp::config::config_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
+    if let Some(dir) = log.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::metadata(log).is_ok_and(|m| m.len() > CRASH_LOG_LIMIT) {
+        let _ = std::fs::rename(log, log.with_file_name("crash.old.log"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
         let _ = writeln!(f, "==== {} SWftp {}\n{what}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), env!("CARGO_PKG_VERSION"));
     }
 }
@@ -55,16 +64,20 @@ fn write_crash_log(what: &str) {
 fn main() -> eframe::Result<()> {
     #[cfg(windows)]
     refresh_shell_icon();
+    // Work out the path now: the panic hook must not run config code (a panic there would
+    // re-enter it), and should do as little as possible.
+    let log = swftp::config::config_dir().join("crash.log");
+    let hook_log = log.clone();
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let thread = std::thread::current().name().unwrap_or("<unnamed>").to_string();
         let bt = std::backtrace::Backtrace::force_capture();
-        write_crash_log(&format!("panic in thread '{thread}': {info}\n{bt}"));
+        write_crash_log(&hook_log, &format!("panic in thread '{thread}': {info}\n{bt}"));
         default_hook(info);
     }));
     let r = run();
     if let Err(e) = &r {
-        write_crash_log(&format!("app exited with error: {e}\n{e:?}"));
+        write_crash_log(&log, &format!("app exited with error: {e}\n{e:?}"));
     }
     r
 }
