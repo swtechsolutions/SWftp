@@ -207,6 +207,10 @@ async fn exec(conn: &mut Conn, cmd: &SessionCmd, cx: &Ctx) -> Result<()> {
             }
         }
         SessionCmd::Rename { from, to, is_dir } => {
+            if from.trim_end_matches('/') == to.trim_end_matches('/') {
+                // Nothing to do. (On S3 a "rename" onto itself would copy and then delete.)
+                return Ok(());
+            }
             // Many FTP servers and S3 silently replace an existing target.
             if remote::rename_target_taken(conn, from, to).await? {
                 anyhow::bail!("Cannot rename to {to}: it already exists");

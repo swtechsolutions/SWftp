@@ -159,6 +159,11 @@ async fn exercise(p: ConnectParams, be: &Backend, base: &str) {
     let taken = remote::rename_target_taken(&mut c, &renamed, &upper).await.unwrap();
     assert!(!taken, "case-only rename of a file with no differently-cased twin");
     c.delete_file(&other).await.expect("delete other");
+    // an existing directory is a taken target too (S3 and FTP `stat` only see files)
+    let sub3 = rjoin(&dir, "sub3");
+    c.mkdir(&sub3).await.expect("mkdir sub3");
+    assert!(remote::rename_target_taken(&mut c, &rjoin(&dir, "sub"), &sub3).await.unwrap(), "existing directory target");
+    c.delete_dir(&sub3).await.expect("delete sub3");
     let sub2 = rjoin(&dir, "sub2");
     c.rename(&rjoin(&dir, "sub"), &sub2, true).await.expect("rename dir");
     let l = c.list(&sub2).await.expect("list sub2");

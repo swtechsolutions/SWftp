@@ -106,7 +106,14 @@ pub async fn rename_target_taken(conn: &mut Conn, from: &str, to: &str) -> Resul
         let name = crate::model::rname(to);
         return Ok(conn.list(&crate::model::rparent(to)).await?.iter().any(|e| e.name == name));
     }
-    Ok(conn.stat(to).await?.is_some())
+    if conn.stat(to).await?.is_some() {
+        return Ok(true);
+    }
+    // `stat` doesn't see directories on S3 (a prefix has no object) or on most FTP servers
+    // (SIZE fails), so confirm with the parent's listing. A server that refuses to list the
+    // parent keeps the `stat` answer.
+    let name = crate::model::rname(to);
+    Ok(conn.list(&crate::model::rparent(to)).await.is_ok_and(|l| l.iter().any(|e| e.name == name)))
 }
 
 /// A file found by a recursive walk of a remote directory.
