@@ -1,4 +1,4 @@
-# Builds the SWftp installers into dist\.
+# Builds the SWftp release and debug exes, and the installer into dist\.
 #   powershell -ExecutionPolicy Bypass -File installer\build.ps1
 # Needs Rust plus Inno Setup 6 (winget install JRSoftware.InnoSetup).
 
@@ -15,6 +15,10 @@ cargo run --release --quiet --example third_party_notices -- THIRD-PARTY-NOTICES
 if ($LASTEXITCODE -ne 0) { throw "writing THIRD-PARTY-NOTICES.txt failed" }
 cargo build --release
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+# The debug exe too (target\debug\swftp.exe): it runs with a console window that shows panic messages, for testing.
+cargo build
+if ($LASTEXITCODE -ne 0) { throw "cargo build (debug) failed" }
+Write-Host "Built target\release\swftp.exe and target\debug\swftp.exe"
 cargo run --quiet --example write_icon -- installer\swftp.ico
 if ($LASTEXITCODE -ne 0) { throw "writing the icon failed" }
 New-Item -ItemType Directory -Force dist | Out-Null

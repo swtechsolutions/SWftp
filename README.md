@@ -69,7 +69,7 @@ winget install JRSoftware.InnoSetup        # once
 powershell -ExecutionPolicy Bypass -File installer\build.ps1
 ```
 
-This builds the release exe and `dist\SWftp-<version>-setup.exe` (the version comes from `Cargo.toml`). The installer adds a Start menu entry, an optional desktop shortcut and an uninstaller in *Apps & features*, and closes and restarts a running SWftp when upgrading. It installs for all users by default, or just for the current user without admin rights.
+This builds the release exe, the debug exe (`target\debug\swftp.exe`, which runs with a console window that shows panic messages) and `dist\SWftp-<version>-setup.exe` (the version comes from `Cargo.toml`). The installer adds a Start menu entry, an optional desktop shortcut and an uninstaller in *Apps & features*, and closes and restarts a running SWftp when upgrading. It installs for all users by default, or just for the current user without admin rights.
 
 Unattended installs for deployment:
 
