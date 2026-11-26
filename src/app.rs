@@ -2223,8 +2223,11 @@ impl SwApp {
                     let (src, dst) = (Path::new(&lcur).join(&old), Path::new(&lcur).join(&value));
                     // fs::rename replaces an existing file; only allow that for a case-only
                     // change of the same name (on Windows the target "exists" as the source).
-                    let same_file = std::fs::canonicalize(&src).ok().is_some_and(|s| std::fs::canonicalize(&dst).ok() == Some(s));
-                    if dst.exists() && !same_file {
+                    // symlink_metadata also sees a broken link, and a link to the source is
+                    // still a different item, so it isn't "the same file" either.
+                    let case_only = old.to_lowercase() == value.to_lowercase();
+                    let same_file = case_only && std::fs::canonicalize(&src).ok().is_some_and(|s| std::fs::canonicalize(&dst).ok() == Some(s));
+                    if std::fs::symlink_metadata(&dst).is_ok() && !same_file {
                         self.notify(format!("\"{value}\" already exists"), true);
                     } else if let Err(e) = std::fs::rename(src, dst) {
                         self.notify(format!("Rename failed: {e}"), true);
