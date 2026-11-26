@@ -2224,13 +2224,18 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
             InputKind::RenameLocal(old) => {
                 if old != value {
                     let (src, dst) = (Path::new(&lcur).join(&old), Path::new(&lcur).join(&value));
-                    // fs::rename replaces an existing file; only allow that for a case-only
-                    // change of the same name (on Windows the target "exists" as the source).
-                    // symlink_metadata also sees a broken link, and a link to the source is
-                    // still a different item, so it isn't "the same file" either.
+                    // fs::rename replaces an existing file, so refuse if the new name is taken.
+                    // symlink_metadata also sees a broken link. For a case-only change the new
+                    // name "exists" as the source itself on Windows, so look in the folder for
+                    // an entry spelled exactly like the new name instead (this also works for
+                    // a broken link, which can't be resolved to compare paths).
                     let case_only = old.to_lowercase() == value.to_lowercase();
-                    let same_file = case_only && std::fs::canonicalize(&src).ok().is_some_and(|s| std::fs::canonicalize(&dst).ok() == Some(s));
-                    if std::fs::symlink_metadata(&dst).is_ok() && !same_file {
+                    let taken = if case_only {
+                        std::fs::read_dir(&lcur).is_ok_and(|rd| rd.flatten().any(|e| e.file_name() == value.as_str()))
+                    } else {
+                        std::fs::symlink_metadata(&dst).is_ok()
+                    };
+                    if taken {
                         self.notify(format!("\"{value}\" already exists"), true);
                     } else if let Err(e) = std::fs::rename(src, dst) {
                         self.notify(format!("Rename failed: {e}"), true);

@@ -8,7 +8,7 @@ pub mod tls;
 
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 
 use crate::backend::{Backend, LogLevel, TransferCtl};
@@ -110,10 +110,12 @@ pub async fn rename_target_taken(conn: &mut Conn, from: &str, to: &str) -> Resul
         return Ok(true);
     }
     // `stat` doesn't see directories on S3 (a prefix has no object) or on most FTP servers
-    // (SIZE fails), so confirm with the parent's listing. A server that refuses to list the
-    // parent keeps the `stat` answer.
+    // (SIZE fails), so confirm with the parent's listing. If that fails the answer is unknown,
+    // and guessing "free" could merge one folder into another on S3, so refuse instead.
     let name = crate::model::rname(to);
-    Ok(conn.list(&crate::model::rparent(to)).await.is_ok_and(|l| l.iter().any(|e| e.name == name)))
+    let parent = crate::model::rparent(to);
+    let entries = conn.list(&parent).await.with_context(|| format!("Couldn't check whether {to} already exists"))?;
+    Ok(entries.iter().any(|e| e.name == name))
 }
 
 /// A file found by a recursive walk of a remote directory.
