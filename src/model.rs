@@ -339,6 +339,14 @@ fn percent_decode(s: &str) -> String {
 
 /// Parse the Quickconnect host field, e.g. `sftp://user:pa/ss@[2001:db8::1]:2222/srv/www`,
 /// `user@example.com@host`, `::1` or `host:21`.
+/// Whether `h` reads as "host", "host:port", "[IPv6]..." or a bare IPv6 address, rather than
+/// the start of a password that contains a '/'.
+fn looks_like_host(h: &str) -> bool {
+    h.starts_with('[')
+        || h.parse::<std::net::Ipv6Addr>().is_ok()
+        || h.split_once(':').is_none_or(|(_, p)| p.parse::<u16>().is_ok())
+}
+
 pub fn parse_quick(input: &str) -> QuickTarget {
     let mut t = QuickTarget::default();
     let mut rest = input.trim();
@@ -350,14 +358,26 @@ pub fn parse_quick(input: &str) -> QuickTarget {
             break;
         }
     }
-    // User info ends at the last '@' before the path. A password may contain '/' (then the
-    // text before the first '/' has a ':'), and a user name may contain '@' (an e-mail).
-    let first_slash = rest.find('/');
-    let at = match first_slash {
-        // "user:pa/ss@host", but not "host:21/path@x" or "[::1]/path"
-        Some(s) if !rest.starts_with('[') && rest[..s].split_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_err()) => rest.rfind('@'),
-        Some(s) => rest[..s].rfind('@'),
+    // User info ends at the last '@' before the path. A user name may contain '@' (an e-mail),
+    // a password may contain '/', and the path may contain '@' too.
+    let at = match rest.find('/') {
         None => rest.rfind('@'),
+        Some(s) => {
+            let head = &rest[..s];
+            let host = head.rsplit_once('@').map_or(head, |(_, h)| h);
+            if looks_like_host(host) {
+                // "user:p@host/mail@archive", "host:21/mail@archive", "[::1]/path"
+                head.rfind('@')
+            } else {
+                // "user:pa/ss@host/path": the first '/' is in the password. The user info ends
+                // at the last '@' before the '/' that follows the first '@' after it.
+                rest[s..].find('@').map(|i| {
+                    let first = s + i;
+                    let end = rest[first..].find('/').map_or(rest.len(), |j| first + j);
+                    rest[..end].rfind('@').unwrap_or(first)
+                })
+            }
+        }
     };
     if let Some(at) = at {
         let info = &rest[..at];
@@ -434,6 +454,22 @@ mod tests {
         assert_eq!((t.user, t.host.as_str(), t.path.as_str()), (None, "host", "/mail@archive"));
         let t = parse_quick("host:21/mail@archive");
         assert_eq!((t.user, t.host.as_str(), t.port, t.path.as_str()), (None, "host", Some(21), "/mail@archive"));
+
+        // user info and a path containing '@': the password must not go to "archive"
+        let t = parse_quick("ftp://u:p@host/mail@archive");
+        assert_eq!((t.user.as_deref(), t.password.as_deref()), (Some("u"), Some("p")));
+        assert_eq!((t.host.as_str(), t.path.as_str()), ("host", "/mail@archive"));
+        let t = parse_quick("ftp://u:pa/ss@host/mail@archive");
+        assert_eq!((t.password.as_deref(), t.host.as_str(), t.path.as_str()), (Some("pa/ss"), "host", "/mail@archive"));
+        let t = parse_quick("ftp://me@x.com:pa/ss@host/dir");
+        assert_eq!((t.user.as_deref(), t.password.as_deref()), (Some("me@x.com"), Some("pa/ss")));
+        assert_eq!((t.host.as_str(), t.path.as_str()), ("host", "/dir"));
+        let t = parse_quick("u:pa/s@s@host/dir");
+        assert_eq!((t.password.as_deref(), t.host.as_str(), t.path.as_str()), (Some("pa/s@s"), "host", "/dir"));
+        let t = parse_quick("u:pa:ss/x@host");
+        assert_eq!((t.password.as_deref(), t.host.as_str()), (Some("pa:ss/x"), "host"));
+        let t = parse_quick("fe80::1/mail@archive");
+        assert_eq!((t.user, t.host.as_str(), t.path.as_str()), (None, "fe80::1", "/mail@archive"));
     }
 
     #[test]
