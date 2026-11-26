@@ -19,11 +19,20 @@ pub fn config_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("SWFTP_CONFIG_DIR") {
         return PathBuf::from(d);
     }
-    let dir = directories::ProjectDirs::from("ca", "Southwest Tech Solutions", "SWftp")
-        .map(|d| d.config_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from(".swftp"));
+    let dir = config_dir_path();
     migrate_legacy_config(&dir);
     dir
+}
+
+/// Where [`config_dir`] is, without migrating the old configuration into it (for the crash
+/// log, which must be set up before any other config code runs).
+pub fn config_dir_path() -> PathBuf {
+    if let Some(d) = std::env::var_os("SWFTP_CONFIG_DIR") {
+        return PathBuf::from(d);
+    }
+    directories::ProjectDirs::from("ca", "Southwest Tech Solutions", "SWftp")
+        .map(|d| d.config_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from(".swftp"))
 }
 
 /// Copy the configuration of the old "SkyFTP" name into the new folder (once, if the new one

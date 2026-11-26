@@ -65,8 +65,9 @@ fn main() -> eframe::Result<()> {
     #[cfg(windows)]
     refresh_shell_icon();
     // Work out the path now: the panic hook must not run config code (a panic there would
-    // re-enter it), and should do as little as possible.
-    let log = swftp::config::config_dir().join("crash.log");
+    // re-enter it), and should do as little as possible. The path-only lookup leaves the
+    // first-run migration of old settings for later, so a panic there is logged too.
+    let log = swftp::config::config_dir_path().join("crash.log");
     let hook_log = log.clone();
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
