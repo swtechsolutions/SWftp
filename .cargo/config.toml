@@ -1,0 +1,8 @@
+# Link the Microsoft C runtime into the exe. Without this, swftp.exe needs VCRUNTIME140.dll
+# from the Visual C++ Redistributable, which a clean Windows install doesn't have
+# ("The code execution cannot proceed because VCRUNTIME140.dll was not found").
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
