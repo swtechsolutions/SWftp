@@ -73,27 +73,29 @@ pub struct Transfer {
     /// The (local, remote) paths actually written by the last attempt, once the overwrite
     /// decision was made (they differ from `local`/`remote` after a rename).
     resolved: Arc<Mutex<Option<(PathBuf, String)>>>,
+    /// A target an earlier attempt renamed to but wrote nothing into. The next attempt
+    /// reuses it only if it is still missing or empty (see [`reusable_local`]).
+    reuse: Option<(PathBuf, String)>,
 }
 
 impl Transfer {
     /// After an interrupted attempt: if it had already written data to its target, make the
     /// next attempt resume that target. If nothing was written, the original overwrite
-    /// decision is kept, so an unrelated existing file is never "resumed" (appended to). The
-    /// exception is a "Rename" to a new name: that target is this transfer's own (at most an
-    /// empty file it created), so it is reused rather than leaving it behind and picking
-    /// `name (2)` next time.
+    /// decision is kept, so an unrelated existing file is never "resumed" (appended to). After
+    /// a "Rename" to a new name, that name is remembered so the next attempt can reuse it
+    /// instead of leaving an empty `name (1)` behind and picking `name (2)`, but only if it
+    /// is still missing or empty then: another transfer or another client may have taken it.
     fn prepare_resume(&mut self) {
         let resolved = self.resolved.lock().take();
         if self.progress.load(Ordering::Relaxed) == 0 {
             if let Some((local, remote)) = resolved
                 && (local != self.local || remote != self.remote)
             {
-                self.local = local;
-                self.remote = remote;
-                self.forced = Some(OverwriteAction::Overwrite);
+                self.reuse = Some((local, remote));
             }
             return;
         }
+        self.reuse = None;
         if let Some((local, remote)) = resolved {
             self.local = local;
             self.remote = remote;
@@ -295,6 +297,7 @@ impl TransferQueue {
             last_sample: None,
             resumed_from: Arc::new(AtomicU64::new(0)),
             resolved: Arc::new(Mutex::new(None)),
+            reuse: None,
         });
         id
     }
@@ -542,6 +545,7 @@ impl TransferQueue {
             },
             resumed_from: t.resumed_from.clone(),
             resolved: t.resolved.clone(),
+            reuse: t.reuse.clone(),
         };
         let pool = self.pool.clone();
         let tx = self.tx.clone();
@@ -667,6 +671,16 @@ struct Job {
     ctl: TransferCtl,
     resumed_from: Arc<AtomicU64>,
     resolved: Arc<Mutex<Option<(PathBuf, String)>>>,
+    reuse: Option<(PathBuf, String)>,
+}
+
+/// Whether a local target left by an earlier attempt can be written without asking: it is
+/// gone, or still an empty regular file (not a link, folder or file with data in it).
+fn reusable_local(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Ok(m) => m.is_file() && m.len() == 0,
+    }
 }
 
 async fn run_job(
@@ -754,7 +768,9 @@ async fn run_with_conn(
             }
             let mut local = job.local.clone();
             let mut offset = 0u64;
-            if let Some((lsize, lmod)) = local_info(&local) {
+            if let Some((own, _)) = job.reuse.as_ref().filter(|(l, _)| reusable_local(l)) {
+                local = own.clone();
+            } else if let Some((lsize, lmod)) = local_info(&local) {
                 let (action, new_name) = decide(
                     job,
                     FileInfo { path: job.remote.clone(), size: Some(job.size), modified: job.remote_mtime },
@@ -818,7 +834,17 @@ async fn run_with_conn(
             let mut offset = 0u64;
             let lmeta = std::fs::metadata(&job.local)?;
             let lmod = lmeta.modified().ok().map(DateTime::<Local>::from);
-            if let Some(existing) = conn.stat(&remote_path).await? {
+            let own = match &job.reuse {
+                Some((_, r)) => match conn.stat(r).await? {
+                    None => Some(r.clone()),
+                    Some(e) if !e.is_dir() && e.size == 0 => Some(r.clone()),
+                    Some(_) => None,
+                },
+                None => None,
+            };
+            if let Some(own) = own {
+                remote_path = own;
+            } else if let Some(existing) = conn.stat(&remote_path).await? {
                 let (action, new_name) = decide(
                     job,
                     FileInfo { path: job.local.to_string_lossy().to_string(), size: Some(lmeta.len()), modified: lmod },
@@ -995,13 +1021,29 @@ mod tests {
         let own = original.with_file_name("renamed (1)");
         *t.resolved.lock() = Some((own.clone(), "/renamed".into()));
         t.prepare_resume();
-        assert_eq!((&t.local, t.forced), (&own, Some(OverwriteAction::Overwrite)), "reuses its own renamed target");
+        assert_eq!(t.reuse, Some((own, "/renamed".into())), "remembers its own renamed target");
+        assert_eq!((&t.local, t.forced), (&original, None), "but doesn't force an overwrite of it");
 
         // nothing written to the original target: unchanged
         let plain = item(&mut q, &a, "/plain", After::Nothing);
         let t = q.active.iter_mut().find(|t| t.id == plain).unwrap();
         *t.resolved.lock() = Some((t.local.clone(), t.remote.clone()));
         t.prepare_resume();
-        assert_eq!(t.forced, None);
+        assert_eq!((t.forced, &t.reuse), (None, &None));
+    }
+
+    /// A renamed target from a failed attempt is only reused while nobody has put data in it.
+    #[test]
+    fn renamed_target_reused_only_while_empty() {
+        let dir = std::env::temp_dir().join(format!("swftp-reuse-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("report (1).pdf");
+        assert!(reusable_local(&f), "missing: free to use");
+        std::fs::write(&f, b"").unwrap();
+        assert!(reusable_local(&f), "the empty file the failed attempt left behind");
+        std::fs::write(&f, b"someone else's data").unwrap();
+        assert!(!reusable_local(&f), "filled by another transfer: never overwrite");
+        assert!(!reusable_local(&dir), "a folder is never reused");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
