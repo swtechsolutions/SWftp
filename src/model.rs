@@ -337,8 +337,6 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Parse the Quickconnect host field, e.g. `sftp://user:pa/ss@[2001:db8::1]:2222/srv/www`,
-/// `user@example.com@host`, `::1` or `host:21`.
 /// Whether `h` reads as "host", "host:port", "[IPv6]..." or a bare IPv6 address, rather than
 /// the start of a password that contains a '/'.
 fn looks_like_host(h: &str) -> bool {
@@ -347,6 +345,9 @@ fn looks_like_host(h: &str) -> bool {
         || h.split_once(':').is_none_or(|(_, p)| p.parse::<u16>().is_ok())
 }
 
+/// Parse the Quickconnect host field, e.g. `sftp://user:pa/ss@[2001:db8::1]:2222/srv/www`,
+/// `user@example.com@host`, `::1` or `host:21`. An '@' in a password that also contains a
+/// '/' after it must be written as `%40`: `u:p@ss/word@host` reads as host `ss`.
 pub fn parse_quick(input: &str) -> QuickTarget {
     let mut t = QuickTarget::default();
     let mut rest = input.trim();
@@ -464,6 +465,12 @@ mod tests {
         let t = parse_quick("ftp://me@x.com:pa/ss@host/dir");
         assert_eq!((t.user.as_deref(), t.password.as_deref()), (Some("me@x.com"), Some("pa/ss")));
         assert_eq!((t.host.as_str(), t.path.as_str()), ("host", "/dir"));
+        // '@' before a '/' in the password reads as the end of the user info (as in a URL),
+        // so that part goes to host "ss"; written as %40 it reaches the real host.
+        let t = parse_quick("u:p@ss/word@host");
+        assert_eq!((t.password.as_deref(), t.host.as_str(), t.path.as_str()), (Some("p"), "ss", "/word@host"));
+        let t = parse_quick("u:p%40ss/word@host");
+        assert_eq!((t.password.as_deref(), t.host.as_str(), t.path.as_str()), (Some("p@ss/word"), "host", ""));
         let t = parse_quick("u:pa/s@s@host/dir");
         assert_eq!((t.password.as_deref(), t.host.as_str(), t.path.as_str()), (Some("pa/s@s"), "host", "/dir"));
         let t = parse_quick("u:pa:ss/x@host");

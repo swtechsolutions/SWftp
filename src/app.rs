@@ -1563,7 +1563,10 @@ impl SwApp {
             let user_hint = if self.quick.protocol == Protocol::S3 { "Access key" } else { "Username" };
             let pass_hint = if self.quick.protocol == Protocol::S3 { "Secret key" } else { "Password" };
             let mut enter = false;
-            let r = ui.add(egui::TextEdit::singleline(&mut self.quick.host).hint_text(host_hint).desired_width(170.0));
+            let r = ui
+                .add(egui::TextEdit::singleline(&mut self.quick.host).hint_text(host_hint).desired_width(170.0))
+                .on_hover_text("A host name or a URL such as sftp://user:password@host:22/path.
+In a URL, write '@' in a password as %40 and '/' as %2F.");
             enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let r = ui.add(egui::TextEdit::singleline(&mut self.quick.user).hint_text(user_hint).desired_width(110.0));
             enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
