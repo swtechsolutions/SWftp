@@ -209,6 +209,18 @@ fn interface_page(ui: &mut egui::Ui, s: &mut Settings) {
         ui.label("Interface scale:");
         ui.add(egui::Slider::new(&mut s.ui_scale, 0.75..=2.0).step_by(0.05));
         ui.end_row();
+        ui.label("Graphics renderer:");
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("renderer").selected_text(s.renderer.label()).show_ui(ui, |ui| {
+                for r in crate::config::Renderer::ALL {
+                    ui.selectable_value(&mut s.renderer, r, r.label());
+                }
+            });
+            ui.weak("Applies after a restart");
+        })
+        .response
+        .on_hover_text("Automatic picks a hardware GPU when there is one. If the window is slow or drawn wrongly (for example in a virtual machine), try OpenGL.");
+        ui.end_row();
         ui.label("");
         ui.checkbox(&mut s.dirs_first, "Sort directories before files");
         ui.end_row();

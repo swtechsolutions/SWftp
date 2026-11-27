@@ -295,6 +295,33 @@ pub enum ThemeChoice {
     Southwest,
 }
 
+/// Which graphics API draws the window. Changing it takes effect on the next start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Renderer {
+    /// Prefer a hardware GPU on any API; software rendering only as a last resort.
+    #[default]
+    Auto,
+    Direct3D12,
+    Vulkan,
+    OpenGL,
+    /// Draw on the CPU (Windows' WARP rasterizer). Slow, but works without a GPU driver.
+    Software,
+}
+
+impl Renderer {
+    pub const ALL: [Renderer; 5] = [Renderer::Auto, Renderer::Direct3D12, Renderer::Vulkan, Renderer::OpenGL, Renderer::Software];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Renderer::Auto => "Automatic",
+            Renderer::Direct3D12 => "Direct3D 12",
+            Renderer::Vulkan => "Vulkan",
+            Renderer::OpenGL => "OpenGL",
+            Renderer::Software => "Software (CPU)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum OverwriteAction {
     #[default]
@@ -423,6 +450,7 @@ pub struct RecentConnection {
 pub struct Settings {
     pub theme: ThemeChoice,
     pub ui_scale: f32,
+    pub renderer: Renderer,
     pub concurrent_transfers: usize,
     pub retries: u32,
     pub timeout_secs: u64,
@@ -470,6 +498,7 @@ impl Default for Settings {
         Self {
             theme: ThemeChoice::Dark,
             ui_scale: 1.0,
+            renderer: Renderer::Auto,
             concurrent_transfers: 3,
             retries: 2,
             timeout_secs: 20,
@@ -510,6 +539,11 @@ impl Default for Settings {
 const PROXY_KEYRING_ACCOUNT: &str = "proxy";
 
 impl Settings {
+    /// The renderer choice alone, read before the window opens (no keyring access).
+    pub fn load_renderer() -> Renderer {
+        load_json::<Settings>("settings.json").renderer
+    }
+
     pub fn load() -> Self {
         let mut s: Settings = load_json("settings.json");
         s.proxy_password = keyring::Entry::new(KEYRING_SERVICE, PROXY_KEYRING_ACCOUNT)

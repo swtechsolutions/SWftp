@@ -91,6 +91,7 @@ fn run() -> eframe::Result<()> {
             .with_min_inner_size([900.0, 560.0])
             .with_drag_and_drop(true)
             .with_icon(app_icon()),
+        wgpu_options: swftp::graphics::wgpu_options(swftp::config::Settings::load_renderer()),
         ..Default::default()
     };
     eframe::run_native("SWftp", options, Box::new(|cc| {

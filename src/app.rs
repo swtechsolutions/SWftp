@@ -156,6 +156,8 @@ pub struct SwApp {
     applied_theme: Option<(theme::Palette, f32)>,
     /// The app icon, shown on the welcome screen and in the About box.
     logo: egui::TextureHandle,
+    /// The graphics adapter drawing the window, for the About box.
+    graphics: String,
     temp_root: PathBuf,
     autoshot: Option<crate::ui::screenshot::AutoShot>,
     auto_download: Option<String>,
@@ -179,6 +181,7 @@ impl SwApp {
             local::home_dir()
         };
         let temp_root = std::env::temp_dir().join("swftp-edit");
+        let adapter = cc.wgpu_render_state.as_ref().map(|r| r.adapter.get_info());
         let mut app = Self {
             _rt: rt,
             be,
@@ -208,6 +211,7 @@ impl SwApp {
                 egui::ColorImage::from_rgba_unmultiplied([128, 128], &crate::icon::render_icon_rgba(128)),
                 egui::TextureOptions::LINEAR,
             ),
+            graphics: adapter.as_ref().map(crate::graphics::describe).unwrap_or_else(|| "unknown".into()),
             temp_root,
             autoshot: crate::ui::screenshot::AutoShot::from_env(),
             auto_download: std::env::var("SWFTP_AUTODOWNLOAD").ok(),
@@ -215,6 +219,14 @@ impl SwApp {
         app.apply_limits();
         app.new_tab(local_start);
         app.be.log(LogLevel::Status, "SWftp", format!("SWftp {} ready", env!("CARGO_PKG_VERSION")));
+        app.be.log(LogLevel::Status, "SWftp", format!("Graphics: {}", app.graphics));
+        if adapter.is_some_and(|a| a.device_type == eframe::wgpu::DeviceType::Cpu) {
+            app.be.log(
+                LogLevel::Error,
+                "SWftp",
+                "No hardware graphics found, so the window is drawn by the CPU and may feel slow. In a virtual machine, enable 3D acceleration in its display settings, or try another renderer under Settings > Interface.",
+            );
+        }
         app.restore_queue();
         let warnings = crate::config::take_load_warnings();
         if !warnings.is_empty() {
@@ -1883,6 +1895,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         let logo = self.logo.id();
+        let graphics = self.graphics.clone();
         let Some(mut dialog) = self.dialog.take() else { return };
         let mut keep = true;
         let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
@@ -2039,6 +2052,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                         ui.add(egui::Image::new((logo, egui::vec2(64.0, 64.0))));
                         ui.heading(format!("SWftp {}", env!("CARGO_PKG_VERSION")));
                         ui.label("A modern FTP, FTPS, SFTP and Amazon S3 client.");
+                        ui.weak(format!("Graphics: {graphics}"));
                         ui.add_space(10.0);
                         ui.separator();
                         ui.add_space(6.0);
