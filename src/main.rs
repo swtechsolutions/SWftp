@@ -84,7 +84,7 @@ fn main() -> eframe::Result<()> {
 }
 
 fn run() -> eframe::Result<()> {
-    let renderer = swftp::config::Settings::load_renderer();
+    let renderer = swftp::graphics::resolve(swftp::config::Settings::load_renderer());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("SWftp")

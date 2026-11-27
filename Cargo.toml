@@ -14,6 +14,7 @@ eframe = { version = "0.36", features = ["glow"] }
 egui_extras = "0.36"
 egui-phosphor = "0.14"
 rfd = "0.18"
+pollster = "1"
 
 # Protocols (pure-Rust TLS / crypto via rustls + ring so no OpenSSL is required on any platform)
 suppaftp = { version = "13.0.0", features = ["tokio-rustls-ring", "deprecated"] }
@@ -52,6 +53,8 @@ flate2 = "1"
 # Setting the taskbar (big) window icon, which eframe leaves to Windows' cached exe icon.
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
 raw-window-handle = "0.6"
+# Checking for a real GPU cheaply before choosing the renderer (already built for accesskit).
+windows = { version = "0.62", features = ["Win32_Graphics_Dxgi"] }
 
 [build-dependencies]
 winresource = "0.1"

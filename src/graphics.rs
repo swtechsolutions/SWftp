@@ -5,8 +5,9 @@
 //! it but can draw a black window, and WARP is slow but always draws correctly. Users can
 //! still choose OpenGL (or any other API) in the settings.
 //!
-//! "OpenGL (glow)" uses egui's own OpenGL renderer instead of wgpu. It is simpler and may
-//! work on drivers where wgpu's OpenGL path draws nothing (VirtualBox's Mesa SVGA3D driver).
+//! "OpenGL (glow)" uses egui's own OpenGL renderer instead of wgpu. It works on drivers where
+//! wgpu's OpenGL path draws nothing, such as VirtualBox's Mesa SVGA3D driver. Automatic picks
+//! it when OpenGL is the only hardware path (see [`resolve`]).
 //!
 //! The adapters found and the one chosen are written to `graphics.log` in the config
 //! folder, since a window that draws nothing can't show its own log.
@@ -66,6 +67,69 @@ pub fn describe(info: &wgpu::AdapterInfo) -> String {
     format!("{} ({api}, {kind})", info.name)
 }
 
+/// Whether Automatic should use glow: no Direct3D 12 / Vulkan GPU, but a hardware OpenGL
+/// driver (as in VirtualBox). `primary` and `gl` are the device types found on each.
+pub fn auto_uses_glow(primary: &[DeviceType], gl: &[DeviceType]) -> bool {
+    primary.iter().all(|d| *d == DeviceType::Cpu) && gl.iter().any(|d| *d != DeviceType::Cpu)
+}
+
+/// Whether this PC might have no Direct3D 12 GPU: it has no hardware display adapter, or only
+/// one from a virtual machine or Microsoft's basic display driver. Asking DXGI takes a few
+/// milliseconds, where probing through wgpu takes a couple of hundred, so a PC with a real
+/// GPU skips the probe.
+#[cfg(windows)]
+fn may_lack_gpu() -> bool {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+    // VirtualBox, VMware, Microsoft (basic display / Hyper-V), Parallels, QEMU, virtio.
+    const VIRTUAL: [u32; 6] = [0x80EE, 0x15AD, 0x1414, 0x1AB8, 0x1234, 0x1AF4];
+    // SAFETY: plain DXGI queries; the COM objects are released when dropped.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return true };
+        let mut i = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(i) {
+            i += 1;
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 && !VIRTUAL.contains(&desc.VendorId) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(not(windows))]
+fn may_lack_gpu() -> bool {
+    false
+}
+
+/// The renderer to start with for the `choice` in the settings. Only Automatic needs a look at
+/// the adapters, and only where there might be no GPU (see [`may_lack_gpu`]); OpenGL is
+/// probed only when Direct3D 12 and Vulkan have no GPU either.
+pub fn resolve(choice: Renderer) -> Renderer {
+    if choice != Renderer::Auto || Backends::from_env().is_some() || !may_lack_gpu() {
+        return choice;
+    }
+    // Direct3D 12 alone first: cheapest to ask, and on Windows it is where a GPU shows up.
+    let probe = |backends| wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends,
+        flags: wgpu::InstanceFlags::from_build_config().with_env(),
+        backend_options: wgpu::BackendOptions::from_env_or_default(),
+        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+        display: None,
+    });
+    let kinds = |b| pollster::block_on(probe(b).enumerate_adapters(b)).iter().map(|a| a.get_info().device_type).collect::<Vec<_>>();
+    let gpu = |kinds: &[DeviceType]| kinds.iter().any(|d| *d != DeviceType::Cpu);
+    let mut primary = kinds(Backends::DX12);
+    if gpu(&primary) {
+        return Renderer::Auto;
+    }
+    primary.extend(kinds(Backends::PRIMARY - Backends::DX12));
+    if gpu(&primary) {
+        return Renderer::Auto;
+    }
+    if auto_uses_glow(&primary, &kinds(Backends::GL)) { Renderer::Glow } else { Renderer::Auto }
+}
+
 /// Replace `graphics.log` in the config folder with `report`.
 pub fn write_log(report: &str) {
     let dir = crate::config::config_dir_path();
@@ -73,15 +137,16 @@ pub fn write_log(report: &str) {
     let _ = std::fs::write(dir.join("graphics.log"), report);
 }
 
-/// Describe the OpenGL driver behind the glow renderer, and log it.
-pub fn describe_gl(gl: &eframe::glow::Context) -> String {
+/// Describe the OpenGL driver behind the glow renderer, and log it. `setting` is the choice in
+/// the settings, which may be Automatic.
+pub fn describe_gl(gl: &eframe::glow::Context, setting: Renderer) -> String {
     use eframe::glow::{self, HasContext};
     // SAFETY: called on the UI thread with the window's GL context current (eframe's setup).
     let (renderer, version) = unsafe { (gl.get_parameter_string(glow::RENDERER), gl.get_parameter_string(glow::VERSION)) };
     let text = format!("{renderer} (OpenGL {version}, glow)");
     write_log(&format!("SWftp {} graphics, renderer setting: {}
 chosen: {text}
-", env!("CARGO_PKG_VERSION"), Renderer::Glow.label()));
+", env!("CARGO_PKG_VERSION"), setting.label()));
     text
 }
 
@@ -132,6 +197,17 @@ mod tests {
         assert!(warp > score(Renderer::Auto, Backend::Gl, DeviceType::DiscreteGpu));
         // On real hardware, D3D12 is preferred over OpenGL on the same GPU.
         assert!(score(Renderer::Auto, Backend::Dx12, DeviceType::DiscreteGpu) > score(Renderer::Auto, Backend::Gl, DeviceType::DiscreteGpu));
+    }
+
+    #[test]
+    fn auto_uses_glow_only_without_a_d3d12_or_vulkan_gpu() {
+        use DeviceType::*;
+        // VirtualBox: WARP on D3D12, Mesa SVGA3D on OpenGL.
+        assert!(auto_uses_glow(&[Cpu], &[Other]));
+        assert!(!auto_uses_glow(&[DiscreteGpu, Cpu], &[DiscreteGpu]));
+        // No hardware OpenGL either (e.g. a basic display adapter): stay on WARP.
+        assert!(!auto_uses_glow(&[Cpu], &[]));
+        assert!(!auto_uses_glow(&[Cpu], &[Cpu]));
     }
 
     #[test]

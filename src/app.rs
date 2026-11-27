@@ -182,6 +182,7 @@ impl SwApp {
         };
         let temp_root = std::env::temp_dir().join("swftp-edit");
         let adapter = cc.wgpu_render_state.as_ref().map(|r| r.adapter.get_info());
+        let renderer_setting = settings.renderer;
         let mut app = Self {
             _rt: rt,
             be,
@@ -213,7 +214,7 @@ impl SwApp {
             ),
             graphics: match (&adapter, &cc.gl) {
                 (Some(a), _) => crate::graphics::describe(a),
-                (None, Some(gl)) => crate::graphics::describe_gl(gl),
+                (None, Some(gl)) => crate::graphics::describe_gl(gl, renderer_setting),
                 _ => "unknown".into(),
             },
             temp_root,
