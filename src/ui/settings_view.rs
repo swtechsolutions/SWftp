@@ -219,7 +219,7 @@ fn interface_page(ui: &mut egui::Ui, s: &mut Settings) {
             ui.weak("Applies after a restart");
         })
         .response
-        .on_hover_text("Automatic uses a hardware GPU through Direct3D 12 or Vulkan when there is one, and otherwise draws on the CPU, which is slow but reliable. OpenGL may be faster in a virtual machine, but some virtual display drivers draw only a black window with it. If that happens, set \"renderer\" to \"Auto\" in settings.json in the configuration folder (see Help > About).");
+        .on_hover_text("Automatic uses a hardware GPU through Direct3D 12 or Vulkan when there is one, and otherwise draws on the CPU, which is slow but reliable. In a virtual machine, OpenGL or OpenGL (glow) may be faster, but some virtual display drivers draw only a black window with one or both. If that happens, set \"renderer\" to \"Auto\" in settings.json in the configuration folder (see Help > About).");
         ui.end_row();
         ui.label("");
         ui.checkbox(&mut s.dirs_first, "Sort directories before files");

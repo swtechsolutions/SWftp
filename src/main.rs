@@ -84,6 +84,7 @@ fn main() -> eframe::Result<()> {
 }
 
 fn run() -> eframe::Result<()> {
+    let renderer = swftp::config::Settings::load_renderer();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("SWftp")
@@ -91,7 +92,8 @@ fn run() -> eframe::Result<()> {
             .with_min_inner_size([900.0, 560.0])
             .with_drag_and_drop(true)
             .with_icon(app_icon()),
-        wgpu_options: swftp::graphics::wgpu_options(swftp::config::Settings::load_renderer()),
+        renderer: if renderer == swftp::config::Renderer::Glow { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu },
+        wgpu_options: swftp::graphics::wgpu_options(renderer),
         ..Default::default()
     };
     eframe::run_native("SWftp", options, Box::new(|cc| {

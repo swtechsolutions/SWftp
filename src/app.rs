@@ -211,7 +211,11 @@ impl SwApp {
                 egui::ColorImage::from_rgba_unmultiplied([128, 128], &crate::icon::render_icon_rgba(128)),
                 egui::TextureOptions::LINEAR,
             ),
-            graphics: adapter.as_ref().map(crate::graphics::describe).unwrap_or_else(|| "unknown".into()),
+            graphics: match (&adapter, &cc.gl) {
+                (Some(a), _) => crate::graphics::describe(a),
+                (None, Some(gl)) => crate::graphics::describe_gl(gl),
+                _ => "unknown".into(),
+            },
             temp_root,
             autoshot: crate::ui::screenshot::AutoShot::from_env(),
             auto_download: std::env::var("SWFTP_AUTODOWNLOAD").ok(),
@@ -2703,7 +2707,7 @@ impl eframe::App for SwApp {
         }
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_settings();
         // Save before cancelling, which would otherwise mark everything as cancelled.
         self.save_queue();

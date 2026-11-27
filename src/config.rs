@@ -304,12 +304,14 @@ pub enum Renderer {
     Direct3D12,
     Vulkan,
     OpenGL,
+    /// egui's own OpenGL renderer (glow) instead of wgpu's.
+    Glow,
     /// Draw on the CPU (Windows' WARP rasterizer). Slow, but works without a GPU driver.
     Software,
 }
 
 impl Renderer {
-    pub const ALL: [Renderer; 5] = [Renderer::Auto, Renderer::Direct3D12, Renderer::Vulkan, Renderer::OpenGL, Renderer::Software];
+    pub const ALL: [Renderer; 6] = [Renderer::Auto, Renderer::Direct3D12, Renderer::Vulkan, Renderer::OpenGL, Renderer::Glow, Renderer::Software];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -317,6 +319,7 @@ impl Renderer {
             Renderer::Direct3D12 => "Direct3D 12",
             Renderer::Vulkan => "Vulkan",
             Renderer::OpenGL => "OpenGL",
+            Renderer::Glow => "OpenGL (glow)",
             Renderer::Software => "Software (CPU)",
         }
     }

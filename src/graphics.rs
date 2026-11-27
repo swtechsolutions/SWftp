@@ -5,6 +5,9 @@
 //! it but can draw a black window, and WARP is slow but always draws correctly. Users can
 //! still choose OpenGL (or any other API) in the settings.
 //!
+//! "OpenGL (glow)" uses egui's own OpenGL renderer instead of wgpu. It is simpler and may
+//! work on drivers where wgpu's OpenGL path draws nothing (VirtualBox's Mesa SVGA3D driver).
+//!
 //! The adapters found and the one chosen are written to `graphics.log` in the config
 //! folder, since a window that draws nothing can't show its own log.
 
@@ -30,12 +33,12 @@ pub fn score(choice: Renderer, backend: Backend, device: DeviceType) -> u32 {
         Backend::Gl => 1,
         _ => 0,
     };
-    if choice == Renderer::Auto && backend == Backend::Gl {
+    if matches!(choice, Renderer::Auto | Renderer::Glow) && backend == Backend::Gl {
         // Only when nothing else can draw at all.
         return api;
     }
     let wanted = match choice {
-        Renderer::Auto => false,
+        Renderer::Auto | Renderer::Glow => false,
         Renderer::Direct3D12 => backend == Backend::Dx12,
         Renderer::Vulkan => backend == Backend::Vulkan,
         Renderer::OpenGL => backend == Backend::Gl,
@@ -61,6 +64,25 @@ pub fn describe(info: &wgpu::AdapterInfo) -> String {
         _ => "other",
     };
     format!("{} ({api}, {kind})", info.name)
+}
+
+/// Replace `graphics.log` in the config folder with `report`.
+pub fn write_log(report: &str) {
+    let dir = crate::config::config_dir_path();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("graphics.log"), report);
+}
+
+/// Describe the OpenGL driver behind the glow renderer, and log it.
+pub fn describe_gl(gl: &eframe::glow::Context) -> String {
+    use eframe::glow::{self, HasContext};
+    // SAFETY: called on the UI thread with the window's GL context current (eframe's setup).
+    let (renderer, version) = unsafe { (gl.get_parameter_string(glow::RENDERER), gl.get_parameter_string(glow::VERSION)) };
+    let text = format!("{renderer} (OpenGL {version}, glow)");
+    write_log(&format!("SWftp {} graphics, renderer setting: {}
+chosen: {text}
+", env!("CARGO_PKG_VERSION"), Renderer::Glow.label()));
+    text
 }
 
 /// The wgpu setup for `choice`. `WGPU_BACKEND` still limits which APIs are tried.
@@ -91,9 +113,7 @@ pub fn wgpu_options(choice: Renderer) -> WgpuConfiguration {
             None => "chosen: none
 ".into(),
         };
-        let dir = crate::config::config_dir_path();
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join("graphics.log"), report);
+        write_log(&report);
         chosen.ok_or_else(|| "No graphics adapter can draw to this window".to_string())
     }));
     WgpuConfiguration { wgpu_setup: WgpuSetup::CreateNew(setup), ..Default::default() }
