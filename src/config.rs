@@ -296,7 +296,10 @@ pub enum ThemeChoice {
 }
 
 /// Which graphics API draws the window. Changing it takes effect on the next start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+///
+/// Read leniently (see the `Deserialize` impl): an unknown value means Automatic, so a typo
+/// in settings.json, or a value from a newer version, doesn't reset every other setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 pub enum Renderer {
     /// Prefer a hardware GPU on any API; software rendering only as a last resort.
     #[default]
@@ -308,6 +311,14 @@ pub enum Renderer {
     Glow,
     /// Draw on the CPU (Windows' WARP rasterizer). Slow, but works without a GPU driver.
     Software,
+}
+
+impl<'de> Deserialize<'de> for Renderer {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        let name = v.as_str().unwrap_or_default();
+        Ok(Renderer::ALL.into_iter().find(|r| format!("{r:?}").eq_ignore_ascii_case(name)).unwrap_or_default())
+    }
 }
 
 impl Renderer {
@@ -874,6 +885,23 @@ pub fn import_filezilla(path: &Path) -> Result<Vec<Site>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn renderer_reads_leniently() {
+        use super::{Renderer, Settings};
+        let r = |json: &str| serde_json::from_str::<Settings>(json).map(|s| s.renderer).ok();
+        assert_eq!(r(r#"{"renderer":"Glow"}"#), Some(Renderer::Glow));
+        assert_eq!(r(r#"{"renderer":"opengl"}"#), Some(Renderer::OpenGL));
+        // Unknown, misspelt or mistyped values fall back to Automatic without losing the rest.
+        let s: Settings = serde_json::from_str(r#"{"renderer":"Bogus","ui_scale":1.5}"#).unwrap();
+        assert_eq!((s.renderer, s.ui_scale), (Renderer::Auto, 1.5));
+        assert_eq!(r(r#"{"renderer":3}"#), Some(Renderer::Auto));
+        assert_eq!(r("{}"), Some(Renderer::Auto));
+        // What is written reads back.
+        for x in Renderer::ALL {
+            assert_eq!(serde_json::from_str::<Renderer>(&serde_json::to_string(&x).unwrap()).unwrap(), x);
+        }
+    }
+
     use super::*;
 
     #[test]

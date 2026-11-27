@@ -84,7 +84,33 @@ fn main() -> eframe::Result<()> {
 }
 
 fn run() -> eframe::Result<()> {
+    use swftp::config::Renderer;
     let renderer = swftp::graphics::resolve(swftp::config::Settings::load_renderer());
+    let started = std::rc::Rc::new(std::cell::Cell::new(false));
+    if renderer != Renderer::Glow {
+        return run_with(renderer, started);
+    }
+    // glow fails outright when the OpenGL driver can't give it a context: eframe returns an
+    // error or panics (for example when no pixel format matches). Before the app was created
+    // that is a startup failure, which would repeat at every start, so fall back to wgpu.
+    // eframe keeps the event loop, so a second run in this process works. The panic is still
+    // recorded in crash.log by the hook.
+    let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_with(renderer, started.clone())));
+    let why = match first {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(e)) if !started.get() => e.to_string(),
+        Ok(Err(e)) => return Err(e),
+        Err(p) if !started.get() => p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into()),
+        Err(p) => std::panic::resume_unwind(p),
+    };
+    swftp::graphics::append_log(&format!("OpenGL (glow) failed to start: {why}
+falling back to wgpu
+"));
+    run_with(Renderer::Auto, started)
+}
+
+/// Open the window with `renderer`; `started` is set once the app itself has been created.
+fn run_with(renderer: swftp::config::Renderer, started: std::rc::Rc<std::cell::Cell<bool>>) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("SWftp")
@@ -96,7 +122,8 @@ fn run() -> eframe::Result<()> {
         wgpu_options: swftp::graphics::wgpu_options(renderer),
         ..Default::default()
     };
-    eframe::run_native("SWftp", options, Box::new(|cc| {
+    eframe::run_native("SWftp", options, Box::new(move |cc| {
+            started.set(true);
             #[cfg(windows)]
             set_taskbar_icon(cc);
             Ok(Box::new(app::SwApp::new(cc)))
