@@ -50,6 +50,10 @@ Built for Windows first; everything is pure Rust (rustls + ring, russh, egui), s
 - The queue survives restarts: queued and failed transfers are saved and come back paused at the next start (interrupted transfers resume). Passwords are never written to the queue file; if one isn't stored, it is asked for when the queue resumes.
 - Message log with command/response/error colouring.
 
+**Interface**
+- Dark, Light, System and Southwest themes, plus an interface scale setting.
+- **Graphics renderer** (Settings → Interface, applies after a restart): *Automatic*, *Direct3D 12*, *Vulkan*, *OpenGL*, *OpenGL (glow)* or *Software*. Automatic uses a hardware GPU through Direct3D 12 or Vulkan. Where OpenGL is the only hardware option, as in VirtualBox, it uses OpenGL (glow). Otherwise it uses Windows' software renderer. See [Graphics in virtual machines](#graphics-in-virtual-machines).
+
 ## Building
 
 ### Windows
@@ -101,8 +105,19 @@ Platform specifics are already handled in code: config lives in `~/.config/swftp
 | `settings.json` | Preferences, recent connections |
 | `trust.json` | Trusted SSH host keys and TLS certificate fingerprints |
 | `queue.json` | Pending and failed transfers from the last session (no passwords) |
+| `graphics.log` | The graphics adapters found at the last start and the one chosen |
+| `crash.log` | Details of crashes and unexpected errors (`crash.old.log` holds older entries) |
 
 Location: `%APPDATA%\Southwest Tech Solutions\SWftp\config` on Windows, `~/.config/swftp` on Linux. Override it with `SWFTP_CONFIG_DIR`. Settings and saved passwords from the earlier *SkyFTP* name are carried over automatically on first start. *Help → Open configuration folder* opens it.
+
+### Graphics in virtual machines
+
+In a virtual machine with no Direct3D 12 GPU, SWftp could only draw the window with Windows' software renderer (*Microsoft Basic Render Driver*), so the interface felt sluggish. VirtualBox is one example. VirtualBox's OpenGL driver (Mesa SVGA3D) is a hardware path, but the default OpenGL renderer draws only a black window with it. Since 0.1.12, *Automatic* detects this and uses egui's own OpenGL renderer (*OpenGL (glow)*), which works with that driver ([#1](https://git.swtechsolutions.xyz/swtech/SWftp/issues/1)).
+
+- **VirtualBox settings:** use the *VBoxSVGA* graphics controller (VirtualBox rejects VMSVGA for Windows guests), enable 3D acceleration, give it 128–256 MB of video memory, and install the Guest Additions. Without 3D acceleration there is no hardware path and SWftp uses the software renderer.
+- **Which renderer is in use:** the second line of the message log, the About box and `graphics.log` all show it. A *software rendering* entry means every frame is drawn on the CPU.
+- **Black or broken window:** close SWftp, set `"renderer"` to `"Auto"` (or `"Software"`) in `settings.json`, and start it again. The `WGPU_BACKEND` environment variable (`dx12`, `vulkan` or `gl`) also limits which APIs the non-glow renderers try.
+- **Host slowdowns:** if Hyper-V, WSL2 or memory integrity is turned on in the host's Windows, VirtualBox runs in a slower mode and shows a green turtle icon in the VM's status bar. Everything in the VM is slower then, not just SWftp.
 
 ## Testing
 
@@ -149,6 +164,7 @@ src/
   session.rs         per-tab browsing connection (actor; reconnects automatically)
   transfer.rs        queue, connection pool, overwrite/resume logic, retries
   backend.rs         log, UI prompts, rate limiter, cancellable progress copy
+  graphics.rs        renderer choice: adapter ranking, glow fallback, graphics.log
   config.rs          sites, settings, trust store, keyring, FileZilla import
   local.rs           local filesystem helpers
 ```
