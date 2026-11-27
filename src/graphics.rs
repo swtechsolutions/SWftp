@@ -1,10 +1,12 @@
 //! Choosing the graphics adapter that draws the window.
 //!
-//! wgpu's own choice can land on Windows' software rasterizer (WARP) even when a hardware
-//! adapter is available through another API. That happens in virtual machines such as
-//! VirtualBox, whose display driver offers OpenGL but not Direct3D 12. Software rendering
-//! makes every frame cost CPU time, which is what makes the UI feel sluggish there. So
-//! SWftp ranks the adapters itself.
+//! Automatic prefers a hardware GPU on Direct3D 12 or Vulkan, then Windows' software
+//! rasterizer (WARP). OpenGL comes last: virtual machine drivers such as VirtualBox's offer
+//! it but can draw a black window, and WARP is slow but always draws correctly. Users can
+//! still choose OpenGL (or any other API) in the settings.
+//!
+//! The adapters found and the one chosen are written to `graphics.log` in the config
+//! folder, since a window that draws nothing can't show its own log.
 
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use eframe::wgpu::{self, Backend, Backends, DeviceType};
@@ -28,6 +30,10 @@ pub fn score(choice: Renderer, backend: Backend, device: DeviceType) -> u32 {
         Backend::Gl => 1,
         _ => 0,
     };
+    if choice == Renderer::Auto && backend == Backend::Gl {
+        // Only when nothing else can draw at all.
+        return api;
+    }
     let wanted = match choice {
         Renderer::Auto => false,
         Renderer::Direct3D12 => backend == Backend::Dx12,
@@ -36,7 +42,7 @@ pub fn score(choice: Renderer, backend: Backend, device: DeviceType) -> u32 {
         Renderer::Software => device == DeviceType::Cpu,
     };
     // The requested API first, then real hardware over software, then the API order.
-    u32::from(wanted) * 100 + hardware * 10 + api
+    u32::from(wanted) * 100 + hardware * 10 + api + 10
 }
 
 /// One line describing an adapter, for the log and the About box.
@@ -62,15 +68,33 @@ pub fn wgpu_options(choice: Renderer) -> WgpuConfiguration {
     let mut setup = WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends = Backends::from_env().unwrap_or(Backends::PRIMARY | Backends::GL);
     setup.native_adapter_selector = Some(Arc::new(move |adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<'_>>| {
-        adapters
+        let usable = |a: &wgpu::Adapter| surface.is_none_or(|s| a.is_surface_supported(s));
+        let chosen = adapters
             .iter()
-            .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+            .filter(|a| usable(a))
             .max_by_key(|a| {
                 let info = a.get_info();
                 score(choice, info.backend, info.device_type)
             })
-            .cloned()
-            .ok_or_else(|| "No graphics adapter can draw to this window".to_string())
+            .cloned();
+        let mut report = format!("SWftp {} graphics, renderer setting: {}
+", env!("CARGO_PKG_VERSION"), choice.label());
+        for a in adapters {
+            let info = a.get_info();
+            let usable = if usable(a) { "" } else { ", can't draw to the window" };
+            report += &format!("  found: {} [driver {} {}{usable}]
+", describe(&info), info.driver, info.driver_info);
+        }
+        report += &match &chosen {
+            Some(a) => format!("chosen: {}
+", describe(&a.get_info())),
+            None => "chosen: none
+".into(),
+        };
+        let dir = crate::config::config_dir_path();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("graphics.log"), report);
+        chosen.ok_or_else(|| "No graphics adapter can draw to this window".to_string())
     }));
     WgpuConfiguration { wgpu_setup: WgpuSetup::CreateNew(setup), ..Default::default() }
 }
@@ -80,11 +104,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hardware_beats_software_on_any_api() {
-        // VirtualBox: D3D12 only offers WARP, OpenGL reaches the host GPU.
+    fn auto_prefers_hardware_then_software_then_opengl() {
         let warp = score(Renderer::Auto, Backend::Dx12, DeviceType::Cpu);
-        let vbox_gl = score(Renderer::Auto, Backend::Gl, DeviceType::Other);
-        assert!(vbox_gl > warp);
+        assert!(score(Renderer::Auto, Backend::Vulkan, DeviceType::IntegratedGpu) > warp);
+        // VirtualBox: its OpenGL driver can draw a black window; WARP always works.
+        assert!(warp > score(Renderer::Auto, Backend::Gl, DeviceType::Other));
+        assert!(warp > score(Renderer::Auto, Backend::Gl, DeviceType::DiscreteGpu));
         // On real hardware, D3D12 is preferred over OpenGL on the same GPU.
         assert!(score(Renderer::Auto, Backend::Dx12, DeviceType::DiscreteGpu) > score(Renderer::Auto, Backend::Gl, DeviceType::DiscreteGpu));
     }
