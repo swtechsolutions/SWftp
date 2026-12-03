@@ -1,5 +1,6 @@
 //! A file list pane (used for both the local and the remote side).
 
+use crate::ui::edit_menu::EditMenu;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -293,7 +294,7 @@ impl Pane {
                     egui::TextEdit::singleline(&mut self.filter)
                         .hint_text(format!("{} Filter", ic::FUNNEL))
                         .desired_width(120.0),
-                );
+                ).edit_menu();
                 if r.changed() {
                     self.view_dirty = true;
                 }
@@ -306,7 +307,7 @@ impl Pane {
                     .desired_width(ui.available_width())
                     .hint_text(if is_local && cfg!(windows) { "This PC" } else { "/" })
                     .font(egui::TextStyle::Monospace),
-            );
+            ).edit_menu();
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 actions.push(PaneAction::Navigate(self.path_edit.trim().to_string()));
             }

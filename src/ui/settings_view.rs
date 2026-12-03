@@ -1,5 +1,6 @@
 //! Settings window, organised in pages (Transfers / Connection / Interface).
 
+use crate::ui::edit_menu::EditMenu;
 use egui_phosphor::regular as ic;
 
 use crate::config::{DEFAULT_ASCII_EXTENSIONS, OverwriteAction, ProxyKind, Settings, ThemeChoice, TransferType};
@@ -121,7 +122,7 @@ fn transfers_page(ui: &mut egui::Ui, s: &mut Settings) {
                 .desired_rows(2)
                 .desired_width(320.0)
                 .hint_text("extensions separated by spaces, e.g. txt html php"),
-        )
+        ).edit_menu()
         .on_hover_text("Files with these extensions are transferred in ASCII mode (line endings converted)");
         ui.end_row();
         ui.label("");
@@ -175,20 +176,20 @@ fn connection_page(ui: &mut egui::Ui, s: &mut Settings) {
         let on = s.proxy_kind != ProxyKind::None;
         ui.label("Proxy host:");
         ui.horizontal(|ui| {
-            ui.add_enabled(on, egui::TextEdit::singleline(&mut s.proxy_host).hint_text("proxy.example.com").desired_width(200.0));
+            ui.add_enabled(on, egui::TextEdit::singleline(&mut s.proxy_host).hint_text("proxy.example.com").desired_width(200.0)).edit_menu();
             ui.label("Port:");
             let mut port = if s.proxy_port == 0 { String::new() } else { s.proxy_port.to_string() };
             let hint = s.proxy_kind.default_port().to_string();
-            if ui.add_enabled(on, egui::TextEdit::singleline(&mut port).hint_text(hint).desired_width(56.0)).changed() {
+            if ui.add_enabled(on, egui::TextEdit::singleline(&mut port).hint_text(hint).desired_width(56.0)).edit_menu().changed() {
                 s.proxy_port = port.trim().parse().unwrap_or(0);
             }
         });
         ui.end_row();
         ui.label("User (optional):");
-        ui.add_enabled(on, egui::TextEdit::singleline(&mut s.proxy_user).desired_width(200.0));
+        ui.add_enabled(on, egui::TextEdit::singleline(&mut s.proxy_user).desired_width(200.0)).edit_menu();
         ui.end_row();
         ui.label("Password:");
-        ui.add_enabled(on, egui::TextEdit::singleline(&mut s.proxy_password).password(true).desired_width(200.0))
+        ui.add_enabled(on, egui::TextEdit::singleline(&mut s.proxy_password).password(true).desired_width(200.0)).password_menu()
             .on_hover_text("Stored in the Windows Credential Manager / system keyring");
         ui.end_row();
     });
@@ -242,7 +243,7 @@ fn interface_page(ui: &mut egui::Ui, s: &mut Settings) {
     egui::Grid::new("set-edit").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
         ui.label("Editor for View/Edit:");
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut s.external_editor).hint_text("empty = system default application").desired_width(240.0));
+            ui.add(egui::TextEdit::singleline(&mut s.external_editor).hint_text("empty = system default application").desired_width(240.0)).edit_menu();
             if ui.button(ic::FOLDER_OPEN).clicked()
                 && let Some(p) = rfd::FileDialog::new().set_title("Choose editor").pick_file()
             {

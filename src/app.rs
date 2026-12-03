@@ -1,5 +1,6 @@
 //! The application: connection tabs, dual panes, transfer queue, log and dialogs.
 
+use crate::ui::edit_menu::EditMenu;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1590,14 +1591,15 @@ impl SwApp {
             let mut enter = false;
             let r = ui
                 .add(egui::TextEdit::singleline(&mut self.quick.host).hint_text(host_hint).desired_width(170.0))
+                .edit_menu()
                 .on_hover_text("A host name or a URL such as sftp://user:password@host:22/path.
 In a URL, write '@' in a password as %40 and '/' as %2F.");
             enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let r = ui.add(egui::TextEdit::singleline(&mut self.quick.user).hint_text(user_hint).desired_width(110.0));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.quick.user).hint_text(user_hint).desired_width(110.0)).edit_menu();
             enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let r = ui.add(egui::TextEdit::singleline(&mut self.quick.pass).hint_text(pass_hint).password(true).desired_width(110.0));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.quick.pass).hint_text(pass_hint).password(true).desired_width(110.0)).password_menu();
             enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let r = ui.add(egui::TextEdit::singleline(&mut self.quick.port).hint_text("Port").desired_width(46.0));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.quick.port).hint_text("Port").desired_width(46.0)).edit_menu();
             enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui.add(egui::Button::new(format!("{}  Quickconnect", ic::LIGHTNING))).clicked() || enter {
                 self.quick_connect();
@@ -1923,6 +1925,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                     ui.label(label.as_str());
                     let pw = matches!(kind, InputKind::AskPassword(..) | InputKind::QueuePassword(..));
                     let r = ui.add(egui::TextEdit::singleline(value).password(pw).desired_width(f32::INFINITY));
+                    let r = if pw { r.password_menu() } else { r.edit_menu() };
                     if !r.has_focus() && !r.lost_focus() {
                         r.request_focus();
                     }
@@ -1995,7 +1998,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                     }
                     ui.horizontal(|ui| {
                         ui.label("Numeric value:");
-                        if ui.add(egui::TextEdit::singleline(numeric).desired_width(60.0)).changed()
+                        if ui.add(egui::TextEdit::singleline(numeric).desired_width(60.0)).edit_menu().changed()
                             && let Ok(m) = u32::from_str_radix(numeric.trim(), 8)
                         {
                             mode = m & 0o777;
@@ -2410,7 +2413,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                     if pu.action == OverwriteAction::Rename {
                         ui.horizontal(|ui| {
                             ui.label("New name (empty = automatic):");
-                            ui.text_edit_singleline(&mut pu.text);
+                            ui.text_edit_singleline(&mut pu.text).edit_menu();
                         });
                     }
                     ui.checkbox(&mut pu.apply_all, "Always use this action (for the rest of this queue)");
@@ -2439,7 +2442,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                 Prompt::Password { site_name, message, .. } => {
                     ui.heading(format!("{}  Authentication required", ic::KEY));
                     ui.label(format!("{site_name}: {message}"));
-                    let r = ui.add(egui::TextEdit::singleline(&mut pu.text).password(true).desired_width(f32::INFINITY));
+                    let r = ui.add(egui::TextEdit::singleline(&mut pu.text).password(true).desired_width(f32::INFINITY)).password_menu();
                     if !r.has_focus() && !r.lost_focus() {
                         r.request_focus();
                     }
@@ -2483,9 +2486,9 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Search in:");
-                    ui.add(egui::TextEdit::singleline(&mut s.root).desired_width(200.0));
+                    ui.add(egui::TextEdit::singleline(&mut s.root).desired_width(200.0)).edit_menu();
                     ui.label("Name:");
-                    let r = ui.add(egui::TextEdit::singleline(&mut s.pattern).hint_text("*.txt").desired_width(140.0));
+                    let r = ui.add(egui::TextEdit::singleline(&mut s.pattern).hint_text("*.txt").desired_width(140.0)).edit_menu();
                     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if ui.add_enabled(!s.running, egui::Button::new("Search")).clicked() || enter && !s.running {
                         start = true;
@@ -2664,6 +2667,10 @@ fn protocol_icon(p: Protocol) -> &'static str {
 }
 
 impl eframe::App for SwApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        crate::ui::edit_menu::inject_pending(ctx, raw_input);
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // theme
         let palette = match self.settings.theme {

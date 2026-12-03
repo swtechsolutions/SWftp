@@ -48,6 +48,8 @@ rustls-native-certs = "0.8"
 trash = "5"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }
 flate2 = "1"
+# Reading the clipboard for the text fields' right-click Paste (egui only pastes on Ctrl+V).
+arboard = { version = "3.7", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # Setting the taskbar (big) window icon, which eframe leaves to Windows' cached exe icon.

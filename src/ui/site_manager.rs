@@ -1,5 +1,6 @@
 //! Site Manager window: folders of saved sites with per-protocol settings.
 
+use crate::ui::edit_menu::EditMenu;
 use egui::RichText;
 use egui_phosphor::regular as ic;
 use uuid::Uuid;
@@ -217,7 +218,7 @@ impl SiteManager {
             }
         });
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.new_folder).hint_text("New folder name").desired_width(150.0));
+            ui.add(egui::TextEdit::singleline(&mut self.new_folder).hint_text("New folder name").desired_width(150.0)).edit_menu();
             if ui.add_enabled(!self.new_folder.trim().is_empty(), egui::Button::new(ic::FOLDER_PLUS)).on_hover_text("Create folder").clicked() {
                 let f = self.new_folder.trim().to_string();
                 if !store.folders.contains(&f) {
@@ -227,7 +228,7 @@ impl SiteManager {
                 self.new_folder.clear();
             }
         });
-        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(format!("{} Search sites", ic::MAGNIFYING_GLASS)).desired_width(f32::INFINITY));
+        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(format!("{} Search sites", ic::MAGNIFYING_GLASS)).desired_width(f32::INFINITY)).edit_menu();
         ui.separator();
         let mut clicked = None;
         let mut dbl = None;
@@ -326,7 +327,7 @@ impl SiteManager {
             0 => {
                 egui::Grid::new("sm-general").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                     ui.label("Name:");
-                    ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(f32::INFINITY));
+                    ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(f32::INFINITY)).edit_menu();
                     ui.end_row();
                     ui.label("Folder:");
                     egui::ComboBox::from_id_salt("sm-folder")
@@ -362,13 +363,13 @@ impl SiteManager {
                             });
                             ui.end_row();
                             ui.label("Endpoint:");
-                            ui.add(egui::TextEdit::singleline(&mut d.s3_endpoint).hint_text("empty = Amazon S3 (AWS)").desired_width(f32::INFINITY));
+                            ui.add(egui::TextEdit::singleline(&mut d.s3_endpoint).hint_text("empty = Amazon S3 (AWS)").desired_width(f32::INFINITY)).edit_menu();
                             ui.end_row();
                             ui.label("Region:");
-                            ui.add(egui::TextEdit::singleline(&mut d.s3_region).hint_text("us-east-1").desired_width(160.0));
+                            ui.add(egui::TextEdit::singleline(&mut d.s3_region).hint_text("us-east-1").desired_width(160.0)).edit_menu();
                             ui.end_row();
                             ui.label("Bucket:");
-                            ui.add(egui::TextEdit::singleline(&mut d.s3_bucket).hint_text("optional: open this bucket directly").desired_width(f32::INFINITY));
+                            ui.add(egui::TextEdit::singleline(&mut d.s3_bucket).hint_text("optional: open this bucket directly").desired_width(f32::INFINITY)).edit_menu();
                             ui.end_row();
                             ui.label("");
                             ui.checkbox(&mut d.s3_path_style, "Use path-style addressing (MinIO, Ceph, R2...)");
@@ -377,10 +378,10 @@ impl SiteManager {
                         _ => {
                             ui.label("Host:");
                             ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut d.host).hint_text("example.com").desired_width(220.0));
+                                ui.add(egui::TextEdit::singleline(&mut d.host).hint_text("example.com").desired_width(220.0)).edit_menu();
                                 ui.label("Port:");
                                 let mut port = if d.port == 0 { String::new() } else { d.port.to_string() };
-                                if ui.add(egui::TextEdit::singleline(&mut port).hint_text(d.protocol.default_port(d.encryption).to_string()).desired_width(56.0)).changed() {
+                                if ui.add(egui::TextEdit::singleline(&mut port).hint_text(d.protocol.default_port(d.encryption).to_string()).desired_width(56.0)).edit_menu().changed() {
                                     d.port = port.trim().parse().unwrap_or(0);
                                 }
                             });
@@ -405,13 +406,13 @@ impl SiteManager {
                     ui.end_row();
                     if d.logon != LogonType::Anonymous {
                         ui.label(if d.protocol == Protocol::S3 { "Access key ID:" } else { "User:" });
-                        ui.add(egui::TextEdit::singleline(&mut d.user).desired_width(f32::INFINITY));
+                        ui.add(egui::TextEdit::singleline(&mut d.user).desired_width(f32::INFINITY)).edit_menu();
                         ui.end_row();
                     }
                     if d.logon == LogonType::KeyFile {
                         ui.label("Key file:");
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut d.key_file).hint_text("~/.ssh/id_ed25519").desired_width(260.0));
+                            ui.add(egui::TextEdit::singleline(&mut d.key_file).hint_text("~/.ssh/id_ed25519").desired_width(260.0)).edit_menu();
                             if ui.button(ic::FOLDER_OPEN).clicked()
                                 && let Some(p) = rfd::FileDialog::new().set_title("Select private key").pick_file()
                             {
@@ -426,7 +427,7 @@ impl SiteManager {
                             (_, LogonType::KeyFile) => "Key passphrase:",
                             _ => "Password:",
                         });
-                        ui.add(egui::TextEdit::singleline(&mut self.password).password(true).desired_width(f32::INFINITY));
+                        ui.add(egui::TextEdit::singleline(&mut self.password).password(true).desired_width(f32::INFINITY)).password_menu();
                         ui.end_row();
                     }
                     if d.logon == LogonType::Agent {
@@ -435,7 +436,7 @@ impl SiteManager {
                         ui.end_row();
                     }
                     ui.label("Comments:");
-                    ui.add(egui::TextEdit::multiline(&mut d.comments).desired_rows(3).desired_width(f32::INFINITY));
+                    ui.add(egui::TextEdit::multiline(&mut d.comments).desired_rows(3).desired_width(f32::INFINITY)).edit_menu();
                     ui.end_row();
                 });
                 if d.logon.uses_password() {
@@ -447,7 +448,7 @@ impl SiteManager {
                 egui::Grid::new("sm-adv").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                     ui.label("Default local directory:");
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut d.local_dir).desired_width(300.0));
+                        ui.add(egui::TextEdit::singleline(&mut d.local_dir).desired_width(300.0)).edit_menu();
                         if ui.button(ic::FOLDER_OPEN).clicked()
                             && let Some(p) = rfd::FileDialog::new().pick_folder()
                         {
@@ -456,7 +457,7 @@ impl SiteManager {
                     });
                     ui.end_row();
                     ui.label("Default remote directory:");
-                    ui.add(egui::TextEdit::singleline(&mut d.remote_dir).hint_text(if d.protocol == Protocol::S3 { "/bucket/prefix" } else { "/" }).desired_width(300.0));
+                    ui.add(egui::TextEdit::singleline(&mut d.remote_dir).hint_text(if d.protocol == Protocol::S3 { "/bucket/prefix" } else { "/" }).desired_width(300.0)).edit_menu();
                     ui.end_row();
                     ui.label("");
                     ui.checkbox(&mut d.sync_browsing, "Use synchronized browsing");
@@ -519,13 +520,13 @@ impl SiteManager {
                     ui.group(|ui| {
                         egui::Grid::new(("bm", i)).num_columns(2).show(ui, |ui| {
                             ui.label("Name:");
-                            ui.text_edit_singleline(&mut b.name);
+                            ui.text_edit_singleline(&mut b.name).edit_menu();
                             ui.end_row();
                             ui.label("Local:");
-                            ui.text_edit_singleline(&mut b.local);
+                            ui.text_edit_singleline(&mut b.local).edit_menu();
                             ui.end_row();
                             ui.label("Remote:");
-                            ui.text_edit_singleline(&mut b.remote);
+                            ui.text_edit_singleline(&mut b.remote).edit_menu();
                             ui.end_row();
                         });
                         if ui.button(format!("{}  Remove", ic::TRASH)).clicked() {
