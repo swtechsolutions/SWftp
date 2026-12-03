@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::backend::{Backend, LogLevel, OverwriteReply, Prompt};
 use crate::config::{Bookmark, OverwriteAction, RecentConnection, Settings, Site, SiteStore, ThemeChoice, TrustDecision};
 use crate::local;
+use crate::os_drop;
 use crate::model::{Entry, FtpEncryption, LogonType, Protocol, human_size, mode_to_string, rjoin, rname, rparent, string_to_mode};
 use crate::remote::{Capabilities, ConnectParams};
 use crate::session::{self, ChmodApply, SessionCmd, SessionEvent, SessionHandle};
@@ -162,6 +163,22 @@ pub struct SwApp {
     temp_root: PathBuf,
     autoshot: Option<crate::ui::screenshot::AutoShot>,
     auto_download: Option<String>,
+    /// Files dropped from Explorer onto the local pane are copied on a background thread;
+    /// each copy reports back here when done.
+    local_copies: (std::sync::mpsc::Sender<LocalCopyDone>, std::sync::mpsc::Receiver<LocalCopyDone>),
+    /// Folders to upload are listed on a background thread (a big folder took seconds); the
+    /// finished upload list comes back here.
+    upload_scans: (std::sync::mpsc::Sender<Vec<NewTransfer>>, std::sync::mpsc::Receiver<Vec<NewTransfer>>),
+    /// Background copies / folder scans still running, for the status bar.
+    copies_running: usize,
+    scans_running: usize,
+}
+
+/// A finished copy of files dropped onto the local pane.
+struct LocalCopyDone {
+    dir: String,
+    files: usize,
+    errors: Vec<String>,
 }
 
 impl SwApp {
@@ -173,6 +190,7 @@ impl SwApp {
             .build()
             .expect("tokio runtime");
         theme::install_fonts(&cc.egui_ctx);
+        os_drop::init(cc);
         let settings = Settings::load();
         let be = Backend::new(rt.handle().clone(), cc.egui_ctx.clone(), settings.timeout_secs);
         let sites = SiteStore::load();
@@ -225,6 +243,10 @@ impl SwApp {
             temp_root,
             autoshot: crate::ui::screenshot::AutoShot::from_env(),
             auto_download: std::env::var("SWFTP_AUTODOWNLOAD").ok(),
+            local_copies: std::sync::mpsc::channel(),
+            upload_scans: std::sync::mpsc::channel(),
+            copies_running: 0,
+            scans_running: 0,
         };
         app.apply_limits();
         app.new_tab(local_start);
@@ -702,42 +724,35 @@ impl SwApp {
             return;
         }
         let show_hidden = self.settings.show_hidden_local;
-        let mut count = 0;
-        for p in paths {
-            let Ok(meta) = std::fs::metadata(p) else { continue };
-            if meta.is_dir() {
-                for item in local::walk(p, show_hidden) {
-                    let remote = rjoin(&remote_dir, &item.rel);
-                    self.queue.add(NewTransfer {
-                        dir: Direction::Upload,
-                        kind: if item.is_dir { Kind::Mkdir } else { Kind::File },
-                        local: item.path,
-                        remote,
-                        size: item.size,
-                        site: site.clone(),
-                        after: After::Nothing,
-                        forced: None,
-                        remote_mtime: None,
-                    });
-                    count += usize::from(!item.is_dir);
-                }
-            } else {
-                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                self.queue.add(NewTransfer {
-                    dir: Direction::Upload,
-                    kind: Kind::File,
-                    local: p.clone(),
-                    remote: rjoin(&remote_dir, &name),
-                    size: meta.len(),
-                    site: site.clone(),
-                    after: After::Nothing,
-                    forced: None,
-                    remote_mtime: None,
-                });
-                count += 1;
-            }
+        if !paths.iter().any(|p| p.is_dir()) {
+            let transfers = upload_transfers(paths, &remote_dir, &site, show_hidden);
+            self.add_uploads(transfers);
+            return;
+        }
+        // Listing a big folder takes a while; don't freeze the window doing it.
+        self.scans_running += 1;
+        self.notify(format!("Scanning {} item(s) to upload ...", paths.len()), false);
+        let (tx, ctx, paths) = (self.upload_scans.0.clone(), self.be.ctx.clone(), paths.to_vec());
+        std::thread::spawn(move || {
+            let _ = tx.send(upload_transfers(&paths, &remote_dir, &site, show_hidden));
+            ctx.request_repaint();
+        });
+    }
+
+    fn add_uploads(&mut self, transfers: Vec<NewTransfer>) {
+        let count = transfers.iter().filter(|t| t.kind == Kind::File).count();
+        for t in transfers {
+            self.queue.add(t);
         }
         self.notify(format!("Queued {count} upload(s)"), false);
+    }
+
+    /// Queue the uploads whose folders finished scanning.
+    fn finish_upload_scans(&mut self) {
+        while let Ok(transfers) = self.upload_scans.1.try_recv() {
+            self.scans_running = self.scans_running.saturating_sub(1);
+            self.add_uploads(transfers);
+        }
     }
 
     fn queue_upload(&mut self, idx: usize, names: &[String]) {
@@ -1068,20 +1083,7 @@ impl SwApp {
                     self.queue_download(idx, &p.names, After::Nothing, None);
                 }
             }
-            PaneAction::OsDropped(paths) => {
-                // copy files dropped from the OS into the current local folder
-                for src in paths {
-                    if let Some(name) = src.file_name() {
-                        let dst = local::unique_path(&Path::new(&cur).join(name));
-                        if src.is_file()
-                            && let Err(e) = std::fs::copy(&src, &dst)
-                        {
-                            self.notify(format!("Copy failed: {e}"), true);
-                        }
-                    }
-                }
-                self.refresh_local(idx);
-            }
+            PaneAction::OsDropped(paths, dir) => self.copy_dropped(paths, dir.unwrap_or(cur)),
             PaneAction::AddBookmark => self.add_bookmark(idx),
             PaneAction::TreeLoad(_) => {}
             PaneAction::DroppedInto(dir, p) => {
@@ -1092,6 +1094,47 @@ impl SwApp {
                     Side::Remote => self.queue_download(idx, &p.names, After::Nothing, Some(PathBuf::from(dir))),
                     Side::Local => self.move_local(idx, &p.names, &dir),
                 }
+            }
+        }
+    }
+
+    /// Copy files dropped from Explorer into the local folder `dir`, off the UI thread.
+    fn copy_dropped(&mut self, paths: Vec<PathBuf>, dir: String) {
+        if dir == local::DRIVES {
+            self.notify("Open a folder first, then drop the files on it", true);
+            return;
+        }
+        let n = paths.len();
+        self.copies_running += 1;
+        self.notify(format!("Copying {n} item(s) to {dir} ..."), false);
+        let tx = self.local_copies.0.clone();
+        let ctx = self.be.ctx.clone();
+        std::thread::spawn(move || {
+            let (files, errors) = local::copy_into(&paths, Path::new(&dir));
+            let _ = tx.send(LocalCopyDone { dir, files, errors });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Refresh the local panes showing a folder that a background copy has finished filling.
+    fn finish_local_copies(&mut self) {
+        while let Ok(done) = self.local_copies.1.try_recv() {
+            self.copies_running = self.copies_running.saturating_sub(1);
+            for idx in 0..self.tabs.len() {
+                // The drop may have targeted a folder in the tree, not the open one.
+                self.tabs[idx].local.tree.invalidate(&done.dir);
+                if self.tabs[idx].local.path == done.dir {
+                    self.refresh_local(idx);
+                }
+            }
+            let copied = format!("Copied {} file(s) to {}", done.files, done.dir);
+            match done.errors.as_slice() {
+                [] => self.notify(copied, false),
+                [e] => self.notify(format!("{copied}; 1 failed: {e}"), true),
+                [e, rest @ ..] => self.notify(format!("{copied}; {} failed: {e} ...", rest.len() + 1), true),
+            }
+            for e in &done.errors {
+                log::warn!("Drop copy: {e}");
             }
         }
     }
@@ -1255,7 +1298,7 @@ impl SwApp {
                     self.queue_upload(idx, &p.names);
                 }
             }
-            PaneAction::OsDropped(paths) => self.queue_upload_paths(idx, &paths, None),
+            PaneAction::OsDropped(paths, dir) => self.queue_upload_paths(idx, &paths, dir),
             PaneAction::AddBookmark => self.add_bookmark(idx),
             PaneAction::Search => {
                 self.search = Some(SearchState { tab: tab_id, root: cur, pattern: "*".into(), results: Vec::new(), running: false, selected: None })
@@ -1782,6 +1825,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
         let show_tree = self.settings.show_tree;
         let mut la = Vec::new();
         let mut ra = Vec::new();
+        let mut right_rect = egui::Rect::NOTHING;
         let height = ui.available_height();
         let tab = &mut self.tabs[idx];
         let connected = tab.state == ConnState::Connected;
@@ -1798,7 +1842,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                 ui.set_max_height(height - 14.0);
                 la = tab.local.show(ui, tab_id, connected, caps, &lm, dirs_first, focus == Side::Local, false, show_tree);
             });
-            theme::card(rui).show(rui, |ui| {
+            right_rect = theme::card(rui).show(rui, |ui| {
                 ui.set_min_size(egui::vec2(ui.available_width(), height - 14.0));
                 ui.set_max_height(height - 14.0);
                 match tab.state {
@@ -1820,8 +1864,21 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                         ra = tab.remote.show(ui, tab_id, connected, caps, &rm, dirs_first, focus == Side::Remote, busy, show_tree);
                     }
                 }
-            });
+            })
+            .response
+            .rect;
         });
+        // Files dropped somewhere that isn't a file list: say where they should go.
+        let handled = la.iter().chain(&ra).any(|a| matches!(a, PaneAction::OsDropped(..)));
+        if !handled && !os_drop::dropped(ui.ctx()).is_empty() {
+            if os_drop::pointer(ui.ctx()).is_some_and(|p| os_drop::covered(ui.ctx(), p, ui.layer_id())) {
+                self.notify("Close the open window first, then drop the files on a file list", true);
+            } else if os_drop::over(ui, right_rect) && tab.state != ConnState::Connected {
+                self.notify("Connect to a server first, then drop the files on the remote list to upload them", true);
+            } else {
+                self.notify("Drop files on the Local file list to copy them, or on the Remote list to upload them", true);
+            }
+        }
         self.handle_pane_actions(idx, Side::Local, la);
         self.handle_pane_actions(idx, Side::Remote, ra);
     }
@@ -1859,6 +1916,12 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.copies_running + self.scans_running > 0 {
+                    let what = if self.copies_running > 0 { "Copying dropped files" } else { "Scanning folders to upload" };
+                    ui.label(what);
+                    ui.spinner();
+                    ui.separator();
+                }
                 let down = self.queue.speed(Direction::Download);
                 let up = self.queue.speed(Direction::Upload);
                 ui.label(format!("{} {}/s", ic::ARROW_UP, human_size(up as u64)));
@@ -2688,6 +2751,12 @@ impl eframe::App for SwApp {
         }
         self.process_sessions();
         self.process_completed();
+        self.finish_local_copies();
+        self.finish_upload_scans();
+        if os_drop::hovering(ctx) {
+            // No mouse moves reach the window during the drag; keep the drop hint following it.
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        }
         self.check_queue_passwords();
         self.queue.pump(&self.be, &self.settings);
         self.autosave_queue(ctx);
@@ -2734,4 +2803,32 @@ impl eframe::App for SwApp {
         });
         let _ = std::fs::remove_dir_all(&self.temp_root);
     }
+}
+
+/// The transfers that upload `paths` (files and whole folders) into `remote_dir`.
+fn upload_transfers(paths: &[PathBuf], remote_dir: &str, site: &Arc<ConnectParams>, show_hidden: bool) -> Vec<NewTransfer> {
+    let upload = |kind, local, remote, size| NewTransfer {
+        dir: Direction::Upload,
+        kind,
+        local,
+        remote,
+        size,
+        site: site.clone(),
+        after: After::Nothing,
+        forced: None,
+        remote_mtime: None,
+    };
+    let mut out = Vec::new();
+    for p in paths {
+        let Ok(meta) = std::fs::metadata(p) else { continue };
+        if meta.is_dir() {
+            for item in local::walk(p, show_hidden) {
+                out.push(upload(if item.is_dir { Kind::Mkdir } else { Kind::File }, item.path, rjoin(remote_dir, &item.rel), item.size));
+            }
+        } else {
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            out.push(upload(Kind::File, p.clone(), rjoin(remote_dir, &name), meta.len()));
+        }
+    }
+    out
 }

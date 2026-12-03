@@ -9,6 +9,7 @@ use egui::Sense;
 use egui_phosphor::regular as ic;
 
 use super::pane::{DragPayload, PaneAction, Side, natord};
+use crate::os_drop;
 use super::theme;
 use crate::local;
 use crate::model::{Entry, rjoin, rname, rparent};
@@ -254,8 +255,17 @@ impl DirTree {
                     } else if resp.hovered() {
                         painter.rect_filled(rect, 4.0, hover_bg);
                     }
-                    if drag.is_some() {
+                    // Files dragged in from Explorer go into the folder under the pointer
+                    // (on "This PC" the app says to open a folder first).
+                    let os_target = os_drop::over(ui, rect.intersect(ui.clip_rect()));
+                    if drag.is_some() || (os_target && os_drop::hovering(ui.ctx())) {
                         painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, theme::accent()), egui::StrokeKind::Inside);
+                    }
+                    if os_target {
+                        let dropped = os_drop::dropped(ui.ctx());
+                        if !dropped.is_empty() {
+                            actions.push(PaneAction::OsDropped(dropped, Some(p.clone())));
+                        }
                     }
 
                     let x0 = rect.left() + 4.0 + INDENT * *depth as f32;

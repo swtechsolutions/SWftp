@@ -170,13 +170,77 @@ pub fn delete(path: &Path, to_trash: bool) -> Result<()> {
     Ok(())
 }
 
+/// Copy files and folders into `dir` (files dropped from Explorer). An item whose name is
+/// already taken in `dir` gets a free "name (n)" variant. Returns the number of files copied
+/// and one message per failure.
+pub fn copy_into(paths: &[PathBuf], dir: &Path) -> (usize, Vec<String>) {
+    let mut files = 0;
+    let mut errors = Vec::new();
+    for src in paths {
+        let Some(name) = src.file_name() else { continue };
+        let meta = match std::fs::metadata(src) {
+            Ok(m) => m,
+            Err(e) => {
+                errors.push(format!("{}: {e}", src.display()));
+                continue;
+            }
+        };
+        let dst = unique_path(&dir.join(name));
+        if !meta.is_dir() {
+            match copy_file(src, &dst) {
+                Ok(_) => files += 1,
+                Err(e) => errors.push(format!("{}: {e}", src.display())),
+            }
+            continue;
+        }
+        let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        if canon(dir).starts_with(canon(src)) {
+            errors.push(format!("{}: can't copy a folder into itself", src.display()));
+            continue;
+        }
+        // `walk` lists each folder before its contents, with paths relative to `src`'s parent.
+        for item in walk(src, true) {
+            let target = match item.rel.split_once('/') {
+                Some((_, rel)) => dst.join(rel),
+                None => dst.clone(),
+            };
+            let res = if item.is_dir { std::fs::create_dir_all(&target) } else { copy_file(&item.path, &target) };
+            match res {
+                Ok(()) => files += usize::from(!item.is_dir),
+                Err(e) => errors.push(format!("{}: {e}", item.path.display())),
+            }
+        }
+    }
+    (files, errors)
+}
+
+/// Copy a file under a temporary name and rename it when complete, so a copy cut short (the
+/// app closed, the disk filled up) never leaves a truncated file under the real name.
+fn copy_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut part = dst.as_os_str().to_owned();
+    part.push(".swftp-part");
+    let part = PathBuf::from(part);
+    let res = std::fs::copy(src, &part).and_then(|_| std::fs::rename(&part, dst));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    res
+}
+
 /// Find a free "name (n).ext" variant of `path`.
 pub fn unique_path(path: &Path) -> PathBuf {
     if !path.exists() {
         return path.to_path_buf();
     }
-    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    // A folder named "my.photos" becomes "my.photos (1)", not "my (1).photos".
+    let (stem, ext) = if path.is_dir() {
+        (path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), String::new())
+    } else {
+        (
+            path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+            path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default(),
+        )
+    };
     let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     for n in 1..10_000 {
         let cand = dir.join(format!("{stem} ({n}){ext}"));
@@ -197,5 +261,57 @@ pub fn reveal(path: &Path) {
     {
         let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
         let _ = open::that(dir);
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("swftp-copy-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn copies_files_and_folders_with_free_names() {
+        let root = scratch("tree");
+        let src = root.join("src");
+        std::fs::create_dir_all(src.join("folder/inner")).unwrap();
+        std::fs::write(src.join("folder/a.txt"), "a").unwrap();
+        std::fs::write(src.join("folder/inner/b.txt"), "b").unwrap();
+        std::fs::write(src.join("loose.txt"), "l").unwrap();
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join("loose.txt"), "already here").unwrap();
+
+        let (files, errors) = copy_into(&[src.join("folder"), src.join("loose.txt")], &dst);
+        assert_eq!((files, errors.len()), (3, 0), "{errors:?}");
+        assert_eq!(std::fs::read_to_string(dst.join("folder/a.txt")).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(dst.join("folder/inner/b.txt")).unwrap(), "b");
+        assert_eq!(std::fs::read_to_string(dst.join("loose.txt")).unwrap(), "already here");
+        assert_eq!(std::fs::read_to_string(dst.join("loose (1).txt")).unwrap(), "l");
+        assert!(!std::fs::read_dir(&dst).unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".swftp-part")));
+
+        // Dropping a folder whose name has a dot onto itself again keeps the dot in place.
+        std::fs::create_dir_all(src.join("my.photos")).unwrap();
+        std::fs::create_dir_all(dst.join("my.photos")).unwrap();
+        let (_, errors) = copy_into(&[src.join("my.photos")], &dst);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(dst.join("my.photos (1)").is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refuses_to_copy_a_folder_into_itself() {
+        let root = scratch("self");
+        std::fs::create_dir_all(root.join("f/sub")).unwrap();
+        let (files, errors) = copy_into(&[root.join("f")], &root.join("f/sub"));
+        assert_eq!(files, 0);
+        assert_eq!(errors.len(), 1);
+        assert!(!root.join("f/sub/f").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

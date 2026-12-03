@@ -11,6 +11,7 @@ use egui_phosphor::regular as ic;
 use super::dir_tree::DirTree;
 use super::theme;
 use crate::model::{Entry, EntryKind, filter_match, human_size};
+use crate::os_drop;
 use crate::remote::Capabilities;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +69,8 @@ pub enum PaneAction {
     Chmod(Vec<String>),
     CopyPath(Vec<String>),
     Dropped(DragPayload),
-    OsDropped(Vec<PathBuf>),
+    /// Files dropped from Explorer (or another program), into this folder (`None` = the current one).
+    OsDropped(Vec<PathBuf>, Option<String>),
     AddBookmark,
     Search,
     Focus,
@@ -489,6 +491,26 @@ impl Pane {
         {
             ui.painter().rect_stroke(table_resp.rect, 8.0, egui::Stroke::new(2.0, theme::accent()), egui::StrokeKind::Inside);
         }
+        // Files dragged in from Explorer: show where they will go.
+        if os_drop::hovering(ui.ctx()) && os_drop::over(ui, table_resp.rect) {
+            ui.painter().rect_stroke(table_resp.rect, 8.0, egui::Stroke::new(2.0, theme::accent()), egui::StrokeKind::Inside);
+            let hint = if is_local && self.path.is_empty() {
+                "Open a folder to copy files here".to_string()
+            } else if !is_local && !connected {
+                "Connect to a server to upload".to_string()
+            } else if is_local {
+                format!("{}  Copy to {}", ic::COPY, self.path)
+            } else {
+                format!("{}  Upload to {}", ic::UPLOAD_SIMPLE, self.path)
+            };
+            let font = egui::FontId::proportional(13.0);
+            let galley = ui.painter().layout_no_wrap(hint, font, ui.visuals().strong_text_color());
+            let pos = egui::pos2(table_resp.rect.center().x - galley.size().x / 2.0, table_resp.rect.bottom() - galley.size().y - 16.0);
+            let bg_rect = egui::Rect::from_min_size(pos, galley.size()).expand2(egui::vec2(10.0, 5.0));
+            ui.painter().rect_filled(bg_rect, 6.0, ui.visuals().window_fill);
+            ui.painter().rect_stroke(bg_rect, 6.0, egui::Stroke::new(1.0, theme::accent()), egui::StrokeKind::Outside);
+            ui.painter().galley(pos, galley, ui.visuals().strong_text_color());
+        }
         if let Some(p) = bg.dnd_release_payload::<DragPayload>()
             && p.from != self.side
         {
@@ -516,15 +538,9 @@ impl Pane {
             }
         });
         // Files dropped from the OS onto this pane
-        let dropped: Vec<PathBuf> = ui.input(|i| {
-            if i.raw.dropped_files.is_empty() {
-                return Vec::new();
-            }
-            let over = i.pointer.latest_pos().is_some_and(|p| table_resp.rect.contains(p));
-            if over { i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect() } else { Vec::new() }
-        });
-        if !dropped.is_empty() {
-            actions.push(PaneAction::OsDropped(dropped));
+        let dropped = os_drop::dropped(ui.ctx());
+        if !dropped.is_empty() && os_drop::over(ui, table_resp.rect) {
+            actions.push(PaneAction::OsDropped(dropped, None));
         }
 
         // status line
@@ -794,6 +810,92 @@ mod tests {
             egui::Event::PointerMoved(pos),
             egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE },
         ]
+    }
+
+    #[derive(Debug)]
+    struct TestFile(PathBuf);
+    impl egui::DroppedFile for TestFile {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Err("unused".into())
+        }
+    }
+
+    /// Drop a file from the OS at `pos` (the pointer is known there, as on Windows via the
+    /// cursor lookup) and return the drop actions.
+    fn drop_at(p: &mut Pane, pos: egui::Pos2, show_tree: bool) -> Vec<PaneAction> {
+        drop_at_with(p, pos, show_tree, Cover::None)
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Cover {
+        None,
+        Window,
+        Modal,
+    }
+
+    fn drop_at_with(p: &mut Pane, pos: egui::Pos2, show_tree: bool, cover: Cover) -> Vec<PaneAction> {
+        let ctx = egui::Context::default();
+        let mut out = Vec::new();
+        for i in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))),
+                time: Some(i as f64 * 0.05),
+                events: if i > 0 { vec![egui::Event::PointerMoved(pos)] } else { vec![] },
+                dropped_files: if i == 2 { vec![std::sync::Arc::new(TestFile(PathBuf::from("C:/x/a.txt")))] } else { vec![] },
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    out.extend(p.show(ui, 1, true, Capabilities::default(), &HashMap::new(), true, true, false, show_tree));
+                });
+                match cover {
+                    Cover::None => {}
+                    Cover::Window => {
+                        egui::Window::new("Site Manager").fixed_pos(egui::pos2(150.0, 150.0)).fixed_size(egui::vec2(300.0, 200.0)).show(ui.ctx(), |ui| {
+                            ui.label("covering the pane");
+                        });
+                    }
+                    Cover::Modal => {
+                        egui::Modal::new(egui::Id::new("confirm")).show(ui.ctx(), |ui| {
+                            ui.label("Delete?");
+                        });
+                    }
+                }
+            });
+            output.textures_delta.clear();
+        }
+        out.retain(|a| matches!(a, PaneAction::OsDropped(..)));
+        out
+    }
+
+    #[test]
+    fn os_drop_on_the_list_goes_to_the_current_folder() {
+        let acts = drop_at(&mut pane(), egui::pos2(300.0, 300.0), false);
+        assert!(matches!(acts.as_slice(), [PaneAction::OsDropped(paths, None)] if paths == &[PathBuf::from("C:/x/a.txt")]), "{} drop action(s)", acts.len());
+        // Over the toolbar: not a drop target.
+        assert!(drop_at(&mut pane(), egui::pos2(300.0, 12.0), false).is_empty());
+    }
+
+    #[test]
+    fn os_drop_on_a_window_or_dialog_does_not_reach_the_pane() {
+        // The window spans about (150, 150) - (450, 210).
+        assert!(drop_at_with(&mut pane(), egui::pos2(300.0, 190.0), false, Cover::Window).is_empty());
+        assert!(drop_at_with(&mut pane(), egui::pos2(300.0, 300.0), false, Cover::Modal).is_empty());
+        // Beside the window, the list still takes it.
+        assert_eq!(drop_at_with(&mut pane(), egui::pos2(60.0, 330.0), false, Cover::Window).len(), 1);
+    }
+
+    #[test]
+    fn os_drop_on_a_tree_folder_goes_into_it() {
+        let hits: Vec<_> = (40..200)
+            .step_by(4)
+            .flat_map(|y| drop_at(&mut pane(), egui::pos2(60.0, y as f32), true))
+            .filter_map(|a| if let PaneAction::OsDropped(_, Some(dir)) = a { Some(dir) } else { None })
+            .collect();
+        assert!(hits.iter().any(|d| d == "/"), "no tree row took the drop: {hits:?}");
     }
 
     /// Disconnecting clears the remote pane, which then isn't drawn (the welcome screen shows

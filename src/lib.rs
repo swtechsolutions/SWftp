@@ -12,6 +12,7 @@ pub mod graphics;
 pub mod icon;
 pub mod local;
 pub mod model;
+pub mod os_drop;
 pub mod remote;
 pub mod session;
 pub mod transfer;
