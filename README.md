@@ -30,9 +30,10 @@ Built for Windows first; everything is pure Rust (rustls + ring, russh, egui), s
 
 **File browsing**
 - Dual local/remote panes with sortable, resizable columns (name, size, type, modified, permissions, owner), natural sort, folders-first, filename filter (`*.log` wildcards or substring), hidden-file toggle, back/forward/up/home, editable path bar, Windows drive list.
-- **Folder trees** above both file lists (resizable, toggle with *View → Directory trees*). They load lazily, follow the current folder, and accept drops: drag files onto a folder to transfer them there, or onto another folder on the same side to move them.
+- **Folder trees** above both file lists (resizable, toggle with *View → Directory trees*). They load lazily, follow the current folder, and accept drops: drag files onto a folder to transfer them there, onto another folder on the same side to move them, or from Explorer to upload or copy them into it.
 - Multiple connections in **tabs**.
-- Drag and drop between panes and **from Explorer / the desktop**; double-click to transfer or open.
+- Drag and drop between panes; double-click to transfer or open.
+- **Drag and drop from Explorer / the desktop** (files and whole folders): drop on the remote list (or a remote folder in the tree) to upload, or on the local list (or a local folder in the tree) to copy. While you drag, the target is outlined with a hint such as *Upload to /public_html*. Local copies run in the background with a status-bar spinner, never overwrite (a clash becomes `name (1).ext`), and are written under a temporary name until complete. A drop on the Site Manager or an open dialog is ignored, never passed to the list underneath.
 - Context menus: upload/download, View/Edit, open, show in file manager, create directory/file, rename/move, delete (local deletes go to the recycle bin), chmod (with recursion and files/dirs filter), copy path/URL.
 - **Directory comparison** (highlights files that are only on one side, differ in size, or are newer).
 - **Synchronized browsing**.
@@ -52,6 +53,7 @@ Built for Windows first; everything is pure Rust (rustls + ring, russh, egui), s
 
 **Interface**
 - Dark, Light, System and Southwest themes, plus an interface scale setting.
+- **Right-click menu in every text field**: Cut, Copy, Paste, Delete and Select all, keeping the selection you right-clicked. It behaves like Ctrl+X / C / V / A, including undo; password fields offer no Cut or Copy.
 - **Graphics renderer** (Settings → Interface, applies after a restart): *Automatic*, *Direct3D 12*, *Vulkan*, *OpenGL*, *OpenGL (glow)* or *Software (CPU)*. Automatic uses a hardware GPU through Direct3D 12 or Vulkan. Where OpenGL is the only hardware option, as in VirtualBox, it uses OpenGL (glow). Otherwise it uses Windows' software renderer. See [Graphics in virtual machines](#graphics-in-virtual-machines).
 
 ## Building
@@ -78,7 +80,7 @@ This builds the release exe, the debug exe (`target\debug\swftp.exe`, which runs
 Unattended installs for deployment:
 
 ```
-SWftp-0.1.13-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS        (or /CURRENTUSER)
+SWftp-0.2.0-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS        (or /CURRENTUSER)
 "C:\Program Files\SWftp\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES               (uninstall)
 ```
 
@@ -159,7 +161,8 @@ Automation aids (also handy for docs/CI):
 src/
   main.rs            window setup and icon
   app.rs             tabs, actions, dialogs, prompts, menus, toolbar, status bar
-  ui/                file pane, site manager, settings, queue/log views, theme, screenshot
+  ui/                file pane, site manager, settings, queue/log views, theme, screenshot,
+                     text-field edit menu
   remote/            RemoteFs trait + ftp.rs, sftp.rs, s3.rs, tls.rs (certificate prompts)
   session.rs         per-tab browsing connection (actor; reconnects automatically)
   transfer.rs        queue, connection pool, overwrite/resume logic, retries
@@ -167,6 +170,7 @@ src/
   graphics.rs        renderer choice: adapter ranking, glow fallback, graphics.log
   config.rs          sites, settings, trust store, keyring, FileZilla import
   local.rs           local filesystem helpers
+  os_drop.rs         files dragged in from Explorer (cursor position during an OS drag)
 ```
 
 All network I/O runs on a Tokio runtime. The UI thread never blocks: it sends commands to sessions and the queue, and receives events and progress through channels and atomics.
