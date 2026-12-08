@@ -1485,6 +1485,10 @@ impl SwApp {
                 }
             });
             ui.menu_button("View", |ui| {
+                if ui.checkbox(&mut self.settings.show_excluded, "Show excluded files").clicked() {
+                    self.save_settings();
+                    ui.close();
+                }
                 let tab = &mut self.tabs[self.active];
                 if ui.checkbox(&mut tab.compare, "Directory comparison").clicked() {
                     ui.close();
@@ -1798,6 +1802,15 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                     tab.sync_browse = !tab.sync_browse;
                     tab.sync_base = if tab.sync_browse { Some((tab.local.path.clone(), tab.remote.path.clone())) } else { None };
                 }
+                let show_ex = self.settings.show_excluded;
+                if ui
+                    .add(egui::Button::new(RichText::new(ic::PROHIBIT).size(16.0).color(sel(show_ex))).frame(false))
+                    .on_hover_text(if show_ex { "Hide excluded files" } else { "Show excluded files" })
+                    .clicked()
+                {
+                    self.settings.show_excluded = !show_ex;
+                    self.save_settings();
+                }
                 let paused = self.queue.paused;
                 if ui
                     .add(egui::Button::new(RichText::new(if paused { ic::PLAY } else { ic::PAUSE }).size(16.0).color(sel(paused))).frame(false))
@@ -1893,6 +1906,11 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
 
     fn panes(&mut self, ui: &mut egui::Ui) {
         let idx = self.active;
+        // Follow the site's (or global) exclusions every frame: Site Manager and Settings edits
+        // apply at once. `set_exclusions` only rebuilds the view when something changed.
+        let (ex, show_ex) = (self.tab_exclusions(idx), self.settings.show_excluded);
+        self.tabs[idx].local.set_exclusions(ex.clone(), show_ex);
+        self.tabs[idx].remote.set_exclusions(ex, show_ex);
         let (lm, rm) = Self::compare_marks(&self.tabs[idx]);
         let dirs_first = self.settings.dirs_first;
         let show_tree = self.settings.show_tree;

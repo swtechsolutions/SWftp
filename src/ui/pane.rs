@@ -10,6 +10,7 @@ use egui_phosphor::regular as ic;
 
 use super::dir_tree::DirTree;
 use super::theme;
+use crate::exclude::Exclusions;
 use crate::model::{Entry, EntryKind, filter_match, human_size};
 use crate::os_drop;
 use crate::remote::Capabilities;
@@ -102,6 +103,9 @@ pub struct Pane {
     /// type-ahead search buffer
     typeahead: (String, f64),
     pub tree: DirTree,
+    /// Names to leave out of folder transfers; hidden here unless `show_excluded`.
+    exclusions: Exclusions,
+    show_excluded: bool,
 }
 
 impl Pane {
@@ -126,7 +130,24 @@ impl Pane {
             scroll_to: None,
             typeahead: (String::new(), 0.0),
             tree: DirTree::new(side),
+            exclusions: Exclusions::default(),
+            show_excluded: false,
         }
+    }
+
+    /// Set the exclusions in effect and whether excluded items are shown (dimmed) or hidden.
+    /// Cheap to call every frame: the view is only rebuilt when something changed.
+    pub fn set_exclusions(&mut self, ex: Exclusions, show: bool) {
+        if self.exclusions != ex || self.show_excluded != show {
+            self.exclusions = ex;
+            self.show_excluded = show;
+            self.view_dirty = true;
+        }
+    }
+
+    /// How many items in the current listing match the exclusions.
+    pub fn excluded_count(&self) -> usize {
+        self.entries.iter().filter(|e| self.exclusions.is_excluded(&e.name)).count()
     }
 
     /// Replace the listing. `keep_selection` keeps selected names that still exist.
@@ -196,7 +217,9 @@ impl Pane {
         let mut idx: Vec<usize> = (0..self.entries.len())
             .filter(|&i| {
                 let e = &self.entries[i];
-                (!hide_dot || !e.name.starts_with('.')) && (e.is_dir() || filter_match(&self.filter, &e.name))
+                (!hide_dot || !e.name.starts_with('.'))
+                    && (e.is_dir() || filter_match(&self.filter, &e.name))
+                    && (self.show_excluded || !self.exclusions.is_excluded(&e.name))
             })
             .collect();
         let entries = &self.entries;
@@ -227,7 +250,9 @@ impl Pane {
         let bytes: u64 = self.entries.iter().filter(|e| !e.is_dir()).map(|e| e.size).sum();
         let sel: Vec<&Entry> = self.entries.iter().filter(|e| self.selected.contains(&e.name)).collect();
         if sel.is_empty() {
-            format!("{files} files and {dirs} directories. Total size: {}", human_size(bytes))
+            let hidden = if self.show_excluded { 0 } else { self.excluded_count() };
+            let excluded = if hidden > 0 { format!(" ({hidden} excluded)") } else { String::new() };
+            format!("{files} files and {dirs} directories. Total size: {}{excluded}", human_size(bytes))
         } else {
             let sb: u64 = sel.iter().filter(|e| !e.is_dir()).map(|e| e.size).sum();
             format!("Selected {} items. Total size: {}", sel.len(), human_size(sb))
@@ -422,7 +447,9 @@ impl Pane {
                         let selected = self.selected.contains(&e.name);
                         row.set_selected(selected);
                         let mark = marks.get(&e.name).copied();
+                        let excluded = self.exclusions.is_excluded(&e.name);
                         let name_color = match mark {
+                            _ if excluded => weak,
                             Some(Mark::Unique) => theme::OK,
                             Some(Mark::Different) => theme::ERR,
                             Some(Mark::Newer) => theme::WARN,
@@ -436,7 +463,13 @@ impl Pane {
                         };
                         row.col(|ui| {
                             ui.label(RichText::new(icon).color(icolor));
-                            ui.add(egui::Label::new(RichText::new(&e.name).color(name_color)).truncate().selectable(false));
+                            if excluded {
+                                let text = format!("{}    {} excluded", e.name, ic::PROHIBIT);
+                                ui.add(egui::Label::new(RichText::new(text).color(name_color)).truncate().selectable(false))
+                                    .on_hover_text("Excluded: left out when a folder containing it is transferred");
+                            } else {
+                                ui.add(egui::Label::new(RichText::new(&e.name).color(name_color)).truncate().selectable(false));
+                            }
                         });
                         row.col(|ui| {
                             if !e.is_dir() {
@@ -775,6 +808,45 @@ pub fn natord(a: &str, b: &str) -> std::cmp::Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exclude::Exclusions;
+
+    fn excl_pane() -> Pane {
+        let mut p = Pane::new(Side::Remote, "/".into(), true);
+        let mk = |name: &str, kind| Entry { name: name.into(), kind, size: 1, modified: None, perms: None, owner: None };
+        p.set_entries("/".into(), vec![mk("node_modules", EntryKind::Dir), mk("a.txt", EntryKind::File), mk("Thumbs.db", EntryKind::File)], false);
+        p
+    }
+
+    fn visible(p: &mut Pane) -> Vec<String> {
+        p.ensure_view(true);
+        p.view_entries().map(|e| e.name.clone()).collect()
+    }
+
+    #[test]
+    fn hidden_excluded_not_in_view() {
+        let mut p = excl_pane();
+        p.set_exclusions(Exclusions::new(&["node_modules".into(), "thumbs.db".into()]), false);
+        assert_eq!(visible(&mut p), vec!["a.txt".to_string()]);
+        assert_eq!(p.excluded_count(), 2);
+        assert!(p.total_summary().ends_with("(2 excluded)"), "{}", p.total_summary());
+    }
+
+    #[test]
+    fn shown_excluded_in_view() {
+        let mut p = excl_pane();
+        p.set_exclusions(Exclusions::new(&["node_modules".into(), "thumbs.db".into()]), true);
+        assert_eq!(visible(&mut p).len(), 3);
+        assert!(!p.total_summary().contains("excluded"), "{}", p.total_summary());
+    }
+
+    #[test]
+    fn changing_exclusions_rebuilds_view() {
+        let mut p = excl_pane();
+        p.set_exclusions(Exclusions::default(), false);
+        assert_eq!(visible(&mut p).len(), 3);
+        p.set_exclusions(Exclusions::new(&["a.txt".into()]), false);
+        assert_eq!(visible(&mut p).len(), 2);
+    }
 
     fn pane() -> Pane {
         let mut p = Pane::new(Side::Remote, "/".into(), false);
