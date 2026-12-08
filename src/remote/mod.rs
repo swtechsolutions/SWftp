@@ -131,19 +131,20 @@ pub struct TreeItem {
 
 /// Recursively list `root` (a directory) on the remote side.
 pub async fn walk(conn: &mut Conn, root: &str, root_rel: &str, out: &mut Vec<TreeItem>, follow_links: bool) -> Result<()> {
-    walk_each(conn, root, root_rel, out, follow_links, |_| {}).await
+    walk_each(conn, root, root_rel, out, follow_links, |_| true).await
 }
 
 /// Like [`walk`], but calls `after_dir` with `out` after each directory is listed, so a
 /// caller can hand finished items on (and drain `out`) while a big tree is still walking.
-/// A directory's own item always comes before its contents.
+/// A directory's own item always comes before its contents. The walk stops early (still
+/// `Ok`) when `after_dir` returns false.
 pub async fn walk_each(
     conn: &mut Conn,
     root: &str,
     root_rel: &str,
     out: &mut Vec<TreeItem>,
     follow_links: bool,
-    mut after_dir: impl FnMut(&mut Vec<TreeItem>),
+    mut after_dir: impl FnMut(&mut Vec<TreeItem>) -> bool,
 ) -> Result<()> {
     let mut stack = vec![(root.to_string(), root_rel.to_string(), 0usize)];
     while let Some((dir, rel, depth)) = stack.pop() {
@@ -163,7 +164,9 @@ pub async fn walk_each(
                 out.push(TreeItem { remote: path, rel: r, size: e.size, is_dir: false, modified: e.modified });
             }
         }
-        after_dir(out);
+        if !after_dir(out) {
+            break;
+        }
     }
     Ok(())
 }

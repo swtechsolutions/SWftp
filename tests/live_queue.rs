@@ -117,6 +117,27 @@ fn queue_upload_download_tree() {
         let mut items = Vec::new();
         remote::walk(&mut c, &rjoin(&remote_base, "tree"), "tree", &mut items, true).await.unwrap();
         assert!(items.iter().any(|i| i.is_dir && i.rel == "tree/empty-dir"), "empty dir uploaded");
+
+        // Streaming walk: each callback sees only what's new, and returning false stops it.
+        let mut streamed = Vec::new();
+        let mut buf = Vec::new();
+        remote::walk_each(&mut c, &rjoin(&remote_base, "tree"), "tree", &mut buf, true, |out| {
+            streamed.append(out);
+            true
+        })
+        .await
+        .unwrap();
+        assert_eq!(streamed.len() + buf.len(), items.len(), "streamed walk finds the same items");
+        let mut calls = 0;
+        let mut first = Vec::new();
+        remote::walk_each(&mut c, &rjoin(&remote_base, "tree"), "tree", &mut first, true, |_| {
+            calls += 1;
+            false
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, 1, "walk stops when told to");
+        assert!(first.len() < items.len(), "a stopped walk lists only the first folder");
         for it in items {
             let mut l = back.clone();
             for part in it.rel.split('/') {

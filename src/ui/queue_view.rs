@@ -154,7 +154,8 @@ pub fn active(ui: &mut egui::Ui, q: &mut TransferQueue) {
         if ui.button(label).clicked() {
             q.paused = !q.paused;
         }
-        if ui.add_enabled(!q.active.is_empty(), egui::Button::new(format!("{}  Cancel all", ic::X))).clicked() {
+        // A folder still being scanned can be cancelled before anything has been queued.
+        if ui.add_enabled(!q.active.is_empty() || q.scanning, egui::Button::new(format!("{}  Cancel all", ic::X))).clicked() {
             q.cancel_all();
         }
         ui.weak(format!("{} running, {} queued", q.running(), q.queued()));

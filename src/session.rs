@@ -2,6 +2,8 @@
 //! UI. Transfers use their own pooled connections (see `transfer.rs`) so browsing
 //! stays responsive while the queue runs, like FileZilla.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
@@ -20,7 +22,8 @@ pub enum SessionCmd {
     Chmod { items: Vec<(String, bool)>, mode: u32, recursive: bool, apply_to: ChmodApply },
     CreateFile { path: String },
     Raw(String),
-    Tree { id: u64, roots: Vec<(String, bool)> },
+    /// Walk folders for download. Setting `cancel` stops the walk after the folder being listed.
+    Tree { id: u64, roots: Vec<(String, bool)>, cancel: Arc<AtomicBool> },
     Find { root: String, pattern: String },
     Disconnect,
 }
@@ -273,10 +276,13 @@ async fn exec(conn: &mut Conn, cmd: &SessionCmd, cx: &Ctx) -> Result<()> {
             cx.be.log(LogLevel::Response, &cx.label, reply.clone());
             cx.send(SessionEvent::RawReply(reply));
         }
-        SessionCmd::Tree { id, roots } => {
+        SessionCmd::Tree { id, roots, cancel } => {
             let mut items = Vec::new();
             let mut last = std::time::Instant::now();
             for (p, is_dir) in roots {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 let name = crate::model::rname(p).to_string();
                 if *is_dir {
                     remote::walk_each(conn, p, &name, &mut items, cx.follow_links, |out| {
@@ -284,6 +290,7 @@ async fn exec(conn: &mut Conn, cmd: &SessionCmd, cx: &Ctx) -> Result<()> {
                             cx.send(SessionEvent::Tree { id: *id, items: std::mem::take(out), done: false });
                             last = std::time::Instant::now();
                         }
+                        !cancel.load(Ordering::Relaxed)
                     })
                     .await?;
                 } else {

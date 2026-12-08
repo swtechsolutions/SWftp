@@ -428,6 +428,10 @@ impl TransferQueue {
 
     pub fn cancel_all(&mut self) {
         self.cancel_epoch += 1;
+        // Cancelling ends the batch, even while a cancelled folder scan is still running:
+        // an "apply to all" answer must not carry over to the next download.
+        *self.overwrite_all.lock() = [None, None];
+        self.pool.made_dirs.lock().clear();
         let ids: Vec<u64> = self.active.iter().map(|t| t.id).collect();
         for id in ids {
             self.cancel(id);
@@ -960,6 +964,19 @@ mod tests {
             forced: None,
             remote_mtime: None,
         })
+    }
+
+    #[test]
+    fn cancel_all_forgets_apply_to_all_answers() {
+        let a = params("A");
+        let mut q = TransferQueue::default();
+        item(&mut q, &a, "/one", After::Nothing);
+        *q.overwrite_all.lock() = [Some(OverwriteAction::Overwrite), Some(OverwriteAction::Skip)];
+        q.scanning = true; // a folder scan still running must not keep the answers alive
+        let epoch = q.cancel_epoch;
+        q.cancel_all();
+        assert_eq!(*q.overwrite_all.lock(), [None, None]);
+        assert_ne!(q.cancel_epoch, epoch, "scans in progress must see the cancel");
     }
 
     #[test]

@@ -4,6 +4,7 @@ use crate::ui::edit_menu::EditMenu;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime};
 
 use egui::{Color32, RichText};
@@ -37,6 +38,22 @@ struct TreeReq {
     files: usize,
     /// The queue's cancel epoch when the request was made; "Cancel all" changes it.
     epoch: u64,
+    /// Stops the walk on the server. Set by "Cancel all" and whenever the request is dropped
+    /// (disconnect, closed tab), so the session's connection is free again.
+    cancel: Arc<AtomicBool>,
+}
+
+impl TreeReq {
+    /// Still adding to the queue: not stopped by "Cancel all" (which changes `epoch`).
+    fn live(&self, epoch: u64) -> bool {
+        self.epoch == epoch
+    }
+}
+
+impl Drop for TreeReq {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 pub struct Tab {
@@ -88,6 +105,8 @@ enum Dialog {
     Chmod { tab: u64, items: Vec<(String, bool)>, bits: [bool; 9], numeric: String, recursive: bool, apply: ChmodApply },
     Message { title: String, text: String },
     EditChanged { idx: usize },
+    /// Closing the window while a folder download is still being scanned.
+    ConfirmQuit,
     About,
     /// Full license text opened from About (`third_party`: the dependency notices).
     License { third_party: bool, lines: Vec<&'static str> },
@@ -145,6 +164,8 @@ pub struct SwApp {
     active: usize,
     next_tab: u64,
     next_tree: u64,
+    /// The user chose to quit even though a folder download was still being scanned.
+    quit_confirmed: bool,
     queue: TransferQueue,
     /// Sites of restored transfers whose password must be asked before they can run.
     queue_needs_password: HashSet<Uuid>,
@@ -215,6 +236,7 @@ impl SwApp {
             active: 0,
             next_tab: 1,
             next_tree: 1,
+            quit_confirmed: false,
             queue: TransferQueue::default(),
             queue_needs_password: HashSet::new(),
             queue_saved_fp: 0,
@@ -439,6 +461,11 @@ impl SwApp {
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
         self.active
+    }
+
+    /// Whether an error notice is still fresh enough that progress or summaries shouldn't replace it.
+    fn recent_error(&self) -> bool {
+        self.notice.as_ref().is_some_and(|(_, err, at)| *err && at.elapsed() < std::time::Duration::from_secs(4))
     }
 
     fn notify(&mut self, text: impl Into<String>, error: bool) {
@@ -705,9 +732,10 @@ impl SwApp {
         if !roots.is_empty() {
             let id = self.next_tree;
             self.next_tree += 1;
-            tab.trees.insert(id, TreeReq { local_dir, site: site.clone(), seen: HashSet::new(), files: 0, epoch: self.queue.cancel_epoch });
+            let cancel = Arc::new(AtomicBool::new(false));
+            tab.trees.insert(id, TreeReq { local_dir, site: site.clone(), seen: HashSet::new(), files: 0, epoch: self.queue.cancel_epoch, cancel: cancel.clone() });
             if let Some(s) = &tab.session {
-                s.send(SessionCmd::Tree { id, roots });
+                s.send(SessionCmd::Tree { id, roots, cancel });
             }
             self.notify("Collecting directory contents...", false);
         } else if n > 0 {
@@ -935,7 +963,7 @@ impl SwApp {
             SessionEvent::Busy(b) => self.tabs[idx].busy = b,
             SessionEvent::Tree { id, items, done } => {
                 let Some(req) = self.tabs[idx].trees.get_mut(&id) else { return };
-                if req.epoch != self.queue.cancel_epoch {
+                if !req.live(self.queue.cancel_epoch) {
                     // "Cancel all" was pressed while scanning: drop the rest of the folder.
                     if done {
                         self.tabs[idx].trees.remove(&id);
@@ -966,10 +994,18 @@ impl SwApp {
                 let files = req.files;
                 if done {
                     self.tabs[idx].trees.remove(&id);
-                    self.notify(format!("Queued {files} download(s)"), false);
-                } else if !self.notice.as_ref().is_some_and(|(_, err, at)| *err && at.elapsed() < std::time::Duration::from_secs(4)) {
-                    // Keep a recent error readable rather than replacing it with progress.
-                    self.notify(format!("Collecting directory contents... {files} file(s) queued so far"), false);
+                }
+                // Several folder downloads can scan at once (one per tab): show their total.
+                let epoch = self.queue.cancel_epoch;
+                let scanning: usize = self.tabs.iter().flat_map(|t| t.trees.values()).filter(|r| r.live(epoch)).map(|r| r.files).sum();
+                // Keep a recent error (such as a failed reconnect) readable.
+                if !self.recent_error() {
+                    let text = if done {
+                        format!("Queued {files} download(s)")
+                    } else {
+                        format!("Collecting directory contents... {scanning} file(s) queued so far")
+                    };
+                    self.notify(text, false);
                 }
             }
             SessionEvent::Found { items, done } => {
@@ -2117,6 +2153,26 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                     })
                     .inner
                 }
+                Dialog::ConfirmQuit => {
+                    ui.heading(format!("{}  Quit SWftp?", ic::WARNING));
+                    ui.add_space(4.0);
+                    let found: usize = self.tabs.iter().flat_map(|t| t.trees.values()).map(|r| r.files).sum();
+                    ui.label(format!(
+                        "A folder download is still being scanned on the server. If you quit now, only the {found} file(s) found so far will be downloaded the next time SWftp starts. The rest of the folder will be missing."
+                    ));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(RichText::new("Quit anyway").color(Color32::WHITE)).fill(theme::ERR)).clicked() {
+                            keep = false;
+                            return Some(true);
+                        }
+                        if ui.button("Keep running").clicked() || esc {
+                            keep = false;
+                        }
+                        None
+                    })
+                    .inner
+                }
                 Dialog::Message { title, text } => {
                     ui.heading(title.as_str());
                     ui.add_space(4.0);
@@ -2241,6 +2297,10 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
         // dialog closed: apply
         match dialog {
             Dialog::Input { value, kind, tab, .. } if result == Some(true) => self.apply_input(tab, kind, value),
+            Dialog::ConfirmQuit if result == Some(true) => {
+                self.quit_confirmed = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             Dialog::ConfirmDelete { tab, side, items } if result == Some(true) => {
                 let Some(idx) = self.tab_index(tab) else { return };
                 match side {
@@ -2781,7 +2841,18 @@ impl eframe::App for SwApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
         self.check_queue_passwords();
-        self.queue.scanning = self.tabs.iter().any(|t| !t.trees.is_empty());
+        // Only scans still feeding the queue count. One stopped by "Cancel all" (from the menu or
+        // the queue panel) adds nothing more, and its walk on the server is told to stop.
+        let epoch = self.queue.cancel_epoch;
+        let mut scanning = false;
+        for r in self.tabs.iter().flat_map(|t| t.trees.values()) {
+            if r.live(epoch) {
+                scanning = true;
+            } else {
+                r.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        self.queue.scanning = scanning;
         self.queue.pump(&self.be, &self.settings);
         self.autosave_queue(ctx);
         // keep repainting while things are moving
@@ -2805,6 +2876,11 @@ impl eframe::App for SwApp {
         }
         egui::CentralPanel::default().show(ui, |ui| self.panes(ui));
 
+        if ctx.input(|i| i.viewport().close_requested()) && self.queue.scanning && !self.quit_confirmed {
+            // Quitting mid-scan would leave the rest of the folder silently missing: ask first.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.dialog = Some(Dialog::ConfirmQuit);
+        }
         self.site_manager_window(&ctx);
         self.settings_window(&ctx);
         self.search_window(&ctx);
