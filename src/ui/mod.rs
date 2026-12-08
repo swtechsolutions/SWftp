@@ -5,4 +5,5 @@ pub mod queue_view;
 pub mod screenshot;
 pub mod settings_view;
 pub mod site_manager;
+pub mod sync_view;
 pub mod theme;
