@@ -43,7 +43,8 @@ Built for Windows first; everything is pure Rust (rustls + ring, russh, egui), s
 
 **Transfer queue**
 - Concurrent transfers over pooled connections (separate from the browsing connection, so browsing stays responsive), with global and per-site connection limits.
-- Recursive folder upload/download (including empty folders), progress, speed, ETA.
+- Recursive folder upload/download (including empty folders), progress, speed, ETA. Big remote folders fill the queue while they are still being scanned.
+- **Exclusions**: name patterns (`Thumbs.db`, `node_modules`, `*.tmp`, `~$*`) left out of folder transfers. Excluded folders are skipped while scanning, so their contents are never listed; files you select yourself always transfer. A global list (Settings → Transfers) is the starting point for new sites, and each site keeps its own copy (Site Manager → Exclusions). Changing the global list asks whether to apply the change to all sites, selected sites or new sites only, and keeps each site's own extra patterns. *View → Show excluded files* shows them dimmed with a ⊘ mark instead of hiding them; while hidden, the list's status line says how many were excluded.
 - Overwrite handling: ask (with *apply to all*), overwrite, overwrite if newer, overwrite if size differs, resume, rename (automatic or custom name), skip. Separate defaults for uploads and downloads.
 - Resume for FTP (REST/APPE), SFTP (offset) and S3 downloads (ranged GET). Automatic retries resume where they stopped.
 - Speed limits (download/upload, KiB/s), pause/resume the queue, cancel, move to top/bottom, retry failed, failed/successful lists.
