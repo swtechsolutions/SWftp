@@ -8,6 +8,7 @@ pub mod about;
 pub mod app;
 pub mod backend;
 pub mod config;
+pub mod exclude;
 pub mod graphics;
 pub mod icon;
 pub mod local;
