@@ -121,6 +121,24 @@ impl SiteManager {
         }
     }
 
+    /// `job` was just appended to site `site` in `store` (from the sync preview). Keep the open
+    /// editor from saving the old job list back: a clean draft is reloaded; unsaved edits get
+    /// the job too and stay unsaved.
+    pub fn job_added(&mut self, store: &SiteStore, site: Uuid, job: &SyncJob) {
+        if self.selected != Some(site) {
+            return;
+        }
+        if !self.dirty {
+            let (password, loaded) = (self.password.clone(), self.password_loaded_for);
+            self.select(store, site);
+            (self.password, self.password_loaded_for) = (password, loaded);
+            return;
+        }
+        if let Some(d) = &mut self.draft {
+            d.sync_jobs.push(job.clone());
+        }
+    }
+
     fn save_draft(&mut self, store: &mut SiteStore) {
         let Some(mut d) = self.draft.clone() else { return };
         if d.logon.uses_password() {
@@ -583,9 +601,9 @@ impl SiteManager {
                             ui.text_edit_singleline(&mut j.remote).edit_menu();
                             ui.end_row();
                             ui.label("Mode:");
-                            egui::ComboBox::from_id_salt(("sj-mode", i)).selected_text(sync_mode_label(j.options.mode)).show_ui(ui, |ui| {
+                            egui::ComboBox::from_id_salt(("sj-mode", i)).selected_text(super::sync_view::arrows(sync_mode_label(j.options.mode))).show_ui(ui, |ui| {
                                 for m in [SyncMode::Upload, SyncMode::Download, SyncMode::TwoWay] {
-                                    ui.selectable_value(&mut j.options.mode, m, sync_mode_label(m));
+                                    ui.selectable_value(&mut j.options.mode, m, super::sync_view::arrows(sync_mode_label(m)));
                                 }
                             });
                             ui.end_row();
@@ -672,6 +690,41 @@ mod tests {
         sm.sync_exclusions(&store, &s(&["*.bak"]), &s(&["g"]));
         assert_eq!(sm.draft.as_ref().unwrap().exclusions, Some(s(&["a", "*.bak"])));
         assert_eq!(sm.exclusions_text, "a\n*.bak");
+    }
+
+    fn job(name: &str) -> SyncJob {
+        SyncJob { name: name.into(), local: "C:/l".into(), remote: "/r".into(), ..SyncJob::default() }
+    }
+
+    #[test]
+    fn clean_editor_picks_up_added_job() {
+        let (mut store, id) = store_with(s(&[]));
+        let mut sm = SiteManager::new(&store, Some(id), &[]);
+        store.sites[0].sync_jobs.push(job("new"));
+        sm.job_added(&store, id, &job("new"));
+        assert_eq!(sm.draft.as_ref().unwrap().sync_jobs, vec![job("new")]);
+        assert!(!sm.dirty);
+    }
+
+    #[test]
+    fn dirty_editor_keeps_added_job_and_edits() {
+        let (mut store, id) = store_with(s(&[]));
+        let mut sm = SiteManager::new(&store, Some(id), &[]);
+        sm.draft.as_mut().unwrap().name = "edited".into();
+        sm.dirty = true;
+        store.sites[0].sync_jobs.push(job("new"));
+        sm.job_added(&store, id, &job("new"));
+        let d = sm.draft.as_ref().unwrap();
+        assert_eq!((d.name.as_str(), d.sync_jobs.clone()), ("edited", vec![job("new")]));
+        assert!(sm.dirty);
+    }
+
+    #[test]
+    fn editor_on_other_site_ignores_added_job() {
+        let (store, id) = store_with(s(&[]));
+        let mut sm = SiteManager::new(&store, Some(id), &[]);
+        sm.job_added(&store, Uuid::new_v4(), &job("new"));
+        assert!(sm.draft.as_ref().unwrap().sync_jobs.is_empty());
     }
 
     #[test]

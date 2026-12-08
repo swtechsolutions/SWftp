@@ -249,7 +249,9 @@ pub fn show(ctx: &egui::Context, state: &mut SyncState) -> Vec<SyncAction> {
         SyncState::Preview(p) => preview_ui(ui, p, &mut actions),
     });
     if !open {
-        actions.push(SyncAction::Cancel);
+        // Closing "Already in sync" by its title bar still records the state, like Close.
+        let in_sync = matches!(state, SyncState::Preview(p) if p.in_sync);
+        actions.push(if in_sync { SyncAction::Close } else { SyncAction::Cancel });
     }
     actions
 }
@@ -322,10 +324,6 @@ fn preview_ui(ui: &mut egui::Ui, p: &mut Preview, actions: &mut Vec<SyncAction>)
     if p.in_sync {
         ui.add_space(12.0);
         ui.label(RichText::new(format!("{}  Already in sync", ic::CHECK_CIRCLE)).size(16.0).color(theme::OK));
-        let assumed = p.groups[ASSUMED].len();
-        if assumed > 0 {
-            ui.weak(format!("{assumed} file(s) have the same size on both sides and are taken as identical."));
-        }
         ui.add_space(12.0);
         if ui.button("Close").clicked() {
             actions.push(SyncAction::Close);

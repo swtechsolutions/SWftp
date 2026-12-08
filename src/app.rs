@@ -235,6 +235,8 @@ struct SyncRun {
     record: Record,
     /// The op behind each queued transfer still pending.
     ops_by_transfer: HashMap<u64, Op>,
+    /// The user was already told the record couldn't be saved: tell them once per run.
+    save_failed: bool,
 }
 
 /// A finished copy of files dropped onto the local pane.
@@ -886,7 +888,11 @@ impl SwApp {
                 && record_completed(&mut run.record, &op, c.ok, c.target)
                 && let Err(e) = crate::sync::save_record(&run.record_path, &run.record)
             {
-                self.be.log(LogLevel::Error, "SWftp", format!("Could not save the sync record: {e:#}"));
+                let msg = format!("Could not save the sync record: {e:#}");
+                self.be.log(LogLevel::Error, "SWftp", msg.clone());
+                if !std::mem::replace(&mut run.save_failed, true) {
+                    self.notify(msg, true);
+                }
             }
             if !c.ok {
                 continue;
@@ -1054,19 +1060,25 @@ impl SwApp {
             (None, None)
         };
         let plan = crate::sync::build_plan(&local, &remote, record.as_ref(), opts, cfg!(windows));
-        let in_sync = crate::sync::ops(&plan, &local, &remote).is_empty()
-            && !plan.items.iter().any(|i| matches!(i.action, crate::sync::Action::Conflict | crate::sync::Action::CantSync(_)));
+        let in_sync = already_in_sync(&plan, &local, &remote);
         self.sync = Some(SyncState::Preview(Box::new(Preview::new(req, site, plan, local, remote, record_path, record, in_sync))));
     }
 
     /// Two-way: saves what matched at preview time (and the old entries of what is pending).
-    fn save_record_at_start(&mut self, p: &Preview) -> Option<(PathBuf, Record)> {
+    /// The last value says whether saving failed (the user has been told).
+    fn save_record_at_start(&mut self, p: &Preview) -> Option<(PathBuf, Record, bool)> {
         let path = p.record_path.clone()?;
         let record = crate::sync::record_at_start(p.record.as_ref(), &p.plan, &p.local, &p.remote);
-        if let Err(e) = crate::sync::save_record(&path, &record) {
-            self.be.log(LogLevel::Error, "SWftp", format!("Could not save the sync record: {e:#}"));
-        }
-        Some((path, record))
+        let failed = match crate::sync::save_record(&path, &record) {
+            Ok(()) => false,
+            Err(e) => {
+                let msg = format!("Could not save the sync record: {e:#}");
+                self.be.log(LogLevel::Error, "SWftp", msg.clone());
+                self.notify(msg, true);
+                true
+            }
+        };
+        Some((path, record, failed))
     }
 
     /// Queues the preview's work.
@@ -1103,12 +1115,21 @@ impl SwApp {
                 ops_by_transfer.insert(id, op);
             }
         }
-        if let Some((record_path, record)) = record
+        let save_failed = record.as_ref().is_some_and(|r| r.2);
+        if let Some((record_path, record, save_failed)) = record
             && !ops_by_transfer.is_empty()
         {
-            self.sync_runs.insert(run, SyncRun { record_path, record, ops_by_transfer });
+            self.sync_runs.insert(run, SyncRun { record_path, record, ops_by_transfer, save_failed });
         }
-        self.notify(format!("Queued {count} sync item(s)"), false);
+        // Don't cover up a record that couldn't be saved.
+        if !save_failed {
+            let text = match (count, p.record_path.is_some()) {
+                (0, true) => "Nothing to transfer; the sync state was recorded".to_string(),
+                (0, false) => "Nothing to transfer".to_string(),
+                (n, _) => format!("Queued {n} sync item(s)"),
+            };
+            self.notify(text, false);
+        }
     }
 
     /// Appends the preview's folder pair and options to its site's saved jobs.
@@ -1121,7 +1142,11 @@ impl SwApp {
         };
         match self.sites.sites.iter_mut().find(|s| s.id == p.site.site.id) {
             Some(s) => {
-                s.sync_jobs.push(job);
+                s.sync_jobs.push(job.clone());
+                // An open Site Manager would otherwise save its old job list over this one.
+                if let Some(sm) = &mut self.site_manager {
+                    sm.job_added(&self.sites, p.site.site.id, &job);
+                }
                 match self.sites.save() {
                     Ok(()) => self.notify("Sync job saved", false),
                     Err(e) => self.notify(format!("Could not save the sync job: {e:#}"), true),
@@ -3412,6 +3437,14 @@ fn op_paths(local_root: &Path, remote_root: &str, op: &Op) -> (PathBuf, String) 
     (local, rjoin(remote_root, &op.remote_rel))
 }
 
+/// Nothing for the preview to show: no work, and no conflicts, assumed-identical or
+/// can't-sync items for the user to see first.
+fn already_in_sync(plan: &crate::sync::Plan, local: &crate::sync::Tree, remote: &crate::sync::Tree) -> bool {
+    use crate::sync::Action;
+    crate::sync::ops(plan, local, remote).is_empty()
+        && !plan.items.iter().any(|i| matches!(i.action, Action::Conflict | Action::AssumedIdentical | Action::CantSync(_)))
+}
+
 /// The queue side and item kind of a sync op: server-side changes are uploads, local ones
 /// downloads.
 fn op_side(kind: &OpKind) -> (Direction, Kind) {
@@ -3502,6 +3535,24 @@ mod tests {
         r.dirs.insert("d".into());
         assert!(record_completed(&mut r, &op(OpKind::DeleteLocal { dir: true }, "d", "d", None), true, None));
         assert!(!r.dirs.contains("d"));
+    }
+
+    fn item(action: crate::sync::Action) -> crate::sync::PlanItem {
+        let s = Some(st(5, 5));
+        crate::sync::PlanItem { rel: "a".into(), remote_rel: "a".into(), action, is_dir: false, local: s, remote: s, checked: true, choice: Default::default() }
+    }
+
+    #[test]
+    fn in_sync_only_when_nothing_to_show() {
+        use crate::sync::{Action, CantSync, Plan, Tree};
+        let t = Tree::new();
+        let only = |a| Plan { items: vec![item(a)], ..Plan::default() };
+        let unchanged = Plan { unchanged: vec!["a".into()], ..Plan::default() };
+        assert!(already_in_sync(&unchanged, &t, &t));
+        assert!(!already_in_sync(&only(Action::AssumedIdentical), &t, &t));
+        assert!(!already_in_sync(&only(Action::CantSync(CantSync::TypeClash)), &t, &t));
+        assert!(!already_in_sync(&only(Action::Conflict), &t, &t));
+        assert!(!already_in_sync(&only(Action::Upload), &t, &t));
     }
 
     #[test]
