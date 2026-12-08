@@ -193,6 +193,11 @@ fn mode_label(m: SyncMode) -> &'static str {
     }
 }
 
+/// `s` as drawn: the default fonts have no "→", so it is shown as the icon font's arrow.
+pub fn arrows(s: &str) -> String {
+    s.replace('→', ic::ARROW_RIGHT)
+}
+
 fn fmt_time(s: &FileState) -> String {
     use chrono::TimeZone;
     let Some(t) = s.mtime.and_then(|t| chrono::Local.timestamp_opt(t, 0).single()) else {
@@ -211,7 +216,8 @@ fn fmt_state(s: Option<FileState>) -> String {
     }
 }
 
-fn paths_header(ui: &mut egui::Ui, req: &SyncRequest) {
+/// The folder pair, and the mode once it is chosen.
+fn paths_header(ui: &mut egui::Ui, req: &SyncRequest, mode: bool) {
     egui::Grid::new("sync-paths").num_columns(2).spacing([8.0, 2.0]).show(ui, |ui| {
         ui.label("Local:");
         ui.label(RichText::new(req.local_root.to_string_lossy()).strong());
@@ -219,6 +225,11 @@ fn paths_header(ui: &mut egui::Ui, req: &SyncRequest) {
         ui.label("Server:");
         ui.label(RichText::new(&req.remote_root).strong());
         ui.end_row();
+        if mode {
+            ui.label("Mode:");
+            ui.label(arrows(mode_label(req.options.mode)));
+            ui.end_row();
+        }
     });
 }
 
@@ -244,10 +255,10 @@ pub fn show(ctx: &egui::Context, state: &mut SyncState) -> Vec<SyncAction> {
 }
 
 fn options_ui(ui: &mut egui::Ui, req: &mut SyncRequest, actions: &mut Vec<SyncAction>) {
-    paths_header(ui, req);
+    paths_header(ui, req, false);
     ui.add_space(6.0);
     for m in [SyncMode::Upload, SyncMode::Download, SyncMode::TwoWay] {
-        ui.radio_value(&mut req.options.mode, m, mode_label(m));
+        ui.radio_value(&mut req.options.mode, m, arrows(mode_label(m)));
     }
     ui.add_space(4.0);
     let one_way = req.options.mode != SyncMode::TwoWay;
@@ -269,7 +280,7 @@ fn options_ui(ui: &mut egui::Ui, req: &mut SyncRequest, actions: &mut Vec<SyncAc
 }
 
 fn scanning_ui(ui: &mut egui::Ui, s: &Scan, actions: &mut Vec<SyncAction>) {
-    paths_header(ui, &s.req);
+    paths_header(ui, &s.req, true);
     ui.add_space(6.0);
     match &s.error {
         Some(e) => {
@@ -306,12 +317,7 @@ enum Row {
 }
 
 fn preview_ui(ui: &mut egui::Ui, p: &mut Preview, actions: &mut Vec<SyncAction>) {
-    ui.horizontal(|ui| {
-        paths_header(ui, &p.req);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-            ui.weak(mode_label(p.req.options.mode));
-        });
-    });
+    paths_header(ui, &p.req, true);
     ui.separator();
     if p.in_sync {
         ui.add_space(12.0);

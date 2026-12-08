@@ -1950,7 +1950,7 @@ impl SwApp {
                 }
                 let tab_id = tab.id;
                 for job in jobs {
-                    let label = if job.name.is_empty() { format!("{} → {}", job.local, job.remote) } else { job.name.clone() };
+                    let label = if job.name.is_empty() { sync_view::arrows(&format!("{} → {}", job.local, job.remote)) } else { job.name.clone() };
                     let ok = connected && !job.local.is_empty() && !job.remote.is_empty();
                     if ui.add_enabled(ok, egui::Button::new(format!("{}  {label}", ic::ARROWS_CLOCKWISE))).clicked() {
                         let req = SyncRequest {
