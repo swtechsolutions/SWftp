@@ -161,16 +161,42 @@ pub fn record_at_start(old: Option<&Record>, plan: &Plan, local: &Tree, remote: 
                 .any(|a| unreadable.contains(a) || cant.contains(a))
     };
 
+    // The spelling this plan uses per folded path: the items' `rel` and the
+    // local names. Kept old entries are re-spelt with it, so the queue's
+    // `done(item.rel, ..)` updates them instead of adding a case variant.
+    let mut spelling: HashMap<String, &str> = HashMap::new();
+    for it in &plan.items {
+        spelling.insert(fold(&it.rel), &it.rel);
+    }
+    for k in local.keys() {
+        spelling.insert(fold(k), k);
+    }
+    // Re-spells the longest prefix of `k` that this plan has a spelling for.
+    let respell = |k: &str| -> String {
+        let parts: Vec<&str> = k.split('/').collect();
+        (1..=parts.len())
+            .rev()
+            .find_map(|i| {
+                let s = spelling.get(&fold(&parts[..i].join("/")))?;
+                Some(
+                    std::iter::once(*s)
+                        .chain(parts[i..].iter().copied())
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                )
+            })
+            .unwrap_or_else(|| k.to_string())
+    };
     // Keyed by folded path, so a fresh entry replaces an old one spelt
     // differently.
     let mut files: HashMap<String, (String, (FileState, FileState))> = HashMap::new();
     let mut dirs: HashMap<String, String> = HashMap::new();
     if let Some(old) = old {
         for (k, v) in old.files.iter().filter(|(k, _)| keep(k)) {
-            files.insert(fold(k), (k.clone(), *v));
+            files.insert(fold(k), (respell(k), *v));
         }
         for k in old.dirs.iter().filter(|k| keep(k)) {
-            dirs.insert(fold(k), k.clone());
+            dirs.insert(fold(k), respell(k));
         }
     }
     // The only remote entry for a folded key, if it has exactly one.
@@ -625,13 +651,17 @@ pub fn build_plan(
     let (lfiles, rfiles) = (count(local), count(remote));
     let mass = |deletes: usize, files: usize| deletes > 10 && deletes * 2 > files;
     plan.guard = if two_way {
-        // Per side; when both trip, the side losing more files is shown.
-        let server = mass(del_remote, rfiles).then_some(Guard {
+        // Per side; when both trip, the side losing more files is shown. An
+        // empty other side (emptied or unmounted folder) trips it at once.
+        let trips = |deletes: usize, files: usize, other: usize| {
+            mass(deletes, files) || (other == 0 && deletes > 0)
+        };
+        let server = trips(del_remote, rfiles, lfiles).then_some(Guard {
             on_server: true,
             deletes: del_remote,
             files: rfiles,
         });
-        let here = mass(del_local, lfiles).then_some(Guard {
+        let here = trips(del_local, lfiles, rfiles).then_some(Guard {
             on_server: false,
             deletes: del_local,
             files: lfiles,
@@ -1480,6 +1510,74 @@ mod tests {
             true,
         );
         assert!(acts(&p).contains(&("Docs/A.txt".into(), Action::DeleteLocal)));
+    }
+
+    #[test]
+    fn two_way_record_follows_renamed_case() {
+        let mut old = rec(&[("docs/a.txt", f(1, 1), f(1, 1))]);
+        old.dirs.insert("docs".into());
+        let l = tree(&[("Docs", Node::Dir), ("Docs/a.txt", fnode(2, 50))]);
+        let r = tree(&[("docs", Node::Dir), ("docs/a.txt", fnode(1, 1))]);
+        let plan = |rec: &Record, r: &Tree| {
+            build_plan(&l, r, Some(rec), opts(SyncMode::TwoWay, false), true)
+        };
+        let p = plan(&old, &r);
+        assert_eq!(acts(&p), vec![("Docs/a.txt".into(), Action::Upload)]);
+        let mut new = record_at_start(Some(&old), &p, &l, &r);
+        assert_eq!(new.dirs.iter().cloned().collect::<Vec<_>>(), vec!["Docs"]);
+        new.done("Docs/a.txt", Some(f(2, 50)), Some(f(2, 800)));
+        let r = tree(&[("docs", Node::Dir), ("docs/a.txt", fnode(2, 800))]);
+        let p = plan(&new, &r);
+        assert!(p.items.is_empty());
+        assert_eq!(
+            new.files.keys().cloned().collect::<Vec<_>>(),
+            vec!["Docs/a.txt"]
+        );
+        // Children of a folder delete take the folder item's spelling, so
+        // `done` on the folder clears them.
+        let l = tree(&[("Top", Node::Dir)]);
+        let r = tree(&[
+            ("top", Node::Dir),
+            ("top/docs", Node::Dir),
+            ("top/docs/x", fnode(1, 1)),
+        ]);
+        let mut old2 = rec(&[("top/docs/x", f(1, 1), f(1, 1))]);
+        old2.dirs
+            .extend(["top".to_string(), "top/docs".to_string()]);
+        let p = build_plan(&l, &r, Some(&old2), opts(SyncMode::TwoWay, false), true);
+        assert_eq!(acts(&p), vec![("Top/docs".into(), Action::DeleteRemote)]);
+        let mut new = record_at_start(Some(&old2), &p, &l, &r);
+        new.done("Top/docs", None, None);
+        assert!(new.files.is_empty());
+        assert_eq!(new.dirs.iter().cloned().collect::<Vec<_>>(), vec!["Top"]);
+    }
+
+    #[test]
+    fn two_way_guard_empty_side() {
+        let old = rec(&[
+            ("f00", f(1, 1), f(1, 1)),
+            ("f01", f(1, 1), f(1, 1)),
+            ("f02", f(1, 1), f(1, 1)),
+        ]);
+        let p = two(&Tree::new(), &files(3), Some(&old));
+        assert_eq!(acts(&p).len(), 3);
+        assert_eq!(
+            p.guard,
+            Some(Guard {
+                on_server: true,
+                deletes: 3,
+                files: 3
+            })
+        );
+        let p = two(&files(3), &Tree::new(), Some(&old));
+        assert_eq!(
+            p.guard,
+            Some(Guard {
+                on_server: false,
+                deletes: 3,
+                files: 3
+            })
+        );
     }
 
     #[test]
