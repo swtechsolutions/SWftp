@@ -1,7 +1,8 @@
 //! Folder sync: the pure planning core. No UI and no I/O; scanning and
 //! running a plan live elsewhere.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -46,9 +47,160 @@ pub enum Node {
 /// sorts before its children's.
 pub type Tree = BTreeMap<String, Node>;
 
-/// What was recorded after the last two-way sync (filled in later).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Record {}
+/// Both sides as they were after the last two-way sync of a folder pair.
+/// Keys use the local spelling.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Record {
+    /// `(local, remote)` per file.
+    #[serde(default)]
+    pub files: BTreeMap<String, (FileState, FileState)>,
+    /// Folders present on both sides.
+    #[serde(default)]
+    pub dirs: BTreeSet<String>,
+}
+
+impl Record {
+    /// Records the outcome of one finished item. With both states it sets the
+    /// entry; otherwise it forgets `rel` and everything under it, files and
+    /// folders, so the path counts as new next time (never as deleted).
+    pub fn done(&mut self, rel: &str, local: Option<FileState>, remote: Option<FileState>) {
+        if let (Some(l), Some(r)) = (local, remote) {
+            self.files.insert(rel.to_string(), (l, r));
+            return;
+        }
+        let prefix = format!("{rel}/");
+        let gone = |k: &String| k == rel || k.starts_with(&prefix);
+        self.files.retain(|k, _| !gone(k));
+        self.dirs.retain(|k| !gone(k));
+    }
+
+    /// Records a folder that now exists on both sides.
+    pub fn done_dir(&mut self, rel: &str) {
+        self.dirs.insert(rel.to_string());
+    }
+}
+
+/// FNV-1a 64-bit: stable across Rust versions, unlike `DefaultHasher`.
+fn fnv1a64(s: &str) -> u64 {
+    s.bytes().fold(0xcbf29ce484222325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    })
+}
+
+/// Where the record of a folder pair lives.
+pub fn record_path(site: uuid::Uuid, local_root: &str, remote_root: &str) -> PathBuf {
+    let hash = fnv1a64(&format!("{local_root}\n{remote_root}"));
+    crate::config::config_dir()
+        .join("sync")
+        .join(format!("{site}-{hash:016x}.json"))
+}
+
+/// `None` when the file is missing or can't be read or parsed.
+pub fn load_record(path: &Path) -> Option<Record> {
+    let s = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(s.strip_prefix('\u{feff}').unwrap_or(&s)).ok()
+}
+
+/// Writes a temp file beside the target, then renames it over the target.
+pub fn save_record(path: &Path, r: &Record) -> anyhow::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, serde_json::to_string(r)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+impl Plan {
+    /// Turns an "assumed identical" item into a conflict (unchecked, Skip).
+    pub fn make_conflict(&mut self, idx: usize) {
+        if let Some(it) = self.items.get_mut(idx)
+            && it.action == Action::AssumedIdentical
+        {
+            it.action = Action::Conflict;
+            it.checked = false;
+            it.choice = Choice::Skip;
+        }
+    }
+}
+
+/// The record to save when Start is pressed: what matched at preview time,
+/// plus the old entries of everything still pending. Entries are dropped only
+/// for paths that both scans saw to be missing; paths at or under an
+/// unreadable folder or a can't-sync item keep their old entries.
+pub fn record_at_start(old: Option<&Record>, plan: &Plan, local: &Tree, remote: &Tree) -> Record {
+    let fold = |k: &str| {
+        if plan.fold_case {
+            k.to_lowercase()
+        } else {
+            k.to_string()
+        }
+    };
+    let (lidx, ridx) = (index(local, plan.fold_case), index(remote, plan.fold_case));
+    let unreadable: HashSet<&str> = lidx
+        .iter()
+        .chain(&ridx)
+        .filter(|(_, v)| v.iter().any(|(_, n)| matches!(n, Node::Unreadable)))
+        .map(|(k, _)| k.as_str())
+        .collect();
+    let cant: HashSet<String> = plan
+        .items
+        .iter()
+        .filter(|i| matches!(i.action, Action::CantSync(_)))
+        .flat_map(|i| [fold(&i.rel), fold(&i.remote_rel)])
+        .collect();
+    let keep = |k: &str| {
+        let fk = fold(k);
+        lidx.contains_key(&fk)
+            || ridx.contains_key(&fk)
+            || ancestors(&fk)
+                .chain([fk.as_str()])
+                .any(|a| unreadable.contains(a) || cant.contains(a))
+    };
+
+    // Keyed by folded path, so a fresh entry replaces an old one spelt
+    // differently.
+    let mut files: HashMap<String, (String, (FileState, FileState))> = HashMap::new();
+    let mut dirs: HashMap<String, String> = HashMap::new();
+    if let Some(old) = old {
+        for (k, v) in old.files.iter().filter(|(k, _)| keep(k)) {
+            files.insert(fold(k), (k.clone(), *v));
+        }
+        for k in old.dirs.iter().filter(|k| keep(k)) {
+            dirs.insert(fold(k), k.clone());
+        }
+    }
+    // The only remote entry for a folded key, if it has exactly one.
+    let remote_one = |rel: &str| match ridx.get(&fold(rel)).map(Vec::as_slice) {
+        Some([(_, n)]) => Some(**n),
+        _ => None,
+    };
+    for rel in &plan.unchanged {
+        if let (Some(Node::File(l)), Some(Node::File(r))) = (local.get(rel), remote_one(rel)) {
+            files.insert(fold(rel), (rel.clone(), (*l, r)));
+        }
+    }
+    for it in &plan.items {
+        if it.action == Action::AssumedIdentical
+            && it.checked
+            && let (Some(l), Some(r)) = (it.local, it.remote)
+        {
+            files.insert(fold(&it.rel), (it.rel.clone(), (l, r)));
+        }
+    }
+    for (k, n) in local {
+        if *n == Node::Dir && remote_one(k) == Some(Node::Dir) {
+            dirs.insert(fold(k), k.clone());
+        }
+    }
+    Record {
+        files: files.into_values().collect(),
+        dirs: dirs.into_values().collect(),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -105,6 +257,8 @@ pub struct Plan {
     /// Rels of files that need nothing done.
     pub unchanged: Vec<String>,
     pub guard: Option<Guard>,
+    /// Whether names were matched ignoring case.
+    pub fold_case: bool,
 }
 
 fn margin(p: TimePrecision) -> i64 {
@@ -222,27 +376,59 @@ fn has_unreadable_under(t: &BTreeMap<String, Vec<Entry<'_>>>, key: &str) -> bool
 pub fn build_plan(
     local: &Tree,
     remote: &Tree,
-    _record: Option<&Record>,
+    record: Option<&Record>,
     opts: SyncOptions,
     fold_case: bool,
 ) -> Plan {
-    let upload = match opts.mode {
-        SyncMode::Upload => true,
-        SyncMode::Download => false,
-        SyncMode::TwoWay => todo!("two-way planning"),
-    };
+    let two_way = opts.mode == SyncMode::TwoWay;
+    let upload = opts.mode == SyncMode::Upload;
     let lidx = index(local, fold_case);
     let ridx = index(remote, fold_case);
     let mut keys: Vec<&String> = lidx.keys().chain(ridx.keys()).collect();
     keys.sort();
     keys.dedup();
 
-    let mut plan = Plan::default();
+    // The record, by folded key. Only two-way reads it.
+    let fold = |k: &str| {
+        if fold_case {
+            k.to_lowercase()
+        } else {
+            k.to_string()
+        }
+    };
+    let record = record.filter(|_| two_way);
+    let rec_files: HashMap<String, (FileState, FileState)> = record
+        .map(|r| r.files.iter().map(|(k, v)| (fold(k), *v)).collect())
+        .unwrap_or_default();
+    let rec_dirs: HashSet<String> = record
+        .map(|r| r.dirs.iter().map(|k| fold(k)).collect())
+        .unwrap_or_default();
+    // True when nothing under folder `fk` on one side has changed since the
+    // record: every file matches its recorded state for that side, every
+    // subfolder is recorded, and nothing is unreadable or case-clashing.
+    let untouched_under = |idx: &BTreeMap<String, Vec<Entry<'_>>>, fk: &str, is_local: bool| {
+        let prefix = format!("{fk}/");
+        idx.range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .all(|(k, v)| match v.as_slice() {
+                [(_, Node::File(s))] => rec_files
+                    .get(k)
+                    .is_some_and(|(rl, rr)| same(s, if is_local { rl } else { rr })),
+                [(_, Node::Dir)] => rec_dirs.contains(k),
+                _ => false,
+            })
+    };
+
+    let mut plan = Plan {
+        fold_case,
+        ..Plan::default()
+    };
     // Paths under these get no item at all.
     let mut blocked: HashSet<String> = HashSet::new();
     // Paths under these get no delete.
     let mut no_delete: HashSet<String> = HashSet::new();
-    let mut deletes = 0usize;
+    // Planned deletes, counted in files, per side.
+    let (mut del_local, mut del_remote) = (0usize, 0usize);
     // Per folded path: the (local, remote) spelling.
     let mut spelling: HashMap<String, (String, String)> = HashMap::new();
 
@@ -250,7 +436,8 @@ pub fn build_plan(
         if ancestors(fk).any(|a| blocked.contains(a)) {
             continue;
         }
-        let deletable = opts.delete && !ancestors(fk).any(|a| no_delete.contains(a));
+        let can_delete = !ancestors(fk).any(|a| no_delete.contains(a));
+        let deletable = opts.delete && can_delete;
         let l = lidx.get(fk);
         let r = ridx.get(fk);
 
@@ -310,6 +497,10 @@ pub fn build_plan(
             plan.items
                 .push(mk(Action::CantSync(CantSync::Unreadable), true));
             no_delete.insert(fk.clone());
+            if two_way {
+                // The other side's items can't be compared with anything.
+                blocked.insert(fk.clone());
+            }
             continue;
         }
 
@@ -318,6 +509,64 @@ pub fn build_plan(
                 plan.items
                     .push(mk(Action::CantSync(CantSync::TypeClash), true));
                 blocked.insert(fk.clone());
+            }
+            (Some(Node::File(lfs)), Some(Node::File(rfs))) if two_way => {
+                let a = match rec_files.get(fk) {
+                    Some((rl, rr)) => match (!same(lfs, rl), !same(rfs, rr)) {
+                        (false, false) => None,
+                        (true, false) => Some(Action::Upload),
+                        (false, true) => Some(Action::Download),
+                        (true, true) => Some(Action::Conflict),
+                    },
+                    None if same(lfs, rfs) => None,
+                    // First-sync size rule.
+                    None if record.is_none() && lfs.size == rfs.size => {
+                        Some(Action::AssumedIdentical)
+                    }
+                    None => Some(Action::Conflict),
+                };
+                match a {
+                    Some(a) => plan.items.push(mk(a, false)),
+                    None => plan.unchanged.push(rel.clone()),
+                }
+            }
+            (Some(n), None) | (None, Some(n)) if two_way => {
+                let is_local = ln.is_some();
+                let (copy, mkdir, del) = if is_local {
+                    (Action::Upload, Action::MkdirRemote, Action::DeleteLocal)
+                } else {
+                    (Action::Download, Action::MkdirLocal, Action::DeleteRemote)
+                };
+                let count = if is_local {
+                    &mut del_local
+                } else {
+                    &mut del_remote
+                };
+                let idx = if is_local { &lidx } else { &ridx };
+                match n {
+                    Node::File(s) => match rec_files.get(fk) {
+                        None => plan.items.push(mk(copy, false)),
+                        Some((rl, rr)) if !same(s, if is_local { rl } else { rr }) => {
+                            plan.items.push(mk(Action::Conflict, false))
+                        }
+                        // Unchanged here, deleted on the other side.
+                        Some(_) if can_delete => {
+                            plan.items.push(mk(del, false));
+                            *count += 1;
+                        }
+                        Some(_) => {}
+                    },
+                    Node::Dir if !rec_dirs.contains(fk) => plan.items.push(mk(mkdir, true)),
+                    Node::Dir if can_delete && untouched_under(idx, fk, is_local) => {
+                        plan.items.push(mk(del, true));
+                        *count += files_under(idx, fk);
+                        blocked.insert(fk.clone());
+                    }
+                    // Deleted on the other side but changed here: the folder
+                    // is kept and its contents are planned one by one.
+                    Node::Dir => {}
+                    Node::Unreadable => unreachable!("handled above"),
+                }
             }
             (Some(Node::File(lfs)), Some(Node::File(rfs))) => {
                 let (src, tgt) = if upload { (lfs, rfs) } else { (rfs, lfs) };
@@ -351,12 +600,17 @@ pub fn build_plan(
                         Action::DeleteLocal
                     };
                     let tidx = if upload { &ridx } else { &lidx };
+                    let deletes = if upload {
+                        &mut del_remote
+                    } else {
+                        &mut del_local
+                    };
                     if !is_dir {
                         plan.items.push(mk(a, false));
-                        deletes += 1;
+                        *deletes += 1;
                     } else if !has_unreadable_under(tidx, fk) {
                         plan.items.push(mk(a, true));
-                        deletes += files_under(tidx, fk);
+                        *deletes += files_under(tidx, fk);
                         blocked.insert(fk.clone());
                     }
                     // A folder with an unreadable part is kept; its readable
@@ -367,23 +621,40 @@ pub fn build_plan(
         }
     }
 
-    if opts.delete {
-        let (src, tgt) = if upload {
-            (local, remote)
-        } else {
-            (remote, local)
-        };
-        let count = |t: &Tree| t.values().filter(|n| matches!(n, Node::File(_))).count();
-        let (src_files, files) = (count(src), count(tgt));
-        let triggered = (src_files == 0 && files > 0) || (deletes > 10 && deletes * 2 > files);
-        if triggered && deletes > 0 {
-            plan.guard = Some(Guard {
-                on_server: upload,
-                deletes,
-                files,
-            });
+    let count = |t: &Tree| t.values().filter(|n| matches!(n, Node::File(_))).count();
+    let (lfiles, rfiles) = (count(local), count(remote));
+    let mass = |deletes: usize, files: usize| deletes > 10 && deletes * 2 > files;
+    plan.guard = if two_way {
+        // Per side; when both trip, the side losing more files is shown.
+        let server = mass(del_remote, rfiles).then_some(Guard {
+            on_server: true,
+            deletes: del_remote,
+            files: rfiles,
+        });
+        let here = mass(del_local, lfiles).then_some(Guard {
+            on_server: false,
+            deletes: del_local,
+            files: lfiles,
+        });
+        match (server, here) {
+            (Some(s), Some(h)) => Some(if h.deletes > s.deletes { h } else { s }),
+            (s, h) => s.or(h),
         }
-    }
+    } else if opts.delete {
+        let (src_files, files, deletes) = if upload {
+            (lfiles, rfiles, del_remote)
+        } else {
+            (rfiles, lfiles, del_local)
+        };
+        let triggered = (src_files == 0 && files > 0) || mass(deletes, files);
+        (triggered && deletes > 0).then_some(Guard {
+            on_server: upload,
+            deletes,
+            files,
+        })
+    } else {
+        None
+    };
     plan
 }
 
@@ -773,5 +1044,478 @@ mod tests {
                 ("a.txt".into(), Action::CantSync(CantSync::CaseClash)),
             ]
         );
+    }
+
+    // ---- Two-way ----
+
+    fn rec(entries: &[(&str, FileState, FileState)]) -> Record {
+        Record {
+            files: entries
+                .iter()
+                .map(|(k, l, r)| (k.to_string(), (*l, *r)))
+                .collect(),
+            dirs: BTreeSet::new(),
+        }
+    }
+
+    fn two(l: &Tree, r: &Tree, record: Option<&Record>) -> Plan {
+        build_plan(l, r, record, opts(SyncMode::TwoWay, false), false)
+    }
+
+    fn has_delete(p: &Plan) -> bool {
+        p.items
+            .iter()
+            .any(|i| matches!(i.action, Action::DeleteLocal | Action::DeleteRemote))
+    }
+
+    /// The record after the last sync: `a` was (1 byte @100) locally and
+    /// (1 byte @900) on the server; the server's clock is far off.
+    fn rec_a() -> Record {
+        rec(&[("a", f(1, 100), f(1, 900))])
+    }
+
+    #[test]
+    fn two_way_unchanged_nothing() {
+        let p = two(
+            &tree(&[("a", fnode(1, 100))]),
+            &tree(&[("a", fnode(1, 900))]),
+            Some(&rec_a()),
+        );
+        assert!(p.items.is_empty());
+        assert_eq!(p.unchanged, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn two_way_local_changed_uploads() {
+        // The server's time is newer, but only each side's own record counts.
+        let p = two(
+            &tree(&[("a", fnode(1, 200))]),
+            &tree(&[("a", fnode(1, 900))]),
+            Some(&rec_a()),
+        );
+        assert_eq!(acts(&p), vec![("a".into(), Action::Upload)]);
+    }
+
+    #[test]
+    fn two_way_server_changed_downloads() {
+        // The server's file is "older" than the local one by the clock.
+        let p = two(
+            &tree(&[("a", fnode(1, 100))]),
+            &tree(&[("a", fnode(2, 50))]),
+            Some(&rec_a()),
+        );
+        assert_eq!(acts(&p), vec![("a".into(), Action::Download)]);
+    }
+
+    #[test]
+    fn two_way_both_changed_conflict() {
+        let p = two(
+            &tree(&[("a", fnode(2, 200))]),
+            &tree(&[("a", fnode(3, 1000))]),
+            Some(&rec_a()),
+        );
+        assert_eq!(acts(&p), vec![("a".into(), Action::Conflict)]);
+        assert!(!p.items[0].checked);
+        assert_eq!(p.items[0].choice, Choice::Skip);
+    }
+
+    #[test]
+    fn two_way_deleted_on_server_deletes_local() {
+        let p = two(&tree(&[("a", fnode(1, 100))]), &Tree::new(), Some(&rec_a()));
+        assert_eq!(acts(&p), vec![("a".into(), Action::DeleteLocal)]);
+        assert!(!p.items[0].is_dir);
+    }
+
+    #[test]
+    fn two_way_deleted_on_server_but_changed_here_conflict() {
+        let p = two(&tree(&[("a", fnode(1, 300))]), &Tree::new(), Some(&rec_a()));
+        assert_eq!(acts(&p), vec![("a".into(), Action::Conflict)]);
+    }
+
+    #[test]
+    fn two_way_deleted_locally_deletes_server() {
+        let p = two(&Tree::new(), &tree(&[("a", fnode(1, 900))]), Some(&rec_a()));
+        assert_eq!(acts(&p), vec![("a".into(), Action::DeleteRemote)]);
+    }
+
+    #[test]
+    fn two_way_deleted_locally_but_changed_there_conflict() {
+        let p = two(&Tree::new(), &tree(&[("a", fnode(5, 900))]), Some(&rec_a()));
+        assert_eq!(acts(&p), vec![("a".into(), Action::Conflict)]);
+    }
+
+    #[test]
+    fn two_way_new_local_uploads() {
+        let p = two(&tree(&[("n", fnode(1, 1))]), &Tree::new(), Some(&rec_a()));
+        assert_eq!(acts(&p), vec![("n".into(), Action::Upload)]);
+    }
+
+    #[test]
+    fn two_way_new_remote_downloads() {
+        let p = two(&Tree::new(), &tree(&[("n", fnode(1, 1))]), Some(&rec_a()));
+        assert_eq!(acts(&p), vec![("n".into(), Action::Download)]);
+    }
+
+    #[test]
+    fn two_way_both_new_equal_nothing() {
+        let p = two(
+            &tree(&[("n", fnode(1, 100))]),
+            &tree(&[("n", fnode(1, 101))]),
+            Some(&rec_a()),
+        );
+        assert!(p.items.is_empty());
+        assert_eq!(p.unchanged, vec!["n".to_string()]);
+    }
+
+    #[test]
+    fn two_way_both_new_different_conflict() {
+        // With a record, equal size alone is not enough: that rule is for the
+        // first sync only.
+        let p = two(
+            &tree(&[("n", fnode(1, 100))]),
+            &tree(&[("n", fnode(1, 900))]),
+            Some(&rec_a()),
+        );
+        assert_eq!(acts(&p), vec![("n".into(), Action::Conflict)]);
+    }
+
+    #[test]
+    fn two_way_gone_both_sides_dropped() {
+        let old = rec(&[("a", f(1, 100), f(1, 900)), ("b", f(2, 1), f(2, 1))]);
+        let (l, r) = (tree(&[("b", fnode(2, 1))]), tree(&[("b", fnode(2, 1))]));
+        let p = two(&l, &r, Some(&old));
+        assert!(p.items.is_empty());
+        let new = record_at_start(Some(&old), &p, &l, &r);
+        assert!(!new.files.contains_key("a"));
+        assert!(new.files.contains_key("b"));
+    }
+
+    #[test]
+    fn first_sync_never_deletes() {
+        let p = two(&Tree::new(), &tree(&[("x", fnode(1, 1))]), None);
+        assert_eq!(acts(&p), vec![("x".into(), Action::Download)]);
+        let p = two(&tree(&[("x", fnode(1, 1))]), &Tree::new(), None);
+        assert_eq!(acts(&p), vec![("x".into(), Action::Upload)]);
+        assert!(!has_delete(&p));
+    }
+
+    #[test]
+    fn first_sync_assumes_same_size_identical() {
+        let mut p = two(
+            &tree(&[("a", fnode(5, 100))]),
+            &tree(&[("a", fnode(5, 9000))]),
+            None,
+        );
+        assert_eq!(acts(&p), vec![("a".into(), Action::AssumedIdentical)]);
+        assert!(p.items[0].checked);
+        p.make_conflict(0);
+        assert_eq!(p.items[0].action, Action::Conflict);
+        assert!(!p.items[0].checked);
+        assert_eq!(p.items[0].choice, Choice::Skip);
+        // Equal files are simply unchanged; a different size is a conflict.
+        let p = two(
+            &tree(&[("a", fnode(5, 100)), ("b", fnode(1, 1))]),
+            &tree(&[("a", fnode(5, 101)), ("b", fnode(2, 1))]),
+            None,
+        );
+        assert_eq!(acts(&p), vec![("b".into(), Action::Conflict)]);
+        assert_eq!(p.unchanged, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn first_sync_records_checked_assumed_identical_only() {
+        let l = tree(&[("a", fnode(5, 100)), ("b", fnode(5, 100))]);
+        let r = tree(&[("a", fnode(5, 9000)), ("b", fnode(5, 9000))]);
+        let mut p = two(&l, &r, None);
+        let b = p.items.iter().position(|i| i.rel == "b").unwrap();
+        p.items[b].checked = false;
+        let new = record_at_start(None, &p, &l, &r);
+        assert_eq!(new.files.get("a"), Some(&(f(5, 100), f(5, 9000))));
+        assert!(!new.files.contains_key("b"));
+    }
+
+    #[test]
+    fn interrupted_two_way_never_deletes() {
+        let r0 = Record::default();
+        let l = tree(&[("n1", fnode(1, 10)), ("n2", fnode(2, 20))]);
+        let p = two(&l, &Tree::new(), Some(&r0));
+        assert_eq!(
+            acts(&p),
+            vec![("n1".into(), Action::Upload), ("n2".into(), Action::Upload)]
+        );
+        let mut r1 = record_at_start(Some(&r0), &p, &l, &Tree::new());
+        r1.done("n1", Some(f(1, 10)), Some(f(1, 5000)));
+        let p = two(&l, &tree(&[("n1", fnode(1, 5000))]), Some(&r1));
+        assert_eq!(acts(&p), vec![("n2".into(), Action::Upload)]);
+        assert_eq!(p.unchanged, vec!["n1".to_string()]);
+        assert!(!has_delete(&p));
+    }
+
+    #[test]
+    fn record_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("swftp-sync-test-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("sub").join("r.json");
+        assert_eq!(load_record(&path), None);
+        let mut r = rec_a();
+        r.dirs.insert("d".into());
+        save_record(&path, &r).unwrap();
+        assert_eq!(load_record(&path), Some(r.clone()));
+        // Saving again replaces the file.
+        r.done("a", None, None);
+        save_record(&path, &r).unwrap();
+        assert_eq!(load_record(&path), Some(r));
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(load_record(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_path_is_stable() {
+        let site = uuid::Uuid::from_u128(0x1234);
+        let a = record_path(site, "C:\\work", "/www");
+        assert_eq!(a, record_path(site, "C:\\work", "/www"));
+        assert_ne!(a, record_path(site, "C:\\work", "/www2"));
+        assert_eq!(a.parent().unwrap().file_name().unwrap(), "sync");
+        let name = a.file_name().unwrap().to_str().unwrap().to_string();
+        assert_eq!(
+            name,
+            format!("{site}-{:016x}.json", fnv1a64("C:\\work\n/www"))
+        );
+        // Known FNV-1a 64 vectors.
+        assert_eq!(fnv1a64(""), 0xcbf29ce484222325);
+        assert_eq!(fnv1a64("a"), 0xaf63dc4c8601ec8c);
+    }
+
+    #[test]
+    fn record_done_sets_and_removes_subtree() {
+        let mut r = rec(&[
+            ("d/x", f(1, 1), f(1, 1)),
+            ("d/sub/y", f(1, 1), f(1, 1)),
+            ("dd", f(1, 1), f(1, 1)),
+        ]);
+        r.done_dir("d");
+        r.done_dir("d/sub");
+        r.done_dir("dz");
+        assert!(r.dirs.contains("d"));
+        r.done("n", Some(f(2, 2)), Some(f(2, 3)));
+        assert_eq!(r.files.get("n"), Some(&(f(2, 2), f(2, 3))));
+        r.done("d", None, None);
+        assert_eq!(
+            r.files.keys().cloned().collect::<Vec<_>>(),
+            vec!["dd".to_string(), "n".to_string()]
+        );
+        assert_eq!(r.dirs.iter().cloned().collect::<Vec<_>>(), vec!["dz"]);
+        r.done("n", None, None);
+        assert!(!r.files.contains_key("n"));
+    }
+
+    #[test]
+    fn two_way_unreadable_keeps_record_and_never_deletes() {
+        let old = rec(&[("secret/f", f(1, 1), f(1, 1))]);
+        let l = tree(&[("secret", Node::Unreadable)]);
+        let r = Tree::new();
+        let p = two(&l, &r, Some(&old));
+        assert!(!has_delete(&p));
+        assert_eq!(
+            acts(&p),
+            vec![("secret".into(), Action::CantSync(CantSync::Unreadable))]
+        );
+        let new = record_at_start(Some(&old), &p, &l, &r);
+        assert!(new.files.contains_key("secret/f"));
+        // An unreadable remote folder: the local file, unchanged since the
+        // record, is not taken as deleted on the server.
+        let l = tree(&[("secret", Node::Dir), ("secret/f", fnode(1, 1))]);
+        let r = tree(&[("secret", Node::Unreadable)]);
+        let p = two(&l, &r, Some(&old));
+        assert!(!has_delete(&p));
+        let new = record_at_start(Some(&old), &p, &l, &r);
+        assert!(new.files.contains_key("secret/f"));
+    }
+
+    #[test]
+    fn two_way_record_kept_under_type_clash() {
+        let old = rec(&[("p/q", f(1, 1), f(1, 1))]);
+        let l = tree(&[("p", fnode(1, 1))]);
+        let r = tree(&[("p", Node::Dir)]);
+        let p = two(&l, &r, Some(&old));
+        assert_eq!(
+            acts(&p),
+            vec![("p".into(), Action::CantSync(CantSync::TypeClash))]
+        );
+        let new = record_at_start(Some(&old), &p, &l, &r);
+        assert!(new.files.contains_key("p/q"));
+    }
+
+    #[test]
+    fn two_way_nothing_planned_under_unreadable() {
+        // The local side of `secret` is unknown, so nothing is copied into it.
+        let l = tree(&[("secret", Node::Unreadable)]);
+        let r = tree(&[("secret", Node::Dir), ("secret/g", fnode(1, 1))]);
+        let p = two(&l, &r, Some(&Record::default()));
+        assert_eq!(
+            acts(&p),
+            vec![("secret".into(), Action::CantSync(CantSync::Unreadable))]
+        );
+    }
+
+    fn rec_folder() -> Record {
+        let mut r = rec(&[("d/x", f(1, 1), f(1, 1)), ("d/y", f(1, 1), f(1, 1))]);
+        r.dirs.insert("d".into());
+        r
+    }
+
+    fn local_folder(extra: &[(&str, Node)]) -> Tree {
+        let mut t = tree(&[("d", Node::Dir), ("d/x", fnode(1, 1)), ("d/y", fnode(1, 1))]);
+        t.extend(extra.iter().map(|(k, n)| (k.to_string(), *n)));
+        t
+    }
+
+    #[test]
+    fn two_way_folder_deleted_on_server_deletes_local_folder() {
+        let p = two(&local_folder(&[]), &Tree::new(), Some(&rec_folder()));
+        assert_eq!(acts(&p), vec![("d".into(), Action::DeleteLocal)]);
+        assert!(p.items[0].is_dir);
+        // And the mirror case.
+        let p = two(&Tree::new(), &local_folder(&[]), Some(&rec_folder()));
+        assert_eq!(acts(&p), vec![("d".into(), Action::DeleteRemote)]);
+    }
+
+    #[test]
+    fn two_way_deleted_folder_with_changed_file_is_kept() {
+        let mut l = local_folder(&[]);
+        l.insert("d/x".into(), fnode(9, 9));
+        let p = two(&l, &Tree::new(), Some(&rec_folder()));
+        assert_eq!(
+            acts(&p),
+            vec![
+                ("d/x".into(), Action::Conflict),
+                ("d/y".into(), Action::DeleteLocal)
+            ]
+        );
+    }
+
+    #[test]
+    fn two_way_deleted_folder_with_new_file_is_kept() {
+        let l = local_folder(&[("d/new", fnode(3, 3))]);
+        let p = two(&l, &Tree::new(), Some(&rec_folder()));
+        assert_eq!(
+            acts(&p),
+            vec![
+                ("d/new".into(), Action::Upload),
+                ("d/x".into(), Action::DeleteLocal),
+                ("d/y".into(), Action::DeleteLocal),
+            ]
+        );
+        // A new subfolder keeps it too.
+        let l = local_folder(&[("d/sub", Node::Dir)]);
+        let p = two(&l, &Tree::new(), Some(&rec_folder()));
+        assert!(acts(&p).contains(&("d/sub".into(), Action::MkdirRemote)));
+        assert!(!acts(&p).contains(&("d".into(), Action::DeleteLocal)));
+    }
+
+    #[test]
+    fn two_way_new_folder_is_created() {
+        let p = two(
+            &tree(&[("e", Node::Dir), ("e/z", fnode(1, 1))]),
+            &Tree::new(),
+            Some(&rec_folder()),
+        );
+        assert_eq!(
+            acts(&p),
+            vec![
+                ("e".into(), Action::MkdirRemote),
+                ("e/z".into(), Action::Upload)
+            ]
+        );
+        let p = two(&Tree::new(), &tree(&[("e", Node::Dir)]), None);
+        assert_eq!(acts(&p), vec![("e".into(), Action::MkdirLocal)]);
+    }
+
+    #[test]
+    fn record_at_start_keeps_pending_and_records_folders() {
+        let mut old = rec(&[
+            ("a", f(1, 100), f(1, 900)),
+            ("u", f(1, 1), f(1, 1)),
+            ("same", f(4, 1), f(4, 1)),
+        ]);
+        old.dirs.insert("gone".into());
+        let l = tree(&[
+            ("a", fnode(1, 200)),
+            ("u", fnode(1, 1)),
+            ("same", fnode(4, 2)),
+            ("both", Node::Dir),
+            ("lonly", Node::Dir),
+        ]);
+        let r = tree(&[
+            ("a", fnode(1, 900)),
+            ("same", fnode(4, 3)),
+            ("both", Node::Dir),
+        ]);
+        let p = two(&l, &r, Some(&old));
+        let new = record_at_start(Some(&old), &p, &l, &r);
+        // Pending upload and pending delete keep their old entries.
+        assert_eq!(new.files.get("a"), Some(&(f(1, 100), f(1, 900))));
+        assert_eq!(new.files.get("u"), Some(&(f(1, 1), f(1, 1))));
+        // Unchanged files take both scanned states.
+        assert_eq!(new.files.get("same"), Some(&(f(4, 2), f(4, 3))));
+        assert_eq!(new.dirs.iter().cloned().collect::<Vec<_>>(), vec!["both"]);
+    }
+
+    #[test]
+    fn two_way_case_fold_uses_local_spelling_for_record() {
+        let mut old = rec(&[("Docs/A.txt", f(1, 1), f(1, 1))]);
+        old.dirs.insert("Docs".into());
+        let l = tree(&[("Docs", Node::Dir), ("Docs/A.txt", fnode(1, 1))]);
+        let r = tree(&[("docs", Node::Dir), ("docs/a.txt", fnode(1, 1))]);
+        let p = build_plan(&l, &r, Some(&old), opts(SyncMode::TwoWay, false), true);
+        assert!(p.items.is_empty());
+        let new = record_at_start(Some(&old), &p, &l, &r);
+        assert_eq!(new, old);
+        // Deleted on the server, spelt differently in the record: still a delete.
+        let p = build_plan(
+            &l,
+            &Tree::new(),
+            Some(&rec(&[("docs/a.txt", f(1, 1), f(1, 1))])),
+            opts(SyncMode::TwoWay, false),
+            true,
+        );
+        assert!(acts(&p).contains(&("Docs/A.txt".into(), Action::DeleteLocal)));
+    }
+
+    #[test]
+    fn two_way_guard_per_side() {
+        let names: Vec<String> = (0..12).map(|i| format!("f{i:02}")).collect();
+        let old = rec(&names
+            .iter()
+            .map(|n| (n.as_str(), f(1, 1), f(1, 1)))
+            .collect::<Vec<_>>());
+        let p = two(&Tree::new(), &files(12), Some(&old));
+        assert_eq!(
+            p.guard,
+            Some(Guard {
+                on_server: true,
+                deletes: 12,
+                files: 12
+            })
+        );
+        let p = two(&files(12), &Tree::new(), Some(&old));
+        assert_eq!(
+            p.guard,
+            Some(Guard {
+                on_server: false,
+                deletes: 12,
+                files: 12
+            })
+        );
+        // 10 deletes is below the threshold.
+        let mut l = files(12);
+        l.remove("f00");
+        l.remove("f01");
+        let mut r = files(12);
+        for i in 2..12 {
+            r.remove(&format!("f{i:02}"));
+        }
+        let p = two(&l, &r, Some(&old));
+        assert_eq!(p.guard, None);
     }
 }
