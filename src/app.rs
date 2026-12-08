@@ -108,9 +108,30 @@ enum Dialog {
     EditChanged { idx: usize },
     /// Closing the window while a folder download is still being scanned.
     ConfirmQuit,
+    /// The global exclusion list was changed in Settings: which sites get the change?
+    /// `old` is the list before the edit, restored on Cancel.
+    ExclusionChange { added: Vec<String>, removed: Vec<String>, old: Vec<String>, choice: ExclusionScope, selected: HashSet<Uuid> },
     About,
     /// Full license text opened from About (`third_party`: the dependency notices).
     License { third_party: bool, lines: Vec<&'static str> },
+}
+
+/// Where a change to the global exclusion list is applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExclusionScope {
+    AllSites,
+    Selected,
+    NewOnly,
+}
+
+/// The sites a global exclusion change goes to: `Some(None)` = every site, `Some(Some(ids))` =
+/// those sites, `None` = no existing site (new sites pick up the global list anyway).
+fn global_change_outcome(scope: ExclusionScope, selected: &HashSet<Uuid>) -> Option<Option<HashSet<Uuid>>> {
+    match scope {
+        ExclusionScope::AllSites => Some(None),
+        ExclusionScope::Selected => Some(Some(selected.clone())),
+        ExclusionScope::NewOnly => None,
+    }
 }
 
 /// Callback that answers a backend prompt: (prompt, apply to all, overwrite action, text input).
@@ -220,7 +241,11 @@ impl SwApp {
         os_drop::init(cc);
         let settings = Settings::load();
         let be = Backend::new(rt.handle().clone(), cc.egui_ctx.clone(), settings.timeout_secs);
-        let sites = SiteStore::load();
+        let mut sites = SiteStore::load();
+        // Sites saved before exclusions existed get their own copy of the global list.
+        if sites.adopt_global_exclusions(&settings.exclusions) {
+            let _ = sites.save();
+        }
         let local_start = if !settings.last_local_dir.is_empty() && Path::new(&settings.last_local_dir).is_dir() {
             settings.last_local_dir.clone()
         } else {
@@ -1622,7 +1647,7 @@ impl SwApp {
 
     fn open_site_manager(&mut self) {
         let current = self.tabs[self.active].site.as_ref().map(|s| s.site.id);
-        self.site_manager = Some(SiteManager::new(&self.sites, current));
+        self.site_manager = Some(SiteManager::new(&self.sites, current, &self.settings.exclusions));
     }
 
     fn import_filezilla(&mut self) {
@@ -1642,6 +1667,7 @@ impl SwApp {
                     s.folder = if s.folder.is_empty() { "FileZilla".into() } else { format!("FileZilla/{}", s.folder) };
                     self.sites.sites.push(s);
                 }
+                self.sites.adopt_global_exclusions(&self.settings.exclusions);
                 let _ = self.sites.save();
                 self.dialog = Some(Dialog::Message { title: "Import complete".into(), text: format!("Imported {n} site(s) from\n{}", path.display()) });
             }
@@ -2185,6 +2211,49 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                     })
                     .inner
                 }
+                Dialog::ExclusionChange { added, removed, choice, selected, .. } => {
+                    ui.heading(format!("{}  Global exclusions changed", ic::PROHIBIT));
+                    ui.add_space(4.0);
+                    if !added.is_empty() {
+                        ui.label(format!("Added:   {}", added.join(", ")));
+                    }
+                    if !removed.is_empty() {
+                        ui.label(format!("Removed: {}", removed.join(", ")));
+                    }
+                    ui.add_space(6.0);
+                    ui.label("Apply these changes to:");
+                    ui.radio_value(choice, ExclusionScope::AllSites, "All existing sites");
+                    ui.radio_value(choice, ExclusionScope::Selected, "Selected sites");
+                    if *choice == ExclusionScope::Selected {
+                        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                            for s in &self.sites.sites {
+                                let mut on = selected.contains(&s.id);
+                                let label = if s.folder.is_empty() { s.name.clone() } else { format!("{}/{}", s.folder, s.name) };
+                                if ui.checkbox(&mut on, label).changed() {
+                                    if on {
+                                        selected.insert(s.id);
+                                    } else {
+                                        selected.remove(&s.id);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    ui.radio_value(choice, ExclusionScope::NewOnly, "New sites only");
+                    ui.weak("Each site keeps its own extra patterns.");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Apply").clicked() {
+                            keep = false;
+                            return Some(true);
+                        }
+                        if ui.button("Cancel").clicked() || esc {
+                            keep = false;
+                        }
+                        None
+                    })
+                    .inner
+                }
                 Dialog::ConfirmQuit => {
                     ui.heading(format!("{}  Quit SWftp?", ic::WARNING));
                     ui.add_space(4.0);
@@ -2329,6 +2398,17 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
         // dialog closed: apply
         match dialog {
             Dialog::Input { value, kind, tab, .. } if result == Some(true) => self.apply_input(tab, kind, value),
+            Dialog::ExclusionChange { added, removed, choice, selected, .. } if result == Some(true) => {
+                if let Some(only) = global_change_outcome(choice, &selected) {
+                    self.sites.apply_exclusion_change(only.as_ref(), &added, &removed);
+                    let _ = self.sites.save();
+                }
+            }
+            Dialog::ExclusionChange { old, .. } => {
+                // Cancelled: the global list goes back to what it was before the edit.
+                self.settings.exclusions = old;
+                self.save_settings();
+            }
             Dialog::ConfirmQuit if result == Some(true) => {
                 self.quit_confirmed = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2801,7 +2881,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
 
     fn site_manager_window(&mut self, ctx: &egui::Context) {
         let Some(mut sm) = self.site_manager.take() else { return };
-        let action = sm.show(ctx, &mut self.sites);
+        let action = sm.show(ctx, &mut self.sites, &self.settings.exclusions);
         match action {
             SiteManagerAction::None => self.site_manager = Some(sm),
             SiteManagerAction::Close => {}
@@ -2817,6 +2897,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
             settings_view::Outcome::Save => {
                 // keep runtime-managed fields
                 draft.recent = self.settings.recent.clone();
+                let old_exclusions = self.settings.exclusions.clone();
                 if draft.proxy_password != self.settings.proxy_password {
                     draft.store_proxy_password();
                 }
@@ -2831,6 +2912,10 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                 }
                 self.apply_limits();
                 self.save_settings();
+                let (added, removed) = crate::exclude::diff(&old_exclusions, &self.settings.exclusions);
+                if (!added.is_empty() || !removed.is_empty()) && !self.sites.sites.is_empty() {
+                    self.dialog = Some(Dialog::ExclusionChange { added, removed, old: old_exclusions, choice: ExclusionScope::AllSites, selected: HashSet::new() });
+                }
             }
         }
     }
@@ -2964,4 +3049,18 @@ fn upload_transfers(paths: &[PathBuf], remote_dir: &str, site: &Arc<ConnectParam
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_change_outcome_maps_choices() {
+        let id = Uuid::new_v4();
+        let sel: HashSet<Uuid> = [id].into_iter().collect();
+        assert_eq!(global_change_outcome(ExclusionScope::AllSites, &sel), Some(None));
+        assert_eq!(global_change_outcome(ExclusionScope::Selected, &sel), Some(Some(sel.clone())));
+        assert_eq!(global_change_outcome(ExclusionScope::NewOnly, &sel), None);
+    }
 }

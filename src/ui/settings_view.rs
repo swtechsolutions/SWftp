@@ -105,6 +105,8 @@ fn transfers_page(ui: &mut egui::Ui, s: &mut Settings) {
         ui.end_row();
     });
     ui.add_space(6.0);
+    exclusions_section(ui, s);
+    ui.add_space(6.0);
     ui.heading("FTP transfer type");
     egui::Grid::new("set-type").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
         ui.label("Transfer type:");
@@ -151,6 +153,25 @@ fn transfers_page(ui: &mut egui::Ui, s: &mut Settings) {
         ui.add_enabled(s.speed_limit_enabled, egui::DragValue::new(&mut s.speed_limit_up).range(0..=1_000_000).speed(10));
         ui.end_row();
     });
+}
+
+/// The global exclusion list. The text is kept as typed between frames and re-read from the
+/// settings whenever they change underneath it (Restore defaults, reopening the window).
+fn exclusions_section(ui: &mut egui::Ui, s: &mut Settings) {
+    ui.heading("Exclusions");
+    ui.weak(crate::ui::site_manager::EXCLUSIONS_HELP);
+    ui.weak("This global list is the starting point for new sites. Each site has its own copy in the Site Manager; saving a change here asks which sites it applies to.");
+    let id = egui::Id::new("settings-exclusions-text");
+    let mut text: String = ui.ctx().data(|d| d.get_temp(id)).unwrap_or_default();
+    if crate::exclude::parse_lines(&text) != s.exclusions {
+        text = s.exclusions.join("
+");
+    }
+    let r = ui.add(egui::TextEdit::multiline(&mut text).desired_rows(6).desired_width(f32::INFINITY).code_editor()).edit_menu();
+    if r.changed() {
+        s.exclusions = crate::exclude::parse_lines(&text);
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(id, text));
 }
 
 fn connection_page(ui: &mut egui::Ui, s: &mut Settings) {
