@@ -157,11 +157,49 @@ pub fn walk(root: &Path, show_hidden: bool, ex: &Exclusions) -> Vec<LocalItem> {
     out
 }
 
+/// What `stat` found for a file-or-link entry.
+struct StatInfo {
+    is_dir: bool,
+    size: u64,
+    mtime: Option<i64>,
+}
+
+enum EntryCheck {
+    /// A real folder: scan it.
+    Dir,
+    /// Deliberately left out (a folder link, or a link whose target is gone).
+    Skip,
+    File(crate::sync::FileState),
+    /// The entry exists but couldn't be examined, so its folder can't be trusted.
+    Unreadable,
+}
+
+/// Decide what to do with one directory entry. `kind` is `(is_dir, is_symlink)` from the entry
+/// itself (not following links); `stat` follows links.
+fn check_entry(kind: std::io::Result<(bool, bool)>, stat: impl FnOnce() -> std::io::Result<StatInfo>) -> EntryCheck {
+    let Ok((is_dir, is_symlink)) = kind else { return EntryCheck::Unreadable };
+    if is_dir {
+        return EntryCheck::Dir;
+    }
+    match stat() {
+        Ok(m) if m.is_dir => EntryCheck::Skip,
+        Ok(m) => EntryCheck::File(crate::sync::FileState {
+            size: m.size,
+            mtime: m.mtime,
+            precision: crate::sync::TimePrecision::Seconds,
+        }),
+        // A link whose target is gone is left out, as `walk` does; a real file we can't stat
+        // must not look deleted.
+        Err(_) if is_symlink => EntryCheck::Skip,
+        Err(_) => EntryCheck::Unreadable,
+    }
+}
+
 /// Everything under `root` as a sync tree, keys relative to `root`. Hidden files are included;
 /// entries matching `ex` are skipped (`root` itself is never checked). Folder links are not
 /// followed. A subfolder that can't be read is `Unreadable`; `root` failing is an error.
 pub fn scan_tree(root: &Path, ex: &Exclusions) -> std::io::Result<crate::sync::Tree> {
-    use crate::sync::{FileState, Node, TimePrecision};
+    use crate::sync::Node;
     let mut tree = crate::sync::Tree::new();
     let mut stack = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, rel)) = stack.pop() {
@@ -176,13 +214,16 @@ pub fn scan_tree(root: &Path, ex: &Exclusions) -> std::io::Result<crate::sync::T
         if !rel.is_empty() {
             tree.insert(rel.clone(), Node::Dir);
         }
+        // Any entry we can't examine makes the whole folder untrustworthy: nothing under it
+        // may be deleted on either side.
+        let mut bad: Option<std::io::Error> = None;
         for item in rd {
-            let Ok(item) = item else {
-                // An entry we can't even name: nothing under this folder may be deleted.
-                if !rel.is_empty() {
-                    tree.insert(rel.clone(), Node::Unreadable);
+            let item = match item {
+                Ok(i) => i,
+                Err(e) => {
+                    bad = Some(e);
+                    continue;
                 }
-                continue;
             };
             let name = item.file_name().to_string_lossy().to_string();
             if ex.is_excluded(&name) {
@@ -190,19 +231,26 @@ pub fn scan_tree(root: &Path, ex: &Exclusions) -> std::io::Result<crate::sync::T
             }
             let key = if rel.is_empty() { name } else { format!("{rel}/{name}") };
             let p = item.path();
-            let Ok(ft) = item.file_type() else { continue };
-            if ft.is_dir() {
-                stack.push((p, key));
-            } else if let Ok(m) = std::fs::metadata(&p) {
-                if m.is_dir() {
-                    continue; // don't follow directory links
+            let kind = item.file_type().map(|ft| (ft.is_dir(), ft.is_symlink()));
+            let check = check_entry(kind, || {
+                let m = std::fs::metadata(&p)?;
+                let mtime = m.modified().ok().map(|t| DateTime::<chrono::Utc>::from(t).timestamp());
+                Ok(StatInfo { is_dir: m.is_dir(), size: m.len(), mtime })
+            });
+            match check {
+                EntryCheck::Dir => stack.push((p, key)),
+                EntryCheck::Skip => {}
+                EntryCheck::File(f) => {
+                    tree.insert(key, Node::File(f));
                 }
-                let mtime = m
-                    .modified()
-                    .ok()
-                    .map(|t| DateTime::<chrono::Utc>::from(t).timestamp());
-                tree.insert(key, Node::File(FileState { size: m.len(), mtime, precision: TimePrecision::Seconds }));
+                EntryCheck::Unreadable => bad = Some(std::io::Error::other(format!("can't read {}", p.display()))),
             }
+        }
+        if let Some(e) = bad {
+            if rel.is_empty() {
+                return Err(e);
+            }
+            tree.insert(rel, Node::Unreadable);
         }
     }
     Ok(tree)
@@ -347,6 +395,38 @@ mod copy_tests {
                 assert_eq!(f.precision, crate::sync::TimePrecision::Seconds);
             }
             n => panic!("{n:?}"),
+        }
+    }
+
+    fn info(is_dir: bool) -> StatInfo {
+        StatInfo { is_dir, size: 3, mtime: Some(7) }
+    }
+    fn err() -> std::io::Error {
+        std::io::Error::other("boom")
+    }
+
+    #[test]
+    fn check_entry_file_type_failure_is_unreadable() {
+        assert!(matches!(check_entry(Err(err()), || Ok(info(false))), EntryCheck::Unreadable));
+    }
+
+    #[test]
+    fn check_entry_stat_failure_on_real_file_is_unreadable() {
+        assert!(matches!(check_entry(Ok((false, false)), || Err(err())), EntryCheck::Unreadable));
+    }
+
+    #[test]
+    fn check_entry_dangling_link_is_skipped() {
+        assert!(matches!(check_entry(Ok((false, true)), || Err(err())), EntryCheck::Skip));
+    }
+
+    #[test]
+    fn check_entry_dir_link_is_skipped_and_file_kept() {
+        assert!(matches!(check_entry(Ok((false, true)), || Ok(info(true))), EntryCheck::Skip));
+        assert!(matches!(check_entry(Ok((true, false)), || Err(err())), EntryCheck::Dir));
+        match check_entry(Ok((false, false)), || Ok(info(false))) {
+            EntryCheck::File(f) => assert_eq!((f.size, f.mtime), (3, Some(7))),
+            _ => panic!("expected a file"),
         }
     }
 

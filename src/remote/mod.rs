@@ -190,10 +190,19 @@ pub async fn scan_tree(
     root: &str,
     ex: &Exclusions,
     follow_links: bool,
+    progress: impl FnMut(usize) -> bool,
+) -> Result<crate::sync::Tree> {
+    scan_dyn(&mut **conn, root, ex, follow_links, progress).await
+}
+
+async fn scan_dyn(
+    conn: &mut dyn RemoteFs,
+    root: &str,
+    ex: &Exclusions,
+    follow_links: bool,
     mut progress: impl FnMut(usize) -> bool,
 ) -> Result<crate::sync::Tree> {
     use crate::sync::{FileState, Node, TimePrecision};
-    let precision = conn.mtime_precision();
     let mut tree = crate::sync::Tree::new();
     let mut files = 0usize;
     let mut stack = vec![(root.to_string(), String::new(), 0usize)];
@@ -205,11 +214,18 @@ pub async fn scan_tree(
         let entries = match conn.list(&dir).await {
             Ok(e) => e,
             Err(e) if rel.is_empty() => return Err(e),
-            Err(_) => {
+            Err(e) => {
+                // One folder refusing is Unreadable, but a dead connection fails everything:
+                // probe the root so the session can reconnect and retry instead.
+                if let Err(probe) = conn.list(root).await {
+                    return Err(probe.context(e));
+                }
                 tree.insert(rel, Node::Unreadable);
                 continue;
             }
         };
+        // Asked after the listing: an FTP server without MLSD falls back to LIST during it.
+        let precision = conn.mtime_precision();
         if !rel.is_empty() {
             tree.insert(rel.clone(), Node::Dir);
         }
@@ -269,4 +285,178 @@ pub async fn delete_recursive(conn: &mut Conn, path: &str, is_dir: bool, be: &Ba
         conn.delete_dir(&d).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use std::collections::{HashMap, HashSet};
+
+    use chrono::{Local, TimeZone};
+
+    use super::*;
+    use crate::model::EntryKind;
+    use crate::sync::{FileState, Node, TimePrecision};
+
+    /// A remote with scripted folders. Listing a folder in `failing` is an error; the root fails
+    /// from its `root_fails_from`th listing on; listing `flip_on` makes the precision Minutes.
+    #[derive(Default)]
+    struct Fake {
+        dirs: HashMap<String, Vec<Entry>>,
+        failing: HashSet<String>,
+        root: String,
+        root_lists: usize,
+        root_fails_from: Option<usize>,
+        flip_on: Option<String>,
+        minutes: bool,
+    }
+
+    fn entry(name: &str, kind: EntryKind, h: u32, m: u32) -> Entry {
+        let modified = Local.with_ymd_and_hms(2024, 5, 6, h, m, 0).single();
+        Entry { name: name.into(), kind, size: 5, modified, perms: None, owner: None }
+    }
+    fn file(name: &str) -> Entry {
+        entry(name, EntryKind::File, 12, 30)
+    }
+    fn dir(name: &str) -> Entry {
+        entry(name, EntryKind::Dir, 12, 30)
+    }
+
+    #[async_trait]
+    impl RemoteFs for Fake {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        async fn home(&mut self) -> Result<String> {
+            Ok("/".into())
+        }
+        async fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
+            if path == self.root {
+                self.root_lists += 1;
+                if self.root_fails_from.is_some_and(|n| self.root_lists >= n) {
+                    bail!("root gone");
+                }
+            }
+            if self.flip_on.as_deref() == Some(path) {
+                self.minutes = true;
+            }
+            if self.failing.contains(path) {
+                bail!("permission denied");
+            }
+            self.dirs.get(path).cloned().ok_or_else(|| anyhow::anyhow!("no such folder {path}"))
+        }
+        async fn stat(&mut self, _path: &str) -> Result<Option<Entry>> {
+            Ok(None)
+        }
+        async fn mkdir(&mut self, _path: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_file(&mut self, _path: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_dir(&mut self, _path: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn rename(&mut self, _from: &str, _to: &str, _is_dir: bool) -> Result<()> {
+            Ok(())
+        }
+        async fn download(&mut self, _r: &str, _l: &Path, _o: u64, _c: &TransferCtl) -> Result<()> {
+            Ok(())
+        }
+        async fn upload(&mut self, _l: &Path, _r: &str, _o: u64, _c: &TransferCtl) -> Result<()> {
+            Ok(())
+        }
+        fn mtime_precision(&self) -> TimePrecision {
+            if self.minutes { TimePrecision::Minutes } else { TimePrecision::Seconds }
+        }
+        async fn keepalive(&mut self) -> Result<()> {
+            Ok(())
+        }
+        async fn close(&mut self) {}
+    }
+
+    fn fake(root_entries: Vec<Entry>) -> Fake {
+        let mut f = Fake { root: "/r".into(), ..Default::default() };
+        f.dirs.insert("/r".into(), root_entries);
+        f
+    }
+
+    fn scan(f: &mut Fake, ex: &Exclusions, mut progress: impl FnMut(usize) -> bool) -> Result<crate::sync::Tree> {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(scan_dyn(f, "/r", ex, true, &mut progress))
+    }
+
+    fn prec(t: &crate::sync::Tree, key: &str) -> TimePrecision {
+        match &t[key] {
+            Node::File(FileState { precision, .. }) => *precision,
+            n => panic!("{key}: {n:?}"),
+        }
+    }
+
+    #[test]
+    fn unreadable_subfolder_is_marked_and_siblings_scanned() {
+        let mut f = fake(vec![dir("bad"), dir("good")]);
+        f.dirs.insert("/r/good".into(), vec![file("x.txt")]);
+        f.failing.insert("/r/bad".into());
+        let t = scan(&mut f, &Exclusions::default(), |_| true).unwrap();
+        assert_eq!(t["bad"], Node::Unreadable);
+        assert_eq!(t["good"], Node::Dir);
+        assert!(t.contains_key("good/x.txt"), "{t:?}");
+    }
+
+    #[test]
+    fn root_list_failure_is_an_error() {
+        let mut f = fake(vec![]);
+        f.failing.insert("/r".into());
+        assert!(scan(&mut f, &Exclusions::default(), |_| true).is_err());
+    }
+
+    #[test]
+    fn dead_connection_mid_scan_is_an_error_not_unreadable() {
+        let mut f = fake(vec![dir("a")]);
+        f.failing.insert("/r/a".into());
+        f.root_fails_from = Some(2); // the probe of the root fails too
+        assert!(scan(&mut f, &Exclusions::default(), |_| true).is_err());
+    }
+
+    #[test]
+    fn excluded_folder_is_pruned_with_its_subtree() {
+        // "node_modules" isn't scripted, so listing it would make it Unreadable.
+        let mut f = fake(vec![dir("node_modules"), file("keep.txt"), file("skip.tmp")]);
+        let ex = Exclusions::new(&["node_modules".into(), "*.tmp".into()]);
+        let t = scan(&mut f, &ex, |_| true).unwrap();
+        assert_eq!(t.keys().map(|k| k.as_str()).collect::<Vec<_>>(), vec!["keep.txt"]);
+    }
+
+    #[test]
+    fn minutes_precision_marks_midnight_as_day() {
+        let mut f = fake(vec![entry("mid.txt", EntryKind::File, 0, 0), entry("late.txt", EntryKind::File, 0, 1)]);
+        f.minutes = true;
+        let t = scan(&mut f, &Exclusions::default(), |_| true).unwrap();
+        assert_eq!(prec(&t, "mid.txt"), TimePrecision::Day);
+        assert_eq!(prec(&t, "late.txt"), TimePrecision::Minutes);
+    }
+
+    #[test]
+    fn precision_change_mid_scan_is_picked_up() {
+        let mut f = fake(vec![dir("d"), entry("a.txt", EntryKind::File, 0, 1)]);
+        f.dirs.insert("/r/d".into(), vec![entry("b.txt", EntryKind::File, 0, 0)]);
+        f.flip_on = Some("/r/d".into()); // listing "d" falls back to plain LIST
+        let t = scan(&mut f, &Exclusions::default(), |_| true).unwrap();
+        assert_eq!(prec(&t, "a.txt"), TimePrecision::Seconds);
+        assert_eq!(prec(&t, "d/b.txt"), TimePrecision::Day);
+    }
+
+    #[test]
+    fn progress_counts_up_and_false_cancels() {
+        let mut f = fake(vec![dir("d1"), dir("d2"), file("r.txt")]);
+        f.dirs.insert("/r/d1".into(), vec![file("a")]);
+        f.dirs.insert("/r/d2".into(), vec![file("b")]);
+        let mut seen = Vec::new();
+        let r = scan(&mut f, &Exclusions::default(), |n| {
+            seen.push(n);
+            seen.len() < 2
+        });
+        assert_eq!(seen, vec![1, 2]);
+        assert!(format!("{:#}", r.unwrap_err()).contains("cancelled"));
+    }
 }
