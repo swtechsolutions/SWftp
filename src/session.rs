@@ -40,7 +40,9 @@ pub enum SessionEvent {
     /// A directory's contents changed; refresh it if visible.
     Changed { dir: String },
     Busy(bool),
-    Tree { id: u64, items: Vec<TreeItem> },
+    /// Part of a `Tree` walk, sent as it goes so big folders queue up visibly. A walk
+    /// that is retried after a lost connection sends items it already sent again.
+    Tree { id: u64, items: Vec<TreeItem>, done: bool },
     Found { items: Vec<TreeItem>, done: bool },
     RawReply(String),
     Disconnected(Option<String>),
@@ -123,7 +125,13 @@ async fn run(
                 if !alive {
                     match reconnect(&params, &be, &cx).await {
                         Some(c) => { conn = c; alive = true; }
-                        None => { cx.send(SessionEvent::Busy(false)); continue; }
+                        None => {
+                            if let SessionCmd::Tree { id, .. } = &cmd {
+                                cx.send(SessionEvent::Tree { id: *id, items: Vec::new(), done: true });
+                            }
+                            cx.send(SessionEvent::Busy(false));
+                            continue;
+                        }
                     }
                 }
                 let result = exec(&mut conn, &cmd, &cx).await;
@@ -174,6 +182,11 @@ fn report(cmd: &SessionCmd, e: anyhow::Error, cx: &Ctx) {
     cx.be.log(LogLevel::Error, &cx.label, msg.clone());
     match cmd {
         SessionCmd::List { path } => cx.send(SessionEvent::ListFailed { path: path.clone(), error: msg }),
+        SessionCmd::Tree { id, .. } => {
+            // Finish the request (what was found so far stays queued), then show the error.
+            cx.send(SessionEvent::Tree { id: *id, items: Vec::new(), done: true });
+            cx.send(SessionEvent::Error(format!("Couldn't list every folder to download: {msg}")));
+        }
         _ => cx.send(SessionEvent::Error(msg)),
     }
 }
@@ -262,16 +275,23 @@ async fn exec(conn: &mut Conn, cmd: &SessionCmd, cx: &Ctx) -> Result<()> {
         }
         SessionCmd::Tree { id, roots } => {
             let mut items = Vec::new();
+            let mut last = std::time::Instant::now();
             for (p, is_dir) in roots {
                 let name = crate::model::rname(p).to_string();
                 if *is_dir {
-                    remote::walk(conn, p, &name, &mut items, cx.follow_links).await?;
+                    remote::walk_each(conn, p, &name, &mut items, cx.follow_links, |out| {
+                        if out.len() >= 1000 || (!out.is_empty() && last.elapsed() >= Duration::from_millis(250)) {
+                            cx.send(SessionEvent::Tree { id: *id, items: std::mem::take(out), done: false });
+                            last = std::time::Instant::now();
+                        }
+                    })
+                    .await?;
                 } else {
                     let size = conn.stat(p).await.ok().flatten().map(|e| e.size).unwrap_or(0);
                     items.push(TreeItem { remote: p.clone(), rel: name, size, is_dir: false, modified: None });
                 }
             }
-            cx.send(SessionEvent::Tree { id: *id, items });
+            cx.send(SessionEvent::Tree { id: *id, items, done: true });
         }
         SessionCmd::Find { root, pattern } => {
             let mut stack = vec![root.clone()];

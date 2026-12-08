@@ -32,6 +32,11 @@ enum ConnState {
 struct TreeReq {
     local_dir: PathBuf,
     site: Arc<ConnectParams>,
+    /// Remote paths already queued: a walk retried after a lost connection resends them.
+    seen: HashSet<String>,
+    files: usize,
+    /// The queue's cancel epoch when the request was made; "Cancel all" changes it.
+    epoch: u64,
 }
 
 pub struct Tab {
@@ -550,6 +555,7 @@ impl SwApp {
     fn disconnect(&mut self, idx: usize) {
         if let Some(tab) = self.tabs.get_mut(idx) {
             tab.session = None; // Drop sends Disconnect
+            tab.trees.clear(); // folder scans in progress end with the session
             tab.state = ConnState::Disconnected;
             tab.remote.clear();
             tab.busy = false;
@@ -699,7 +705,7 @@ impl SwApp {
         if !roots.is_empty() {
             let id = self.next_tree;
             self.next_tree += 1;
-            tab.trees.insert(id, TreeReq { local_dir, site: site.clone() });
+            tab.trees.insert(id, TreeReq { local_dir, site: site.clone(), seen: HashSet::new(), files: 0, epoch: self.queue.cancel_epoch });
             if let Some(s) = &tab.session {
                 s.send(SessionCmd::Tree { id, roots });
             }
@@ -927,10 +933,19 @@ impl SwApp {
                 }
             }
             SessionEvent::Busy(b) => self.tabs[idx].busy = b,
-            SessionEvent::Tree { id, items } => {
-                let Some(req) = self.tabs[idx].trees.remove(&id) else { return };
-                let mut files = 0;
+            SessionEvent::Tree { id, items, done } => {
+                let Some(req) = self.tabs[idx].trees.get_mut(&id) else { return };
+                if req.epoch != self.queue.cancel_epoch {
+                    // "Cancel all" was pressed while scanning: drop the rest of the folder.
+                    if done {
+                        self.tabs[idx].trees.remove(&id);
+                    }
+                    return;
+                }
                 for it in items {
+                    if !req.seen.insert(it.remote.clone()) {
+                        continue;
+                    }
                     let mut local = req.local_dir.clone();
                     for part in it.rel.split('/').filter(|p| !p.is_empty()) {
                         local.push(part);
@@ -946,9 +961,16 @@ impl SwApp {
                         forced: None,
                         remote_mtime: it.modified,
                     });
-                    files += usize::from(!it.is_dir);
+                    req.files += usize::from(!it.is_dir);
                 }
-                self.notify(format!("Queued {files} download(s)"), false);
+                let files = req.files;
+                if done {
+                    self.tabs[idx].trees.remove(&id);
+                    self.notify(format!("Queued {files} download(s)"), false);
+                } else if !self.notice.as_ref().is_some_and(|(_, err, at)| *err && at.elapsed() < std::time::Duration::from_secs(4)) {
+                    // Keep a recent error readable rather than replacing it with progress.
+                    self.notify(format!("Collecting directory contents... {files} file(s) queued so far"), false);
+                }
             }
             SessionEvent::Found { items, done } => {
                 if let Some(s) = &mut self.search
@@ -966,6 +988,7 @@ impl SwApp {
                 let was_connecting = tab.state == ConnState::Connecting;
                 tab.state = ConnState::Disconnected;
                 tab.session = None;
+                tab.trees.clear();
                 tab.busy = false;
                 tab.remote.loading = false;
                 if let Some(e) = err {
@@ -2758,6 +2781,7 @@ impl eframe::App for SwApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
         self.check_queue_passwords();
+        self.queue.scanning = self.tabs.iter().any(|t| !t.trees.is_empty());
         self.queue.pump(&self.be, &self.settings);
         self.autosave_queue(ctx);
         // keep repainting while things are moving

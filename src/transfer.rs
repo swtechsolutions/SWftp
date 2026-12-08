@@ -247,6 +247,11 @@ pub struct TransferQueue {
     tx: std_mpsc::Sender<Finished>,
     rx: std_mpsc::Receiver<Finished>,
     pub pool: Arc<Pool>,
+    /// Set while a folder download is still being scanned: more items are coming, so an
+    /// empty queue is not the end of the batch.
+    pub scanning: bool,
+    /// Bumped by [`TransferQueue::cancel_all`] so folder scans in progress stop adding items.
+    pub cancel_epoch: u64,
     /// "apply to all" overwrite choices for [download, upload] in the current batch
     overwrite_all: Arc<Mutex<[Option<OverwriteAction>; 2]>>,
     /// serialises overwrite prompts so only one dialog is shown at a time
@@ -266,6 +271,8 @@ impl Default for TransferQueue {
             tx,
             rx,
             pool: Arc::new(Pool::default()),
+            scanning: false,
+            cancel_epoch: 0,
             overwrite_all: Arc::new(Mutex::new([None, None])),
             prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
             total_bytes_done: 0,
@@ -420,6 +427,7 @@ impl TransferQueue {
     }
 
     pub fn cancel_all(&mut self) {
+        self.cancel_epoch += 1;
         let ids: Vec<u64> = self.active.iter().map(|t| t.id).collect();
         for id in ids {
             self.cancel(id);
@@ -463,7 +471,7 @@ impl TransferQueue {
 
     /// Start queued transfers up to the configured concurrency.
     pub fn pump(&mut self, be: &Backend, settings: &Settings) {
-        if self.active.is_empty() {
+        if self.active.is_empty() && !self.scanning {
             *self.overwrite_all.lock() = [None, None];
             // Forget which remote directories exist: they may be deleted before the next batch.
             self.pool.made_dirs.lock().clear();
