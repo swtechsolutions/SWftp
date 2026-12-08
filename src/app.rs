@@ -2402,6 +2402,10 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                 if let Some(only) = global_change_outcome(choice, &selected) {
                     self.sites.apply_exclusion_change(only.as_ref(), &added, &removed);
                     let _ = self.sites.save();
+                    // An open Site Manager would otherwise save its stale copy back over this.
+                    if let Some(sm) = &mut self.site_manager {
+                        sm.sync_exclusions(&self.sites, &added, &removed);
+                    }
                 }
             }
             Dialog::ExclusionChange { old, .. } => {

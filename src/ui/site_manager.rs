@@ -86,12 +86,30 @@ impl SiteManager {
             self.password_loaded_for = Some(id);
         }
         self.exclusions_text = match &self.draft {
-            Some(d) => d.exclusions.as_deref().unwrap_or(&self.global_exclusions).join("
-"),
+            Some(d) => d.exclusions.as_deref().unwrap_or(&self.global_exclusions).join("\n"),
             None => String::new(),
         };
         self.dirty = false;
         self.confirm_delete = false;
+    }
+
+    /// A global exclusion change (`added`, `removed`) was just applied to `store`. Bring the
+    /// open editor up to date so a later save doesn't write the old list back: a clean draft
+    /// is reloaded; unsaved edits get the same change applied and stay unsaved.
+    pub fn sync_exclusions(&mut self, store: &SiteStore, added: &[String], removed: &[String]) {
+        let Some(id) = self.selected else { return };
+        if !self.dirty {
+            let (password, loaded) = (self.password.clone(), self.password_loaded_for);
+            self.select(store, id);
+            (self.password, self.password_loaded_for) = (password, loaded);
+            return;
+        }
+        if let Some(d) = &mut self.draft
+            && let Some(list) = &mut d.exclusions
+        {
+            crate::exclude::apply_diff(list, added, removed);
+            self.exclusions_text = list.join("\n");
+        }
     }
 
     fn save_draft(&mut self, store: &mut SiteStore) {
@@ -573,5 +591,51 @@ impl SiteManager {
             self.dirty = true;
             self.status = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn store_with(ex: Vec<String>) -> (SiteStore, Uuid) {
+        let mut store = SiteStore::default();
+        let site = Site { exclusions: Some(ex), ..Site::default() };
+        let id = site.id;
+        store.sites.push(site);
+        (store, id)
+    }
+
+    #[test]
+    fn editor_text_is_one_pattern_per_line() {
+        let (store, id) = store_with(s(&["a", "b"]));
+        let sm = SiteManager::new(&store, Some(id), &[]);
+        assert_eq!(sm.exclusions_text, "a\nb");
+    }
+
+    #[test]
+    fn open_editor_picks_up_global_change() {
+        let (mut store, id) = store_with(s(&["g", "a"]));
+        let mut sm = SiteManager::new(&store, Some(id), &[]);
+        store.apply_exclusion_change(None, &s(&["*.bak"]), &s(&["g"]));
+        sm.sync_exclusions(&store, &s(&["*.bak"]), &s(&["g"]));
+        assert_eq!(sm.draft.as_ref().unwrap().exclusions, Some(s(&["a", "*.bak"])));
+        assert_eq!(sm.exclusions_text, "a\n*.bak");
+    }
+
+    #[test]
+    fn open_editor_with_unsaved_edits_keeps_them() {
+        let (mut store, id) = store_with(s(&["g"]));
+        let mut sm = SiteManager::new(&store, Some(id), &[]);
+        sm.draft.as_mut().unwrap().exclusions = Some(s(&["g", "mine"]));
+        sm.dirty = true;
+        store.apply_exclusion_change(None, &s(&["*.bak"]), &s(&["g"]));
+        sm.sync_exclusions(&store, &s(&["*.bak"]), &s(&["g"]));
+        assert_eq!(sm.draft.as_ref().unwrap().exclusions, Some(s(&["mine", "*.bak"])));
+        assert!(sm.dirty, "unsaved edits stay unsaved");
     }
 }

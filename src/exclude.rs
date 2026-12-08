@@ -13,22 +13,21 @@ pub const DEFAULT_GLOBAL: [&str; 3] = ["Thumbs.db", "desktop.ini", ".DS_Store"];
 /// A compiled exclusion list.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Exclusions {
+    /// Normalized patterns, lowercased once here so matching doesn't on every call.
     patterns: Vec<String>,
 }
 
 impl Exclusions {
     pub fn new(patterns: &[String]) -> Self {
-        Self { patterns: normalize(patterns) }
+        Self { patterns: normalize(patterns).iter().map(|p| p.to_lowercase()).collect() }
     }
 
     pub fn is_excluded(&self, name: &str) -> bool {
-        self.patterns.iter().any(|p| {
-            if p.contains('*') || p.contains('?') {
-                wildcard_match(p, name)
-            } else {
-                p.eq_ignore_ascii_case(name) || p.to_lowercase() == name.to_lowercase()
-            }
-        })
+        if self.patterns.is_empty() {
+            return false;
+        }
+        let name = name.to_lowercase();
+        self.patterns.iter().any(|p| if p.contains('*') || p.contains('?') { wildcard_match(p, &name) } else { *p == name })
     }
 
     pub fn is_empty(&self) -> bool {

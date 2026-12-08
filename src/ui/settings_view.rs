@@ -164,8 +164,7 @@ fn exclusions_section(ui: &mut egui::Ui, s: &mut Settings) {
     let id = egui::Id::new("settings-exclusions-text");
     let mut text: String = ui.ctx().data(|d| d.get_temp(id)).unwrap_or_default();
     if crate::exclude::parse_lines(&text) != s.exclusions {
-        text = s.exclusions.join("
-");
+        text = s.exclusions.join("\n");
     }
     let r = ui.add(egui::TextEdit::multiline(&mut text).desired_rows(6).desired_width(f32::INFINITY).code_editor()).edit_menu();
     if r.changed() {

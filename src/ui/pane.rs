@@ -106,6 +106,8 @@ pub struct Pane {
     /// Names to leave out of folder transfers; hidden here unless `show_excluded`.
     exclusions: Exclusions,
     show_excluded: bool,
+    /// Excluded items in the listing that would otherwise be shown (counted with the view).
+    excluded: usize,
 }
 
 impl Pane {
@@ -132,6 +134,7 @@ impl Pane {
             tree: DirTree::new(side),
             exclusions: Exclusions::default(),
             show_excluded: false,
+            excluded: 0,
         }
     }
 
@@ -145,9 +148,11 @@ impl Pane {
         }
     }
 
-    /// How many items in the current listing match the exclusions.
+    /// How many items in the current listing match the exclusions and would be shown
+    /// otherwise (a remote dot file hidden by the hidden-files setting doesn't count).
+    /// Worked out when the view is rebuilt, not on every frame.
     pub fn excluded_count(&self) -> usize {
-        self.entries.iter().filter(|e| self.exclusions.is_excluded(&e.name)).count()
+        self.excluded
     }
 
     /// Replace the listing. `keep_selection` keeps selected names that still exist.
@@ -214,14 +219,22 @@ impl Pane {
             return;
         }
         let hide_dot = self.side == Side::Remote && !self.show_hidden;
+        let mut excluded = 0;
         let mut idx: Vec<usize> = (0..self.entries.len())
             .filter(|&i| {
                 let e = &self.entries[i];
-                (!hide_dot || !e.name.starts_with('.'))
-                    && (e.is_dir() || filter_match(&self.filter, &e.name))
-                    && (self.show_excluded || !self.exclusions.is_excluded(&e.name))
+                let listed = (!hide_dot || !e.name.starts_with('.')) && (e.is_dir() || filter_match(&self.filter, &e.name));
+                let ex = listed && self.exclusions.is_excluded(&e.name);
+                excluded += usize::from(ex);
+                listed && (self.show_excluded || !ex)
             })
             .collect();
+        self.excluded = excluded;
+        // Nothing hidden stays selected: actions must never reach items the user can't see.
+        if !self.selected.is_empty() {
+            let visible: HashSet<&str> = idx.iter().map(|&i| self.entries[i].name.as_str()).collect();
+            self.selected.retain(|n| visible.contains(n.as_str()));
+        }
         let entries = &self.entries;
         let sort = self.sort;
         idx.sort_by(|&a, &b| {
@@ -837,6 +850,29 @@ mod tests {
         p.set_exclusions(Exclusions::new(&["node_modules".into(), "thumbs.db".into()]), true);
         assert_eq!(visible(&mut p).len(), 3);
         assert!(!p.total_summary().contains("excluded"), "{}", p.total_summary());
+    }
+
+    #[test]
+    fn count_ignores_items_hidden_anyway() {
+        // Remote dot files are hidden by the hidden-files setting: they can't be "shown".
+        let mut p = Pane::new(Side::Remote, "/".into(), false);
+        let mk = |name: &str| Entry { name: name.into(), kind: EntryKind::File, size: 1, modified: None, perms: None, owner: None };
+        p.set_entries("/".into(), vec![mk(".DS_Store"), mk("a.txt"), mk("Thumbs.db")], false);
+        p.set_exclusions(Exclusions::new(&[".DS_Store".into(), "Thumbs.db".into()]), false);
+        p.ensure_view(true);
+        assert_eq!(p.excluded_count(), 1);
+    }
+
+    #[test]
+    fn hiding_excluded_deselects_them() {
+        let mut p = excl_pane();
+        p.set_exclusions(Exclusions::new(&["thumbs.db".into()]), true);
+        p.ensure_view(true);
+        p.selected.insert("Thumbs.db".into());
+        p.selected.insert("a.txt".into());
+        p.set_exclusions(Exclusions::new(&["thumbs.db".into()]), false);
+        p.ensure_view(true);
+        assert_eq!(p.selected, ["a.txt".to_string()].into_iter().collect());
     }
 
     #[test]
