@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use swftp::backend::{Backend, OverwriteReply, Prompt};
 use swftp::config::{OverwriteAction, Settings, Site, TrustDecision};
+use swftp::exclude::Exclusions;
 use swftp::local;
 use swftp::model::{LogonType, Protocol, rjoin};
 use swftp::remote::{self, ConnectParams};
@@ -91,7 +92,7 @@ fn queue_upload_download_tree() {
 
     // ---- upload the whole directory the same way the UI does
     let mut q = TransferQueue::default();
-    for item in local::walk(&src, false) {
+    for item in local::walk(&src, false, &Exclusions::default()) {
         q.add(NewTransfer {
             dir: Direction::Upload,
             kind: if item.is_dir { Kind::Mkdir } else { Kind::File },
@@ -121,7 +122,7 @@ fn queue_upload_download_tree() {
         // Streaming walk: each callback sees only what's new, and returning false stops it.
         let mut streamed = Vec::new();
         let mut buf = Vec::new();
-        remote::walk_each(&mut c, &rjoin(&remote_base, "tree"), "tree", &mut buf, true, |out| {
+        remote::walk_each(&mut c, &rjoin(&remote_base, "tree"), "tree", &mut buf, true, &Exclusions::default(), |out| {
             streamed.append(out);
             true
         })
@@ -130,7 +131,7 @@ fn queue_upload_download_tree() {
         assert_eq!(streamed.len() + buf.len(), items.len(), "streamed walk finds the same items");
         let mut calls = 0;
         let mut first = Vec::new();
-        remote::walk_each(&mut c, &rjoin(&remote_base, "tree"), "tree", &mut first, true, |_| {
+        remote::walk_each(&mut c, &rjoin(&remote_base, "tree"), "tree", &mut first, true, &Exclusions::default(), |_| {
             calls += 1;
             false
         })
@@ -138,6 +139,14 @@ fn queue_upload_download_tree() {
         .unwrap();
         assert_eq!(calls, 1, "walk stops when told to");
         assert!(first.len() < items.len(), "a stopped walk lists only the first folder");
+
+        // Exclusions prune folders and files while walking.
+        let mut kept = Vec::new();
+        let ex = Exclusions::new(&["b".into(), "*.bin".into()]);
+        remote::walk_each(&mut c, &rjoin(&remote_base, "tree"), "tree", &mut kept, true, &ex, |_| true).await.unwrap();
+        let rels: Vec<&str> = kept.iter().map(|i| i.rel.as_str()).collect();
+        assert!(rels.iter().all(|r| !r.contains("/b") && !r.ends_with(".bin")), "{rels:?}");
+        assert!(rels.contains(&"tree/top.txt") && rels.contains(&"tree/a") && rels.contains(&"tree/empty-dir"), "{rels:?}");
         for it in items {
             let mut l = back.clone();
             for part in it.rel.split('/') {
@@ -167,7 +176,7 @@ fn queue_upload_download_tree() {
 
     // ---- upload again with the default "Ask" policy: one prompt, "Skip + apply to all"
     let before_done = q.finished.len();
-    for item in local::walk(&src, false).into_iter().filter(|i| !i.is_dir) {
+    for item in local::walk(&src, false, &Exclusions::default()).into_iter().filter(|i| !i.is_dir) {
         q.add(NewTransfer {
             dir: Direction::Upload,
             kind: Kind::File,
@@ -189,7 +198,7 @@ fn queue_upload_download_tree() {
     // ---- forced "overwrite if size differs": modify one file, only it is transferred
     std::fs::write(src.join("a/one.bin"), b"changed").unwrap();
     let before_done = q.finished.len();
-    for item in local::walk(&src, false).into_iter().filter(|i| !i.is_dir) {
+    for item in local::walk(&src, false, &Exclusions::default()).into_iter().filter(|i| !i.is_dir) {
         q.add(NewTransfer {
             dir: Direction::Upload,
             kind: Kind::File,

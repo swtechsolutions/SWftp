@@ -26,7 +26,14 @@ pub struct SiteManager {
     tab: u8,
     status: Option<String>,
     confirm_delete: bool,
+    /// The global exclusion list: seeds new sites and shows for a site without its own list.
+    global_exclusions: Vec<String>,
+    /// The Exclusions page's text, one pattern per line (kept as typed; parsed into the draft).
+    exclusions_text: String,
 }
+
+/// Explains the exclusion editors (here and in Settings).
+pub const EXCLUSIONS_HELP: &str = "One name per line. * and ? are wildcards. A matching folder is skipped with everything in it. Files you select yourself always transfer.";
 
 const S3_PRESETS: &[(&str, &str, &str, bool)] = &[
     ("Amazon S3", "", "us-east-1", false),
@@ -39,12 +46,13 @@ const S3_PRESETS: &[(&str, &str, &str, bool)] = &[
 ];
 
 impl SiteManager {
-    /// Switch the editor tab (0 = General, 1 = Advanced, 2 = Transfer settings, 3 = Bookmarks).
+    /// Switch the editor tab (0 = General, 1 = Advanced, 2 = Transfer settings, 3 = Bookmarks,
+    /// 4 = Exclusions).
     pub fn set_tab(&mut self, tab: u8) {
         self.tab = tab;
     }
 
-    pub fn new(store: &SiteStore, select: Option<Uuid>) -> Self {
+    pub fn new(store: &SiteStore, select: Option<Uuid>, global_exclusions: &[String]) -> Self {
         let selected = select.filter(|id| store.get(*id).is_some()).or_else(|| store.sites.first().map(|s| s.id));
         let mut me = Self {
             selected: None,
@@ -57,6 +65,8 @@ impl SiteManager {
             tab: 0,
             status: None,
             confirm_delete: false,
+            global_exclusions: global_exclusions.to_vec(),
+            exclusions_text: String::new(),
         };
         if let Some(id) = selected {
             me.select(store, id);
@@ -75,8 +85,31 @@ impl SiteManager {
             self.password = d.load_password().unwrap_or_default();
             self.password_loaded_for = Some(id);
         }
+        self.exclusions_text = match &self.draft {
+            Some(d) => d.exclusions.as_deref().unwrap_or(&self.global_exclusions).join("\n"),
+            None => String::new(),
+        };
         self.dirty = false;
         self.confirm_delete = false;
+    }
+
+    /// A global exclusion change (`added`, `removed`) was just applied to `store`. Bring the
+    /// open editor up to date so a later save doesn't write the old list back: a clean draft
+    /// is reloaded; unsaved edits get the same change applied and stay unsaved.
+    pub fn sync_exclusions(&mut self, store: &SiteStore, added: &[String], removed: &[String]) {
+        let Some(id) = self.selected else { return };
+        if !self.dirty {
+            let (password, loaded) = (self.password.clone(), self.password_loaded_for);
+            self.select(store, id);
+            (self.password, self.password_loaded_for) = (password, loaded);
+            return;
+        }
+        if let Some(d) = &mut self.draft
+            && let Some(list) = &mut d.exclusions
+        {
+            crate::exclude::apply_diff(list, added, removed);
+            self.exclusions_text = list.join("\n");
+        }
     }
 
     fn save_draft(&mut self, store: &mut SiteStore) {
@@ -101,7 +134,10 @@ impl SiteManager {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, store: &mut SiteStore) -> SiteManagerAction {
+    pub fn show(&mut self, ctx: &egui::Context, store: &mut SiteStore, global_exclusions: &[String]) -> SiteManagerAction {
+        if self.global_exclusions != global_exclusions {
+            self.global_exclusions = global_exclusions.to_vec();
+        }
         let mut action = SiteManagerAction::None;
         let mut open = true;
         let mut dbl_connect = false;
@@ -182,7 +218,7 @@ impl SiteManager {
                     self.save_draft(store);
                 }
                 let folder = self.draft.as_ref().map(|d| d.folder.clone()).unwrap_or_default();
-                let s = Site { folder, ..Site::default() };
+                let s = Site { folder, exclusions: Some(self.global_exclusions.clone()), ..Site::default() };
                 store.sites.push(s.clone());
                 let _ = store.save();
                 self.select(store, s.id);
@@ -318,7 +354,7 @@ impl SiteManager {
         let before = d.clone();
         let pw_before = self.password.clone();
         ui.horizontal(|ui| {
-            for (i, label) in ["General", "Advanced", "Transfer", "Bookmarks"].iter().enumerate() {
+            for (i, label) in ["General", "Advanced", "Transfer", "Bookmarks", "Exclusions"].iter().enumerate() {
                 ui.selectable_value(&mut self.tab, i as u8, *label);
             }
         });
@@ -512,6 +548,15 @@ impl SiteManager {
                     ui.end_row();
                 });
             }
+            4 => {
+                ui.weak(EXCLUSIONS_HELP);
+                ui.weak("New sites start with the global list (Settings > Transfers); this site's list is its own.");
+                ui.add_space(6.0);
+                let r = ui.add(egui::TextEdit::multiline(&mut self.exclusions_text).desired_rows(12).desired_width(f32::INFINITY).code_editor()).edit_menu();
+                if r.changed() {
+                    d.exclusions = Some(crate::exclude::parse_lines(&self.exclusions_text));
+                }
+            }
             _ => {
                 ui.weak("Bookmarks open a local and/or remote directory pair. Add them with Bookmarks > Add bookmark while connected.");
                 ui.add_space(6.0);
@@ -546,5 +591,51 @@ impl SiteManager {
             self.dirty = true;
             self.status = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn store_with(ex: Vec<String>) -> (SiteStore, Uuid) {
+        let mut store = SiteStore::default();
+        let site = Site { exclusions: Some(ex), ..Site::default() };
+        let id = site.id;
+        store.sites.push(site);
+        (store, id)
+    }
+
+    #[test]
+    fn editor_text_is_one_pattern_per_line() {
+        let (store, id) = store_with(s(&["a", "b"]));
+        let sm = SiteManager::new(&store, Some(id), &[]);
+        assert_eq!(sm.exclusions_text, "a\nb");
+    }
+
+    #[test]
+    fn open_editor_picks_up_global_change() {
+        let (mut store, id) = store_with(s(&["g", "a"]));
+        let mut sm = SiteManager::new(&store, Some(id), &[]);
+        store.apply_exclusion_change(None, &s(&["*.bak"]), &s(&["g"]));
+        sm.sync_exclusions(&store, &s(&["*.bak"]), &s(&["g"]));
+        assert_eq!(sm.draft.as_ref().unwrap().exclusions, Some(s(&["a", "*.bak"])));
+        assert_eq!(sm.exclusions_text, "a\n*.bak");
+    }
+
+    #[test]
+    fn open_editor_with_unsaved_edits_keeps_them() {
+        let (mut store, id) = store_with(s(&["g"]));
+        let mut sm = SiteManager::new(&store, Some(id), &[]);
+        sm.draft.as_mut().unwrap().exclusions = Some(s(&["g", "mine"]));
+        sm.dirty = true;
+        store.apply_exclusion_change(None, &s(&["*.bak"]), &s(&["g"]));
+        sm.sync_exclusions(&store, &s(&["*.bak"]), &s(&["g"]));
+        assert_eq!(sm.draft.as_ref().unwrap().exclusions, Some(s(&["mine", "*.bak"])));
+        assert!(sm.dirty, "unsaved edits stay unsaved");
     }
 }

@@ -148,6 +148,9 @@ pub struct Site {
     pub bypass_proxy: bool,
     /// FTP file name encoding (an `encoding_rs` label such as "windows-1252"); "" = UTF-8.
     pub charset: String,
+    /// This site's own exclusion list. `None` = never set (uses the global list until it is
+    /// adopted as the site's copy); `Some(vec![])` = deliberately empty.
+    pub exclusions: Option<Vec<String>>,
 }
 
 impl Default for Site {
@@ -179,11 +182,17 @@ impl Default for Site {
             color: None,
             bypass_proxy: false,
             charset: String::new(),
+            exclusions: None,
         }
     }
 }
 
 impl Site {
+    /// The exclusions that apply to this site: its own list, or `global` if it has none yet.
+    pub fn exclusions_or(&self, global: &[String]) -> crate::exclude::Exclusions {
+        crate::exclude::Exclusions::new(self.exclusions.as_deref().unwrap_or(global))
+    }
+
     pub fn effective_port(&self) -> u16 {
         if self.port == 0 {
             self.protocol.default_port(self.encryption)
@@ -270,6 +279,25 @@ impl SiteStore {
     }
     pub fn get(&self, id: Uuid) -> Option<&Site> {
         self.sites.iter().find(|s| s.id == id)
+    }
+
+    /// Give every site without its own exclusion list a copy of `global` (sites saved by an
+    /// older version, or imported). Returns whether anything changed.
+    pub fn adopt_global_exclusions(&mut self, global: &[String]) -> bool {
+        let mut changed = false;
+        for s in self.sites.iter_mut().filter(|s| s.exclusions.is_none()) {
+            s.exclusions = Some(global.to_vec());
+            changed = true;
+        }
+        changed
+    }
+
+    /// Apply a change to the global list (`added`, `removed`) to the sites in `only`, or to
+    /// every site for `None`. Each site keeps its own extra patterns.
+    pub fn apply_exclusion_change(&mut self, only: Option<&HashSet<Uuid>>, added: &[String], removed: &[String]) {
+        for s in self.sites.iter_mut().filter(|s| only.is_none_or(|o| o.contains(&s.id))) {
+            crate::exclude::apply_diff(s.exclusions.get_or_insert_with(Vec::new), added, removed);
+        }
     }
     pub fn all_folders(&self) -> Vec<String> {
         let mut set: Vec<String> = self.folders.clone();
@@ -488,6 +516,10 @@ pub struct Settings {
     pub show_tree: bool,
     pub external_editor: String,
     pub follow_symlinks: bool,
+    /// Global exclusion list: the template every new site starts from (see `crate::exclude`).
+    pub exclusions: Vec<String>,
+    /// Show excluded files in the lists (dimmed) instead of hiding them.
+    pub show_excluded: bool,
     pub remember_quickconnect_password: bool,
     // FTP transfer type
     pub transfer_type: TransferType,
@@ -535,6 +567,8 @@ impl Default for Settings {
             show_tree: true,
             external_editor: String::new(),
             follow_symlinks: true,
+            exclusions: crate::exclude::DEFAULT_GLOBAL.iter().map(|p| p.to_string()).collect(),
+            show_excluded: false,
             remember_quickconnect_password: false,
             transfer_type: TransferType::Auto,
             ascii_extensions: DEFAULT_ASCII_EXTENSIONS.into(),
@@ -885,6 +919,67 @@ pub fn import_filezilla(path: &Path) -> Result<Vec<Site>> {
 
 #[cfg(test)]
 mod tests {
+    use super::{Settings, Site, SiteStore};
+    use std::collections::HashSet;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn settings_without_exclusions_get_defaults() {
+        let st: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(st.exclusions, s(&["Thumbs.db", "desktop.ini", ".DS_Store"]));
+        assert!(!st.show_excluded);
+    }
+
+    #[test]
+    fn old_site_json_has_no_exclusions() {
+        let site: Site = serde_json::from_str(r#"{"name":"old","host":"example.com"}"#).unwrap();
+        assert_eq!(site.exclusions, None);
+    }
+
+    #[test]
+    fn adopt_fills_only_missing() {
+        let mut store = SiteStore::default();
+        for ex in [None, Some(vec![]), Some(s(&["a"]))] {
+            store.sites.push(Site { exclusions: ex, ..Site::default() });
+        }
+        assert!(store.adopt_global_exclusions(&s(&["g"])));
+        let got: Vec<_> = store.sites.iter().map(|x| x.exclusions.clone()).collect();
+        assert_eq!(got, vec![Some(s(&["g"])), Some(vec![]), Some(s(&["a"]))]);
+        assert!(!store.adopt_global_exclusions(&s(&["g"])));
+    }
+
+    #[test]
+    fn apply_change_to_selected_only() {
+        let mut store = SiteStore::default();
+        store.sites.push(Site { exclusions: Some(s(&["g", "a"])), ..Site::default() });
+        store.sites.push(Site { exclusions: Some(s(&["g", "b"])), ..Site::default() });
+        let only: HashSet<_> = [store.sites[0].id].into_iter().collect();
+        store.apply_exclusion_change(Some(&only), &s(&["*.bak"]), &s(&["g"]));
+        assert_eq!(store.sites[0].exclusions, Some(s(&["a", "*.bak"])));
+        assert_eq!(store.sites[1].exclusions, Some(s(&["g", "b"])));
+        store.apply_exclusion_change(None, &s(&["x"]), &[]);
+        assert_eq!(store.sites[1].exclusions, Some(s(&["g", "b", "x"])));
+    }
+
+    #[test]
+    fn new_sites_only_leaves_empty_list_empty() {
+        let mut store = SiteStore::default();
+        store.sites.push(Site { exclusions: Some(vec![]), ..Site::default() });
+        store.apply_exclusion_change(Some(&HashSet::new()), &s(&["*.bak"]), &[]);
+        assert_eq!(store.sites[0].exclusions, Some(vec![]));
+    }
+
+    #[test]
+    fn site_exclusions_fall_back_to_global() {
+        let global = s(&["*.tmp"]);
+        assert!(Site::default().exclusions_or(&global).is_excluded("a.tmp"));
+        let own = Site { exclusions: Some(vec![]), ..Site::default() };
+        assert!(!own.exclusions_or(&global).is_excluded("a.tmp"));
+    }
+
     #[test]
     fn renderer_reads_leniently() {
         use super::{Renderer, Settings};
