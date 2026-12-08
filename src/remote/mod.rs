@@ -44,6 +44,12 @@ pub trait RemoteFs: Send {
     /// Initial / home directory after login.
     async fn home(&mut self) -> Result<String>;
     async fn list(&mut self, path: &str) -> Result<Vec<Entry>>;
+    /// A listing for a sync scan, which must see every entry (hidden ones too). The flag is
+    /// false when the listing may be missing entries (a line that couldn't be parsed): the
+    /// scan then treats the folder as unreadable, never as holding fewer files.
+    async fn list_for_sync(&mut self, path: &str) -> Result<(Vec<Entry>, bool)> {
+        Ok((self.list(path).await?, true))
+    }
     /// Returns `None` if the path does not exist.
     async fn stat(&mut self, path: &str) -> Result<Option<Entry>>;
     async fn mkdir(&mut self, path: &str) -> Result<()>;
@@ -202,7 +208,7 @@ async fn scan_dyn(
     follow_links: bool,
     mut progress: impl FnMut(usize) -> bool,
 ) -> Result<crate::sync::Tree> {
-    use crate::sync::{FileState, Node, TimePrecision};
+    use crate::sync::{FileState, Node};
     let mut tree = crate::sync::Tree::new();
     let mut files = 0usize;
     let mut stack = vec![(root.to_string(), String::new(), 0usize)];
@@ -211,8 +217,16 @@ async fn scan_dyn(
             tree.insert(rel, Node::Unreadable); // symlink loop guard
             continue;
         }
-        let entries = match conn.list(&dir).await {
-            Ok(e) => e,
+        let entries = match conn.list_for_sync(&dir).await {
+            Ok((e, true)) => e,
+            Ok((_, false)) if rel.is_empty() => {
+                bail!("The listing of {dir} had lines that couldn't be read, so it can't be synced safely")
+            }
+            Ok((_, false)) => {
+                // Entries may be missing: nothing here may look deleted.
+                tree.insert(rel, Node::Unreadable);
+                continue;
+            }
             Err(e) if rel.is_empty() => return Err(e),
             Err(e) => {
                 // One folder refusing is Unreadable, but a dead connection fails everything:
@@ -236,15 +250,14 @@ async fn scan_dyn(
             let key = if rel.is_empty() { e.name.clone() } else { format!("{rel}/{}", e.name) };
             if e.is_dir() {
                 if e.is_link() && !follow_links {
+                    // Not followed, but not absent either: nothing under it may be deleted on
+                    // the other side.
+                    tree.insert(key, Node::Unreadable);
                     continue;
                 }
                 stack.push((rjoin(&dir, &e.name), key, depth + 1));
             } else {
-                use chrono::Timelike;
-                let precision = match &e.modified {
-                    Some(t) if precision == TimePrecision::Minutes && t.num_seconds_from_midnight() == 0 => TimePrecision::Day,
-                    _ => precision,
-                };
+                let precision = listed_precision(e.modified.as_ref(), precision);
                 let mtime = e.modified.map(|t| t.timestamp());
                 tree.insert(key, Node::File(FileState { size: e.size, mtime, precision }));
                 files += 1;
@@ -255,6 +268,16 @@ async fn scan_dyn(
         }
     }
     Ok(tree)
+}
+
+/// The precision of one listed time on a connection with `precision`. A LIST entry showing
+/// only a date (older files) is UTC midnight, as suppaftp parses LIST times as UTC civil time.
+pub fn listed_precision(modified: Option<&chrono::DateTime<chrono::Local>>, precision: crate::sync::TimePrecision) -> crate::sync::TimePrecision {
+    use crate::sync::TimePrecision;
+    match modified {
+        Some(t) if precision == TimePrecision::Minutes && t.naive_utc().time() == chrono::NaiveTime::MIN => TimePrecision::Day,
+        _ => precision,
+    }
 }
 
 /// Recursively delete a remote path.
@@ -291,7 +314,7 @@ pub async fn delete_recursive(conn: &mut Conn, path: &str, is_dir: bool, be: &Ba
 mod scan_tests {
     use std::collections::{HashMap, HashSet};
 
-    use chrono::{Local, TimeZone};
+    use chrono::{Local, TimeZone, Utc};
 
     use super::*;
     use crate::model::EntryKind;
@@ -308,10 +331,13 @@ mod scan_tests {
         root_fails_from: Option<usize>,
         flip_on: Option<String>,
         minutes: bool,
+        /// Folders whose sync listing had a line that couldn't be parsed.
+        incomplete: HashSet<String>,
     }
 
+    /// `h:m` is UTC civil time, as suppaftp parses LIST times.
     fn entry(name: &str, kind: EntryKind, h: u32, m: u32) -> Entry {
-        let modified = Local.with_ymd_and_hms(2024, 5, 6, h, m, 0).single();
+        let modified = Some(Utc.with_ymd_and_hms(2024, 5, 6, h, m, 0).unwrap().with_timezone(&Local));
         Entry { name: name.into(), kind, size: 5, modified, perms: None, owner: None }
     }
     fn file(name: &str) -> Entry {
@@ -343,6 +369,10 @@ mod scan_tests {
                 bail!("permission denied");
             }
             self.dirs.get(path).cloned().ok_or_else(|| anyhow::anyhow!("no such folder {path}"))
+        }
+        async fn list_for_sync(&mut self, path: &str) -> Result<(Vec<Entry>, bool)> {
+            let entries = self.list(path).await?;
+            Ok((entries, !self.incomplete.contains(path)))
         }
         async fn stat(&mut self, _path: &str) -> Result<Option<Entry>> {
             Ok(None)
@@ -380,9 +410,60 @@ mod scan_tests {
         f
     }
 
-    fn scan(f: &mut Fake, ex: &Exclusions, mut progress: impl FnMut(usize) -> bool) -> Result<crate::sync::Tree> {
+    fn scan(f: &mut Fake, ex: &Exclusions, progress: impl FnMut(usize) -> bool) -> Result<crate::sync::Tree> {
+        scan_links(f, ex, true, progress)
+    }
+
+    fn scan_links(f: &mut Fake, ex: &Exclusions, follow: bool, mut progress: impl FnMut(usize) -> bool) -> Result<crate::sync::Tree> {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        rt.block_on(scan_dyn(f, "/r", ex, true, &mut progress))
+        rt.block_on(scan_dyn(f, "/r", ex, follow, &mut progress))
+    }
+
+    #[test]
+    fn incomplete_listing_marks_folder_unreadable() {
+        let mut f = fake(vec![dir("site"), file("a.txt")]);
+        f.dirs.insert("/r/site".into(), vec![file("index.html")]);
+        f.incomplete.insert("/r/site".into());
+        let t = scan(&mut f, &Exclusions::default(), |_| true).unwrap();
+        assert_eq!(t["site"], Node::Unreadable);
+        assert!(!t.contains_key("site/index.html"), "{t:?}");
+        assert!(t.contains_key("a.txt"));
+    }
+
+    #[test]
+    fn incomplete_root_listing_is_an_error() {
+        let mut f = fake(vec![file("a.txt")]);
+        f.incomplete.insert("/r".into());
+        assert!(scan(&mut f, &Exclusions::default(), |_| true).is_err());
+    }
+
+    #[test]
+    fn two_way_never_deletes_what_an_incomplete_listing_missed() {
+        use crate::sync::{Action, Record, SyncMode, SyncOptions, build_plan};
+        // The server's listing of "site" lost `.htaccess` (hidden, or a line that didn't parse).
+        let mut f = fake(vec![dir("site")]);
+        f.dirs.insert("/r/site".into(), vec![file("index.html")]);
+        f.incomplete.insert("/r/site".into());
+        let remote = scan(&mut f, &Exclusions::default(), |_| true).unwrap();
+        let st = FileState { size: 5, mtime: Some(1), precision: TimePrecision::Seconds };
+        let mut local = crate::sync::Tree::new();
+        local.insert("site".into(), Node::Dir);
+        local.insert("site/.htaccess".into(), Node::File(st));
+        local.insert("site/index.html".into(), Node::File(st));
+        let mut record = Record::default();
+        record.dirs.insert("site".into());
+        record.files.insert("site/.htaccess".into(), (st, st));
+        record.files.insert("site/index.html".into(), (st, st));
+        let plan = build_plan(&local, &remote, Some(&record), SyncOptions { mode: SyncMode::TwoWay, delete: false }, false);
+        assert!(!plan.items.iter().any(|i| matches!(i.action, Action::DeleteLocal | Action::DeleteRemote)), "{:?}", plan.items);
+    }
+
+    #[test]
+    fn folder_link_not_followed_is_unreadable() {
+        let mut f = fake(vec![entry("ln", EntryKind::Link { to_dir: true }, 1, 0), file("a.txt")]);
+        let t = scan_links(&mut f, &Exclusions::default(), false, |_| true).unwrap();
+        assert_eq!(t["ln"], Node::Unreadable);
+        assert!(t.contains_key("a.txt"));
     }
 
     fn prec(t: &crate::sync::Tree, key: &str) -> TimePrecision {

@@ -167,8 +167,11 @@ struct StatInfo {
 enum EntryCheck {
     /// A real folder: scan it.
     Dir,
-    /// Deliberately left out (a folder link, or a link whose target is gone).
+    /// Deliberately left out (a link whose target is gone).
     Skip,
+    /// A link (or junction) to a folder: not followed, and recorded as unreadable so nothing
+    /// under the same name on the other side can look deleted.
+    LinkedDir,
     File(crate::sync::FileState),
     /// The entry exists but couldn't be examined, so its folder can't be trusted.
     Unreadable,
@@ -182,7 +185,7 @@ fn check_entry(kind: std::io::Result<(bool, bool)>, stat: impl FnOnce() -> std::
         return EntryCheck::Dir;
     }
     match stat() {
-        Ok(m) if m.is_dir => EntryCheck::Skip,
+        Ok(m) if m.is_dir => EntryCheck::LinkedDir,
         Ok(m) => EntryCheck::File(crate::sync::FileState {
             size: m.size,
             mtime: m.mtime,
@@ -196,8 +199,8 @@ fn check_entry(kind: std::io::Result<(bool, bool)>, stat: impl FnOnce() -> std::
 }
 
 /// Everything under `root` as a sync tree, keys relative to `root`. Hidden files are included;
-/// entries matching `ex` are skipped (`root` itself is never checked). Folder links are not
-/// followed. A subfolder that can't be read is `Unreadable`; `root` failing is an error.
+/// entries matching `ex` are skipped (`root` itself is never checked). Folder links (and
+/// junctions) are not followed: each is `Unreadable`. A subfolder that can't be read is `Unreadable`; `root` failing is an error.
 pub fn scan_tree(root: &Path, ex: &Exclusions) -> std::io::Result<crate::sync::Tree> {
     use crate::sync::Node;
     let mut tree = crate::sync::Tree::new();
@@ -240,6 +243,9 @@ pub fn scan_tree(root: &Path, ex: &Exclusions) -> std::io::Result<crate::sync::T
             match check {
                 EntryCheck::Dir => stack.push((p, key)),
                 EntryCheck::Skip => {}
+                EntryCheck::LinkedDir => {
+                    tree.insert(key, Node::Unreadable);
+                }
                 EntryCheck::File(f) => {
                     tree.insert(key, Node::File(f));
                 }
@@ -257,10 +263,25 @@ pub fn scan_tree(root: &Path, ex: &Exclusions) -> std::io::Result<crate::sync::T
 }
 
 pub fn delete(path: &Path, to_trash: bool) -> Result<()> {
+    delete_reporting(path, to_trash, |msg| log::warn!("{msg}"))
+}
+
+/// Like [`delete`], but `on_fallback` hears about a failed move to the trash (the item is then
+/// deleted permanently), so a caller can tell the user.
+pub fn delete_reporting(path: &Path, to_trash: bool, on_fallback: impl FnOnce(String)) -> Result<()> {
+    delete_with(path, to_trash, |p| trash::delete(p).map_err(|e| e.to_string()), on_fallback)
+}
+
+fn delete_with(
+    path: &Path,
+    to_trash: bool,
+    trash: impl FnOnce(&Path) -> std::result::Result<(), String>,
+    on_fallback: impl FnOnce(String),
+) -> Result<()> {
     if to_trash {
-        match trash::delete(path) {
+        match trash(path) {
             Ok(()) => return Ok(()),
-            Err(e) => log::warn!("Moving to trash failed ({e}); deleting permanently"),
+            Err(e) => on_fallback(format!("Moving {} to the trash failed ({e}); deleting it permanently", path.display())),
         }
     }
     let m = std::fs::symlink_metadata(path)?;
@@ -421,13 +442,48 @@ mod copy_tests {
     }
 
     #[test]
-    fn check_entry_dir_link_is_skipped_and_file_kept() {
-        assert!(matches!(check_entry(Ok((false, true)), || Ok(info(true))), EntryCheck::Skip));
+    fn check_entry_dir_link_is_unreadable_and_file_kept() {
+        // Not followed, but it must not look absent: the other side's folder would be deleted.
+        assert!(matches!(check_entry(Ok((false, true)), || Ok(info(true))), EntryCheck::LinkedDir));
         assert!(matches!(check_entry(Ok((true, false)), || Err(err())), EntryCheck::Dir));
         match check_entry(Ok((false, false)), || Ok(info(false))) {
             EntryCheck::File(f) => assert_eq!((f.size, f.mtime), (3, Some(7))),
             _ => panic!("expected a file"),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scan_tree_marks_a_junction_unreadable() {
+        let tmp = scratch("scan-junction");
+        std::fs::create_dir_all(tmp.join("real")).unwrap();
+        std::fs::write(tmp.join("real/f.txt"), b"x").unwrap();
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(tmp.join("j"))
+            .arg(tmp.join("real"))
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !ok {
+            eprintln!("can't create a junction here; skipped");
+            return;
+        }
+        let t = scan_tree(&tmp, &Exclusions::default()).unwrap();
+        assert_eq!(t["j"], crate::sync::Node::Unreadable, "{t:?}");
+        assert!(t.contains_key("real/f.txt") && !t.contains_key("j/f.txt"), "{t:?}");
+        let _ = std::fs::remove_dir(tmp.join("j"));
+    }
+
+    #[test]
+    fn trash_failure_is_reported_and_deletes_permanently() {
+        let tmp = scratch("trash-fallback");
+        let f = tmp.join("a.txt");
+        std::fs::write(&f, b"x").unwrap();
+        let mut told = Vec::new();
+        delete_with(&f, true, |_| Err("no trash here".into()), |m| told.push(m)).unwrap();
+        assert!(!f.exists());
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("no trash here") && told[0].contains(&f.display().to_string()), "{told:?}");
     }
 
     #[test]

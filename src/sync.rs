@@ -287,12 +287,9 @@ pub struct Plan {
     pub fold_case: bool,
 }
 
+/// The margin for `Seconds` and `Minutes` (`Day` compares calendar days instead).
 fn margin(p: TimePrecision) -> i64 {
-    match p {
-        TimePrecision::Seconds => 2,
-        TimePrecision::Minutes => 60,
-        TimePrecision::Day => unreachable!("day precision compares calendar days"),
-    }
+    if p == TimePrecision::Minutes { 60 } else { 2 }
 }
 
 fn coarser(a: TimePrecision, b: TimePrecision) -> TimePrecision {
@@ -304,13 +301,19 @@ fn coarser(a: TimePrecision, b: TimePrecision) -> TimePrecision {
     if rank(a) >= rank(b) { a } else { b }
 }
 
-/// The local calendar day of a Unix time; day-only listings are local midnight.
-fn local_day(t: i64) -> Option<chrono::NaiveDate> {
+/// The calendar day of a file's time, for comparing at `Day` precision. A day-only listing
+/// time is UTC midnight of the listed date (suppaftp reads LIST times as UTC civil time), so
+/// its date is taken in UTC; any other time is dated in local time, as the user sees it.
+fn day_of(s: &FileState, t: i64) -> Option<chrono::NaiveDate> {
     use chrono::TimeZone;
-    chrono::Local
-        .timestamp_opt(t, 0)
-        .single()
-        .map(|d| d.date_naive())
+    if s.precision == TimePrecision::Day {
+        chrono::DateTime::from_timestamp(t, 0).map(|d| d.date_naive())
+    } else {
+        chrono::Local
+            .timestamp_opt(t, 0)
+            .single()
+            .map(|d| d.date_naive())
+    }
 }
 
 /// Equal size, and times within the margin (same calendar day for `Day`).
@@ -323,7 +326,7 @@ pub fn same(a: &FileState, b: &FileState) -> bool {
         return true;
     };
     match coarser(a.precision, b.precision) {
-        TimePrecision::Day => local_day(x) == local_day(y),
+        TimePrecision::Day => day_of(a, x) == day_of(b, y),
         p => (x - y).abs() <= margin(p),
     }
 }
@@ -334,7 +337,7 @@ pub fn newer(a: &FileState, b: &FileState) -> bool {
         return false;
     };
     match coarser(a.precision, b.precision) {
-        TimePrecision::Day => local_day(x) > local_day(y),
+        TimePrecision::Day => day_of(a, x) > day_of(b, y),
         p => x - y > margin(p),
     }
 }
@@ -891,26 +894,55 @@ mod tests {
             ..f(5, 161)
         };
         assert!(!same(&f(5, 100), &min));
-        use chrono::TimeZone;
-        let midnight = chrono::Local
-            .with_ymd_and_hms(2024, 5, 1, 0, 0, 0)
-            .unwrap()
-            .timestamp();
-        let day = |t| FileState {
-            precision: TimePrecision::Day,
-            ..f(5, t)
-        };
-        assert!(same(&f(5, midnight + 100), &day(midnight)));
-        assert!(same(&f(5, midnight + 12 * 3600), &day(midnight)));
-        assert!(!same(&f(5, midnight + 36 * 3600), &day(midnight)));
-        assert!(newer(&f(5, midnight + 36 * 3600), &day(midnight)));
-        assert!(!newer(&f(5, midnight + 12 * 3600), &day(midnight)));
         let none = FileState {
             mtime: None,
             ..f(5, 0)
         };
         assert!(same(&f(5, 100), &none));
         assert!(!same(&f(6, 100), &none));
+    }
+
+    /// A day-only listing time is UTC midnight of its date (suppaftp reads LIST times as UTC).
+    fn day(y: i32, m: u32, d: u32) -> FileState {
+        use chrono::TimeZone;
+        let t = chrono::Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap().timestamp();
+        FileState {
+            precision: TimePrecision::Day,
+            ..f(5, t)
+        }
+    }
+
+    /// A local file's time: local civil time.
+    fn local_at(y: i32, m: u32, d: u32, h: u32) -> FileState {
+        use chrono::TimeZone;
+        f(5, chrono::Local.with_ymd_and_hms(y, m, d, h, 0, 0).unwrap().timestamp())
+    }
+
+    #[test]
+    fn day_precision_compares_the_listed_date_with_the_local_date() {
+        assert!(same(&local_at(2024, 5, 1, 1), &day(2024, 5, 1)));
+        assert!(same(&local_at(2024, 5, 1, 23), &day(2024, 5, 1)));
+        assert!(!same(&local_at(2024, 5, 2, 1), &day(2024, 5, 1)));
+        assert!(!newer(&local_at(2024, 5, 1, 23), &day(2024, 5, 1)));
+        assert!(newer(&local_at(2024, 5, 2, 1), &day(2024, 5, 1)));
+        assert!(!newer(&day(2024, 5, 1), &local_at(2024, 5, 1, 23)));
+        assert!(newer(&day(2024, 5, 2), &local_at(2024, 5, 1, 23)));
+        // Both day-only: both dates as listed.
+        assert!(same(&day(2024, 5, 1), &day(2024, 5, 1)));
+        assert!(newer(&day(2024, 5, 2), &day(2024, 5, 1)));
+        assert!(!newer(&day(2024, 5, 1), &day(2024, 5, 2)));
+    }
+
+    #[test]
+    fn newer_at_minutes_precision() {
+        let m = |t| FileState {
+            precision: TimePrecision::Minutes,
+            ..f(1, t)
+        };
+        assert!(!newer(&f(1, 160), &m(100)));
+        assert!(newer(&f(1, 161), &m(100)));
+        assert!(!newer(&m(161), &m(101)));
+        assert!(newer(&m(162), &m(101)));
     }
 
     #[test]

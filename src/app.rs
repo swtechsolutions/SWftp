@@ -237,6 +237,9 @@ struct SyncRun {
     ops_by_transfer: HashMap<u64, Op>,
     /// The user was already told the record couldn't be saved: tell them once per run.
     save_failed: bool,
+    /// The record changed since it was last written.
+    dirty: bool,
+    last_save: Instant,
 }
 
 /// A finished copy of files dropped onto the local pane.
@@ -882,17 +885,13 @@ impl SwApp {
         let done = self.queue.poll(self.settings.retries);
         let now = Instant::now();
         for c in done {
-            // A two-way sync item finished: its record follows (failures change nothing).
+            // A two-way sync item finished: its record follows (failures change nothing). It is
+            // written below, at most about once a second while the run goes on.
             if let Some(run) = c.sync_run.and_then(|r| self.sync_runs.get_mut(&r))
                 && let Some(op) = run.ops_by_transfer.remove(&c.id)
                 && record_completed(&mut run.record, &op, c.ok, c.target)
-                && let Err(e) = crate::sync::save_record(&run.record_path, &run.record)
             {
-                let msg = format!("Could not save the sync record: {e:#}");
-                self.be.log(LogLevel::Error, "SWftp", msg.clone());
-                if !std::mem::replace(&mut run.save_failed, true) {
-                    self.notify(msg, true);
-                }
+                run.dirty = true;
             }
             if !c.ok {
                 continue;
@@ -927,10 +926,27 @@ impl SwApp {
         // manual retry mustn't either: forget them, and drop runs with nothing left pending.
         if !self.sync_runs.is_empty() {
             let pending: HashSet<u64> = self.queue.active.iter().map(|t| t.id).collect();
+            let mut failures = Vec::new();
             self.sync_runs.retain(|_, run| {
                 run.ops_by_transfer.retain(|id, _| pending.contains(id));
-                !run.ops_by_transfer.is_empty()
+                let finished = run.ops_by_transfer.is_empty();
+                if record_save_due(run.dirty, finished, run.last_save, now) {
+                    run.dirty = false;
+                    run.last_save = now;
+                    if let Err(e) = crate::sync::save_record(&run.record_path, &run.record) {
+                        let msg = format!("Could not save the sync record: {e:#}");
+                        let first = !std::mem::replace(&mut run.save_failed, true);
+                        failures.push((msg, first));
+                    }
+                }
+                !finished
             });
+            for (msg, first) in failures {
+                self.be.log(LogLevel::Error, "SWftp", msg.clone());
+                if first {
+                    self.notify(msg, true);
+                }
+            }
         }
         // debounced refreshes
         for i in 0..self.tabs.len() {
@@ -1119,7 +1135,7 @@ impl SwApp {
         if let Some((record_path, record, save_failed)) = record
             && !ops_by_transfer.is_empty()
         {
-            self.sync_runs.insert(run, SyncRun { record_path, record, ops_by_transfer, save_failed });
+            self.sync_runs.insert(run, SyncRun { record_path, record, ops_by_transfer, save_failed, dirty: false, last_save: Instant::now() });
         }
         // Don't cover up a record that couldn't be saved.
         if !save_failed {
@@ -3388,6 +3404,12 @@ impl eframe::App for SwApp {
         self.save_settings();
         // Save before cancelling, which would otherwise mark everything as cancelled.
         self.save_queue();
+        // Two-way records are written at most once a second while a run goes on.
+        for run in self.sync_runs.values().filter(|r| r.dirty) {
+            if let Err(e) = crate::sync::save_record(&run.record_path, &run.record) {
+                log::warn!("Could not save the sync record: {e:#}");
+            }
+        }
         self.queue.cancel_all();
         let pool = self.queue.pool.clone();
         let _ = self._rt.block_on(async move {
@@ -3460,6 +3482,15 @@ fn op_side(kind: &OpKind) -> (Direction, Kind) {
 
 /// Updates a two-way record for one finished op. `target` is the state of the side the
 /// transfer wrote. Failed or skipped items change nothing. Returns whether it changed.
+/// How often at most a running two-way sync rewrites its record.
+const RECORD_SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether a run's record should be written now: it changed, and the run has finished (nothing
+/// pending, or it is being dropped) or the last write was long enough ago.
+fn record_save_due(dirty: bool, finished: bool, last_save: Instant, now: Instant) -> bool {
+    dirty && (finished || now.duration_since(last_save) >= RECORD_SAVE_EVERY)
+}
+
 fn record_completed(record: &mut Record, op: &Op, ok: bool, target: Option<crate::sync::FileState>) -> bool {
     if !ok {
         return false;
@@ -3493,6 +3524,17 @@ mod tests {
 
     fn st(size: u64, mtime: i64) -> FileState {
         FileState { size, mtime: Some(mtime), precision: crate::sync::TimePrecision::Seconds }
+    }
+
+    #[test]
+    fn record_saves_are_throttled_but_never_lost_at_the_end() {
+        let t0 = Instant::now();
+        let soon = t0 + std::time::Duration::from_millis(300);
+        let later = t0 + RECORD_SAVE_EVERY;
+        assert!(!record_save_due(false, true, t0, later), "nothing changed");
+        assert!(!record_save_due(true, false, t0, soon), "saved too recently");
+        assert!(record_save_due(true, false, t0, later));
+        assert!(record_save_due(true, true, t0, soon), "the run finished");
     }
 
     #[test]

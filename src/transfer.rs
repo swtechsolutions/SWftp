@@ -864,7 +864,7 @@ fn local_mkdir(path: &Path, expect: Option<&Expect>) -> Result<Outcome> {
 }
 
 /// Delete a local file (to the trash if asked), or a local folder only if it is empty.
-fn local_delete(path: &Path, dir: bool, expect: Option<&Expect>, to_trash: bool) -> Result<Outcome> {
+fn local_delete(path: &Path, dir: bool, expect: Option<&Expect>, to_trash: bool, on_fallback: impl FnOnce(String)) -> Result<Outcome> {
     if let Some(e) = expect
         && !matches(e, &local_target(path)?)
     {
@@ -879,13 +879,14 @@ fn local_delete(path: &Path, dir: bool, expect: Option<&Expect>, to_trash: bool)
         // Nothing in it to recover, so no trash.
         std::fs::remove_dir(path)?;
     } else {
-        crate::local::delete(path, to_trash)?;
+        crate::local::delete_reporting(path, to_trash, on_fallback)?;
     }
     Ok(Outcome::Done)
 }
 
 /// A remote file's state as the sync scanner records it.
 fn remote_file_state(e: &crate::model::Entry, precision: TimePrecision) -> FileState {
+    let precision = remote::listed_precision(e.modified.as_ref(), precision);
     FileState { size: e.size, mtime: e.modified.map(|t| t.timestamp()), precision }
 }
 
@@ -893,27 +894,30 @@ fn remote_file_state(e: &crate::model::Entry, precision: TimePrecision) -> FileS
 /// it disagrees, the parent's listing decides, as the scan used listings: `stat` doesn't
 /// see folders on S3 or most FTP servers, and FTP's SIZE/MDTM can differ from its LIST.
 async fn remote_matches(conn: &mut Conn, path: &str, expect: &Expect) -> Result<bool> {
+    Ok(matches(expect, &remote_target(conn, path, expect).await?))
+}
+
+/// What is at `path` now, as far as checking `expect` needs: `stat` answers when it agrees;
+/// otherwise the parent's listing (as the scan saw it) decides.
+async fn remote_target(conn: &mut Conn, path: &str, expect: &Expect) -> Result<Target> {
     let now = match conn.stat(path).await? {
         None => Target::Absent,
         Some(e) if e.is_dir() => Target::Dir,
         Some(e) => Target::File(remote_file_state(&e, conn.mtime_precision())),
     };
-    if matches(expect, &now) {
-        return Ok(true);
-    }
-    if *expect == Expect::Absent {
-        return Ok(false); // stat found something
+    if matches(expect, &now) || *expect == Expect::Absent {
+        return Ok(now); // for Absent, stat found something
     }
     // A parent that can't be listed (e.g. gone) holds nothing the preview expected.
-    let Ok(entries) = conn.list(&rparent(path)).await else { return Ok(false) };
+    let Ok((entries, complete)) = conn.list_for_sync(&rparent(path)).await else { return Ok(Target::Other) };
     let precision = conn.mtime_precision();
     let name = crate::model::rname(path);
-    let now = match entries.iter().find(|e| e.name == name) {
-        None => Target::Absent,
+    Ok(match entries.iter().find(|e| e.name == name) {
+        None if complete => Target::Absent,
+        None => Target::Other,
         Some(e) if e.is_dir() => Target::Dir,
         Some(e) => Target::File(remote_file_state(e, precision)),
-    };
-    Ok(matches(expect, &now))
+    })
 }
 
 /// The state of a just-written remote file, as a sync record keeps it.
@@ -926,20 +930,41 @@ async fn remote_state_after(conn: &mut Conn, path: &str) -> Option<FileState> {
 
 /// Delete a remote file, or a remote folder only if it is empty.
 async fn remote_delete(conn: &mut Conn, path: &str, dir: bool, expect: Option<&Expect>) -> Result<Outcome> {
-    if let Some(e) = expect
-        && !remote_matches(conn, path, e).await?
-    {
-        return Ok(changed());
+    if let Some(e) = expect {
+        match remote_target(conn, path, e).await? {
+            now if matches(e, &now) => {}
+            // On S3 a folder without a marker is gone once its files are: nothing left to do.
+            Target::Absent if dir && *e == Expect::Dir => return Ok(Outcome::Done),
+            _ => return Ok(changed()),
+        }
     }
     if !dir {
         conn.delete_file(path).await?;
         return Ok(Outcome::Done);
     }
-    // Re-list: files added after the preview, or excluded from it, keep the folder.
-    if !conn.list(path).await?.is_empty() {
+    // Re-list: files added after the preview, or excluded from it (or hidden from a plain
+    // listing), keep the folder.
+    let (left, complete) = conn.list_for_sync(path).await?;
+    if !left.is_empty() || !complete {
         return Ok(Outcome::Skipped("folder not empty".into()));
     }
     conn.delete_dir(path).await?;
+    Ok(Outcome::Done)
+}
+
+/// Create a remote folder (a `Mkdir` item). For a sync item a folder already there is fine,
+/// but a file in the way is a change.
+async fn remote_mkdir(conn: &mut Conn, pool: &Pool, site: Uuid, path: &str, expect: Option<&Expect>, sync: bool) -> Result<Outcome> {
+    if expect.is_some() && conn.stat(path).await?.is_some_and(|e| !e.is_dir()) {
+        return Ok(changed());
+    }
+    if conn.capabilities().needs_mkdir {
+        ensure_remote_dir(conn, pool, site, path).await?;
+    } else if sync {
+        // S3 needs no folders for uploads, but an empty synced folder must exist (as a `key/`
+        // marker) or the next scan wouldn't see it and would plan deleting it on the other side.
+        conn.mkdir(path).await?;
+    }
     Ok(Outcome::Done)
 }
 
@@ -963,8 +988,9 @@ async fn run_job(
     // Local folders and local deletes need no connection.
     if job.dir == Direction::Download && job.kind != Kind::File {
         let (kind, path, expect, trash) = (job.kind, job.local.clone(), job.expect, job.delete_to_trash);
+        let (be, label) = (be.clone(), job.site.label());
         return tokio::task::spawn_blocking(move || match kind {
-            Kind::Delete { dir } => local_delete(&path, dir, expect.as_ref(), trash),
+            Kind::Delete { dir } => local_delete(&path, dir, expect.as_ref(), trash, |msg| be.log(LogLevel::Error, &label, msg)),
             _ => local_mkdir(&path, expect.as_ref()),
         })
         .await?;
@@ -1110,14 +1136,7 @@ async fn run_with_conn(
                 return remote_delete(conn, &job.remote, dir, job.expect.as_ref()).await;
             }
             if job.kind == Kind::Mkdir {
-                // A folder already there is fine, but a file in the way is a change.
-                if job.expect.is_some() && conn.stat(&job.remote).await?.is_some_and(|e| !e.is_dir()) {
-                    return Ok(changed());
-                }
-                if caps.needs_mkdir {
-                    ensure_remote_dir(conn, pool, site_id, &job.remote).await?;
-                }
-                return Ok(Outcome::Done);
+                return remote_mkdir(conn, pool, site_id, &job.remote, job.expect.as_ref(), job.sync).await;
             }
             if let Some(e) = &job.expect
                 && !remote_matches(conn, &job.remote, e).await?
@@ -1234,6 +1253,135 @@ async fn ensure_remote_dir(conn: &mut Conn, pool: &Pool, site: Uuid, dir: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An S3-like remote in memory: folders are key prefixes (plus `key/` markers made by
+    /// `mkdir`), `stat` sees only files, and no folder needs creating before an upload.
+    #[derive(Default)]
+    struct MemFs {
+        files: std::collections::BTreeMap<String, (u64, Option<DateTime<Local>>)>,
+        markers: BTreeSet<String>,
+        mkdirs: Vec<String>,
+        minutes: bool,
+    }
+
+    impl MemFs {
+        fn entry(name: &str, size: u64, modified: Option<DateTime<Local>>) -> crate::model::Entry {
+            crate::model::Entry { name: name.into(), kind: crate::model::EntryKind::File, size, modified, perms: None, owner: None }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl remote::RemoteFs for MemFs {
+        fn capabilities(&self) -> remote::Capabilities {
+            remote::Capabilities::default()
+        }
+        async fn home(&mut self) -> Result<String> {
+            Ok("/".into())
+        }
+        async fn list(&mut self, path: &str) -> Result<Vec<crate::model::Entry>> {
+            let prefix = format!("{}/", path.trim_end_matches('/'));
+            let mut out = Vec::new();
+            let mut dirs = BTreeSet::new();
+            for k in self.files.keys().chain(self.markers.iter()) {
+                if let Some(rest) = k.strip_prefix(&prefix) {
+                    match rest.split_once('/') {
+                        Some((d, _)) => {
+                            dirs.insert(d.to_string());
+                        }
+                        None if self.files.contains_key(k) => {
+                            let (size, m) = self.files[k];
+                            out.push(Self::entry(rest, size, m));
+                        }
+                        None => {
+                            dirs.insert(rest.to_string());
+                        }
+                    }
+                }
+            }
+            for d in dirs {
+                out.push(crate::model::Entry { kind: crate::model::EntryKind::Dir, ..Self::entry(&d, 0, None) });
+            }
+            Ok(out)
+        }
+        async fn stat(&mut self, path: &str) -> Result<Option<crate::model::Entry>> {
+            Ok(self.files.get(path).map(|&(size, m)| Self::entry(crate::model::rname(path), size, m)))
+        }
+        async fn mkdir(&mut self, path: &str) -> Result<()> {
+            self.mkdirs.push(path.into());
+            self.markers.insert(path.into());
+            Ok(())
+        }
+        async fn delete_file(&mut self, path: &str) -> Result<()> {
+            self.files.remove(path);
+            Ok(())
+        }
+        async fn delete_dir(&mut self, path: &str) -> Result<()> {
+            self.markers.remove(path);
+            Ok(())
+        }
+        async fn rename(&mut self, _f: &str, _t: &str, _d: bool) -> Result<()> {
+            Ok(())
+        }
+        async fn download(&mut self, _r: &str, _l: &Path, _o: u64, _c: &TransferCtl) -> Result<()> {
+            Ok(())
+        }
+        async fn upload(&mut self, _l: &Path, _r: &str, _o: u64, _c: &TransferCtl) -> Result<()> {
+            Ok(())
+        }
+        fn mtime_precision(&self) -> TimePrecision {
+            if self.minutes { TimePrecision::Minutes } else { TimePrecision::Seconds }
+        }
+        async fn keepalive(&mut self) -> Result<()> {
+            Ok(())
+        }
+        async fn close(&mut self) {}
+    }
+
+    fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(f)
+    }
+
+    #[test]
+    fn sync_mkdir_creates_the_folder_even_without_needs_mkdir() {
+        let pool = Pool::default();
+        let mut conn: Conn = Box::<MemFs>::default();
+        let r = block_on(remote_mkdir(&mut conn, &pool, Uuid::nil(), "/b/d", Some(&Expect::Absent), true));
+        assert_eq!(r.ok(), Some(Outcome::Done));
+        // The folder now shows up in a listing, so the next scan sees it.
+        let listed = block_on(conn.list("/b")).unwrap();
+        assert!(listed.iter().any(|e| e.name == "d" && e.is_dir()), "{listed:?}");
+        // Outside a sync nothing changes: S3 needs no folder before an upload.
+        let mut conn: Conn = Box::<MemFs>::default();
+        let r = block_on(remote_mkdir(&mut conn, &pool, Uuid::nil(), "/b/e", None, false));
+        assert_eq!(r.ok(), Some(Outcome::Done));
+        assert!(block_on(conn.list("/b")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sync_folder_delete_of_a_prefix_already_gone_is_done() {
+        // On S3 a folder with no marker disappears once its files are deleted.
+        let mut conn: Conn = Box::<MemFs>::default();
+        let r = block_on(remote_delete(&mut conn, "/b/d", true, Some(&Expect::Dir)));
+        assert_eq!(r.ok(), Some(Outcome::Done));
+        // A file where the folder was is still a change.
+        let mut fs = MemFs::default();
+        fs.files.insert("/b/d".into(), (1, None));
+        let mut conn: Conn = Box::new(fs);
+        let r = block_on(remote_delete(&mut conn, "/b/d", true, Some(&Expect::Dir)));
+        assert_eq!(r.ok(), Some(changed()));
+    }
+
+    #[test]
+    fn day_only_remote_time_still_matches_its_preview() {
+        use chrono::TimeZone;
+        // A LIST entry with only a date: UTC midnight, scanned as Day precision.
+        let t = chrono::Utc.with_ymd_and_hms(2024, 5, 1, 0, 0, 0).unwrap();
+        let was = FileState { size: 3, mtime: Some(t.timestamp()), precision: TimePrecision::Day };
+        let mut fs = MemFs { minutes: true, ..Default::default() };
+        fs.files.insert("/b/f".into(), (3, Some(t.with_timezone(&Local))));
+        let mut conn: Conn = Box::new(fs);
+        assert!(block_on(remote_matches(&mut conn, "/b/f", &Expect::File(was))).unwrap());
+    }
 
     fn params(name: &str) -> Arc<ConnectParams> {
         let site = Site { name: name.into(), host: "example.com".into(), fallback_password: Some("hunter2".into()), ..Site::default() };
@@ -1379,9 +1527,9 @@ mod tests {
         assert_eq!(s.size, 5);
         assert_eq!(s.precision, TimePrecision::Seconds);
         let wrong = Expect::File(FileState { size: 6, ..s });
-        assert_eq!(local_delete(&f, false, Some(&wrong), false).map_err(|e| e.to_string()), changed);
+        assert_eq!(local_delete(&f, false, Some(&wrong), false, |_| {}).map_err(|e| e.to_string()), changed);
         assert!(f.exists(), "a changed file is kept");
-        assert_eq!(local_delete(&f, false, Some(&Expect::File(s)), false).ok(), Some(Outcome::Done));
+        assert_eq!(local_delete(&f, false, Some(&Expect::File(s)), false, |_| {}).ok(), Some(Outcome::Done));
         assert!(!f.exists());
         assert_eq!(local_target(&f).ok(), Some(Target::Absent));
 
@@ -1389,12 +1537,12 @@ mod tests {
         let d = dir.join("d");
         std::fs::create_dir(&d).unwrap();
         std::fs::write(d.join("late.txt"), b"x").unwrap();
-        assert_eq!(local_delete(&d, true, Some(&Expect::Dir), false).ok(), Some(Outcome::Skipped("folder not empty".into())));
+        assert_eq!(local_delete(&d, true, Some(&Expect::Dir), false, |_| {}).ok(), Some(Outcome::Skipped("folder not empty".into())));
         assert!(d.join("late.txt").exists());
         std::fs::remove_file(d.join("late.txt")).unwrap();
-        assert_eq!(local_delete(&d, true, Some(&Expect::Dir), false).ok(), Some(Outcome::Done));
+        assert_eq!(local_delete(&d, true, Some(&Expect::Dir), false, |_| {}).ok(), Some(Outcome::Done));
         assert!(!d.exists());
-        assert_eq!(local_delete(&d, true, Some(&Expect::Dir), false).map_err(|e| e.to_string()), changed, "already gone");
+        assert_eq!(local_delete(&d, true, Some(&Expect::Dir), false, |_| {}).map_err(|e| e.to_string()), changed, "already gone");
 
         // Mkdir: a folder already there is fine, a file in the way is a change.
         assert_eq!(local_mkdir(&dir, Some(&Expect::Absent)).ok(), Some(Outcome::Done));

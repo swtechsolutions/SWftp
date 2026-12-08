@@ -74,6 +74,8 @@ pub struct Preview {
     collapsed: [bool; GROUPS],
     groups: [Vec<usize>; GROUPS],
     sizes: [u64; GROUPS],
+    /// Folder deletes: the files under each (by item index) and their size.
+    folder_deletes: std::collections::HashMap<usize, (usize, u64)>,
 }
 
 pub enum SyncState {
@@ -123,6 +125,33 @@ fn group_of(a: Action) -> usize {
     }
 }
 
+/// The files under `key` in `tree` and their total size.
+fn folder_totals(tree: &Tree, key: &str) -> (usize, u64) {
+    let prefix = format!("{key}/");
+    tree.range(prefix.clone()..)
+        .take_while(|(k, _)| k.starts_with(&prefix))
+        .filter_map(|(_, n)| match n {
+            crate::sync::Node::File(f) => Some(f.size),
+            _ => None,
+        })
+        .fold((0, 0), |(n, total), size| (n + 1, total + size))
+}
+
+/// For a folder delete, the files the scan saw under the folder on the side it deletes from.
+fn delete_totals(it: &PlanItem, local: &Tree, remote: &Tree) -> Option<(usize, u64)> {
+    match it.action {
+        Action::DeleteRemote if it.is_dir => Some(folder_totals(remote, &it.remote_rel)),
+        Action::DeleteLocal if it.is_dir => Some(folder_totals(local, &it.rel)),
+        _ => None,
+    }
+}
+
+/// "folder, 3 files, 1.2 MB".
+fn folder_detail(files: usize, size: u64) -> String {
+    let noun = if files == 1 { "file" } else { "files" };
+    format!("folder, {files} {noun}, {}", human_size(size))
+}
+
 /// The size an item stands for: the side that is copied or deleted.
 fn item_size(it: &PlanItem) -> u64 {
     let side = match it.action {
@@ -160,6 +189,7 @@ impl Preview {
             collapsed,
             groups: Default::default(),
             sizes: [0; GROUPS],
+            folder_deletes: Default::default(),
         };
         p.regroup();
         p
@@ -169,10 +199,17 @@ impl Preview {
     pub fn regroup(&mut self) {
         self.groups = Default::default();
         self.sizes = [0; GROUPS];
+        self.folder_deletes.clear();
         for (i, it) in self.plan.items.iter().enumerate() {
             let g = group_of(it.action);
             self.groups[g].push(i);
-            self.sizes[g] += item_size(it);
+            match delete_totals(it, &self.local, &self.remote) {
+                Some(t) => {
+                    self.sizes[g] += t.1;
+                    self.folder_deletes.insert(i, t);
+                }
+                None => self.sizes[g] += item_size(it),
+            }
         }
     }
 
@@ -428,7 +465,7 @@ fn table(ui: &mut egui::Ui, p: &mut Preview, height: f32, actions: &mut Vec<Sync
                     });
                     row.col(|_| {});
                 }
-                Row::Item(i) => item_row(&mut row, &p.plan.items[i], i, weak, actions),
+                Row::Item(i) => item_row(&mut row, &p.plan.items[i], i, p.folder_deletes.get(&i).copied(), weak, actions),
             });
         });
     if let Some(g) = toggle {
@@ -436,7 +473,14 @@ fn table(ui: &mut egui::Ui, p: &mut Preview, height: f32, actions: &mut Vec<Sync
     }
 }
 
-fn item_row(row: &mut egui_extras::TableRow<'_, '_>, it: &PlanItem, i: usize, weak: egui::Color32, actions: &mut Vec<SyncAction>) {
+fn item_row(
+    row: &mut egui_extras::TableRow<'_, '_>,
+    it: &PlanItem,
+    i: usize,
+    folder: Option<(usize, u64)>,
+    weak: egui::Color32,
+    actions: &mut Vec<SyncAction>,
+) {
     let can_sync = !matches!(it.action, Action::CantSync(_));
     row.col(|ui| {
         let mut checked = it.checked;
@@ -469,7 +513,7 @@ fn item_row(row: &mut egui_extras::TableRow<'_, '_>, it: &PlanItem, i: usize, we
                 CantSync::CaseClash => "Server names differ only in case".into(),
                 CantSync::Unreadable => "Folder can't be read".into(),
             },
-            _ if it.is_dir => "folder".into(),
+            _ if it.is_dir => folder.map_or_else(|| "folder".into(), |(n, size)| folder_detail(n, size)),
             _ => human_size(item_size(it)),
         };
         let c = if delete { theme::ERR } else { weak };
@@ -502,6 +546,30 @@ fn item_row(row: &mut egui_extras::TableRow<'_, '_>, it: &PlanItem, i: usize, we
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_delete_counts_the_files_under_it() {
+        use crate::sync::Node;
+        let st = |size| Node::File(FileState { size, mtime: Some(1), precision: TimePrecision::Seconds });
+        let mut local = Tree::new();
+        local.insert("dx".into(), Node::Dir);
+        local.insert("dx/c".into(), st(100));
+        let mut remote = local.clone();
+        remote.insert("d".into(), Node::Dir);
+        remote.insert("d/a".into(), st(5));
+        remote.insert("d/s".into(), Node::Dir);
+        remote.insert("d/s/b".into(), st(7));
+        let opts = SyncOptions { mode: SyncMode::Upload, delete: true };
+        let plan = crate::sync::build_plan(&local, &remote, None, opts, false);
+        let req = SyncRequest { tab: 1, local_root: PathBuf::from("C:/l"), remote_root: "/r".into(), options: opts, job_name: None };
+        let site = Arc::new(ConnectParams { site: crate::config::Site::default(), password: String::new() });
+        let p = Preview::new(req, site, plan, local, remote, None, None, false);
+        let i = p.plan.items.iter().position(|it| it.rel == "d").expect("d is deleted");
+        assert_eq!(p.folder_deletes.get(&i), Some(&(2, 12)));
+        assert_eq!(p.sizes[2], 12, "the group total counts the folder's files");
+        assert_eq!(folder_detail(2, 12), format!("folder, 2 files, {}", human_size(12)));
+        assert_eq!(folder_detail(1, 5), format!("folder, 1 file, {}", human_size(5)));
+    }
 
     #[test]
     fn two_way_ignores_delete() {
