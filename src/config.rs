@@ -151,6 +151,18 @@ pub struct Site {
     /// This site's own exclusion list. `None` = never set (uses the global list until it is
     /// adopted as the site's copy); `Some(vec![])` = deliberately empty.
     pub exclusions: Option<Vec<String>>,
+    /// Saved folder-sync jobs for this site.
+    pub sync_jobs: Vec<SyncJob>,
+}
+
+/// A saved folder sync: a local folder, a remote folder and how to sync them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SyncJob {
+    pub name: String,
+    pub local: String,
+    pub remote: String,
+    pub options: crate::sync::SyncOptions,
 }
 
 impl Default for Site {
@@ -183,6 +195,7 @@ impl Default for Site {
             bypass_proxy: false,
             charset: String::new(),
             exclusions: None,
+            sync_jobs: Vec::new(),
         }
     }
 }
@@ -937,6 +950,25 @@ mod tests {
     fn old_site_json_has_no_exclusions() {
         let site: Site = serde_json::from_str(r#"{"name":"old","host":"example.com"}"#).unwrap();
         assert_eq!(site.exclusions, None);
+    }
+
+    #[test]
+    fn site_without_sync_jobs_loads_empty() {
+        let site: Site = serde_json::from_str(r#"{"name":"old","host":"example.com"}"#).unwrap();
+        assert!(site.sync_jobs.is_empty());
+    }
+
+    #[test]
+    fn sync_job_roundtrip() {
+        let job = SyncJob {
+            name: "site".into(),
+            local: "C:/www".into(),
+            remote: "/public_html".into(),
+            options: crate::sync::SyncOptions { mode: crate::sync::SyncMode::Download, delete: true },
+        };
+        let site = Site { sync_jobs: vec![job], ..Site::default() };
+        let back: Site = serde_json::from_str(&serde_json::to_string(&site).unwrap()).unwrap();
+        assert_eq!(back, site);
     }
 
     #[test]

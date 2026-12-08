@@ -6,7 +6,8 @@ use egui_phosphor::regular as ic;
 use uuid::Uuid;
 
 use super::theme;
-use crate::config::{FTP_CHARSETS, Site, SiteStore, charset_label};
+use crate::config::{FTP_CHARSETS, Site, SiteStore, SyncJob, charset_label};
+use crate::sync::SyncMode;
 use crate::model::{FtpEncryption, FtpMode, LogonType, Protocol};
 
 pub enum SiteManagerAction {
@@ -35,6 +36,14 @@ pub struct SiteManager {
 /// Explains the exclusion editors (here and in Settings).
 pub const EXCLUSIONS_HELP: &str = "One name per line. * and ? are wildcards. A matching folder is skipped with everything in it. Files you select yourself always transfer.";
 
+fn sync_mode_label(m: SyncMode) -> &'static str {
+    match m {
+        SyncMode::Upload => "Upload (mirror local → server)",
+        SyncMode::Download => "Download (mirror server → local)",
+        SyncMode::TwoWay => "Two-way",
+    }
+}
+
 const S3_PRESETS: &[(&str, &str, &str, bool)] = &[
     ("Amazon S3", "", "us-east-1", false),
     ("Cloudflare R2", "https://<ACCOUNT_ID>.r2.cloudflarestorage.com", "auto", true),
@@ -47,7 +56,7 @@ const S3_PRESETS: &[(&str, &str, &str, bool)] = &[
 
 impl SiteManager {
     /// Switch the editor tab (0 = General, 1 = Advanced, 2 = Transfer settings, 3 = Bookmarks,
-    /// 4 = Exclusions).
+    /// 4 = Exclusions, 5 = Sync jobs).
     pub fn set_tab(&mut self, tab: u8) {
         self.tab = tab;
     }
@@ -354,7 +363,7 @@ impl SiteManager {
         let before = d.clone();
         let pw_before = self.password.clone();
         ui.horizontal(|ui| {
-            for (i, label) in ["General", "Advanced", "Transfer", "Bookmarks", "Exclusions"].iter().enumerate() {
+            for (i, label) in ["General", "Advanced", "Transfer", "Bookmarks", "Exclusions", "Sync jobs"].iter().enumerate() {
                 ui.selectable_value(&mut self.tab, i as u8, *label);
             }
         });
@@ -555,6 +564,44 @@ impl SiteManager {
                 let r = ui.add(egui::TextEdit::multiline(&mut self.exclusions_text).desired_rows(12).desired_width(f32::INFINITY).code_editor()).edit_menu();
                 if r.changed() {
                     d.exclusions = Some(crate::exclude::parse_lines(&self.exclusions_text));
+                }
+            }
+            5 => {
+                ui.weak("Saved folder syncs for this site. Run them from the Sync menu while connected.");
+                ui.add_space(6.0);
+                let mut remove = None;
+                for (i, j) in d.sync_jobs.iter_mut().enumerate() {
+                    ui.group(|ui| {
+                        egui::Grid::new(("sj", i)).num_columns(2).show(ui, |ui| {
+                            ui.label("Name:");
+                            ui.text_edit_singleline(&mut j.name).edit_menu();
+                            ui.end_row();
+                            ui.label("Local:");
+                            ui.text_edit_singleline(&mut j.local).edit_menu();
+                            ui.end_row();
+                            ui.label("Remote:");
+                            ui.text_edit_singleline(&mut j.remote).edit_menu();
+                            ui.end_row();
+                            ui.label("Mode:");
+                            egui::ComboBox::from_id_salt(("sj-mode", i)).selected_text(sync_mode_label(j.options.mode)).show_ui(ui, |ui| {
+                                for m in [SyncMode::Upload, SyncMode::Download, SyncMode::TwoWay] {
+                                    ui.selectable_value(&mut j.options.mode, m, sync_mode_label(m));
+                                }
+                            });
+                            ui.end_row();
+                        });
+                        let two_way = j.options.mode == SyncMode::TwoWay;
+                        ui.add_enabled(!two_way, egui::Checkbox::new(&mut j.options.delete, "Delete files that don't exist on the source side"));
+                        if ui.button(format!("{}  Remove", ic::TRASH)).clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = remove {
+                    d.sync_jobs.remove(i);
+                }
+                if ui.button(format!("{}  Add sync job", ic::PLUS)).clicked() {
+                    d.sync_jobs.push(SyncJob { name: "New sync job".into(), ..SyncJob::default() });
                 }
             }
             _ => {
