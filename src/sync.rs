@@ -688,6 +688,157 @@ pub fn build_plan(
     plan
 }
 
+/// The state of the target an op will change, as scanned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Expect {
+    Absent,
+    File(FileState),
+    Dir,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum OpKind {
+    Upload,
+    Download,
+    MkdirRemote,
+    MkdirLocal,
+    DeleteRemote { dir: bool },
+    DeleteLocal { dir: bool },
+}
+
+/// One step of a run. `rel` is the local spelling, `remote_rel` the remote.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Op {
+    pub kind: OpKind,
+    pub rel: String,
+    pub remote_rel: String,
+    /// The source size for transfers, 0 otherwise.
+    pub size: u64,
+    /// The source's scanned state for transfers.
+    pub source: Option<FileState>,
+    pub expect: Expect,
+}
+
+fn depth(rel: &str) -> usize {
+    rel.matches('/').count()
+}
+
+/// Everything under `folder` in `tree`, as `(key, node, tail)`.
+fn under<'a>(
+    tree: &'a Tree,
+    folder: &str,
+    fold: bool,
+) -> impl Iterator<Item = (&'a str, &'a Node, &'a str)> {
+    let norm = move |s: &str| {
+        if fold {
+            s.to_lowercase()
+        } else {
+            s.to_string()
+        }
+    };
+    let prefix = format!("{}/", norm(folder));
+    let segs = depth(folder) + 1;
+    tree.iter().filter_map(move |(k, n)| {
+        let tail = k.splitn(segs + 1, '/').nth(segs)?;
+        norm(k)
+            .starts_with(&prefix)
+            .then_some((k.as_str(), n, tail))
+    })
+}
+
+/// Turns a plan into the ordered operations to run: mkdirs shallow first,
+/// transfers, file deletes, then folder removals deepest first.
+pub fn ops(plan: &Plan, local: &Tree, remote: &Tree) -> Vec<Op> {
+    let (mut mkdirs, mut moves, mut files, mut dirs) = (vec![], vec![], vec![], vec![]);
+    for it in plan.items.iter().filter(|i| i.checked) {
+        let mut op = Op {
+            kind: OpKind::Upload,
+            rel: it.rel.clone(),
+            remote_rel: it.remote_rel.clone(),
+            size: 0,
+            source: None,
+            expect: Expect::Absent,
+        };
+        let state = |s: Option<FileState>| s.map_or(Expect::Absent, Expect::File);
+        let kind = match (it.action, it.choice) {
+            (Action::Upload, _) | (Action::Conflict, Choice::KeepLocal) if it.local.is_some() => {
+                OpKind::Upload
+            }
+            (Action::Download, _) | (Action::Conflict, Choice::KeepServer)
+                if it.remote.is_some() =>
+            {
+                OpKind::Download
+            }
+            (Action::MkdirRemote, _) => OpKind::MkdirRemote,
+            (Action::MkdirLocal, _) => OpKind::MkdirLocal,
+            (Action::DeleteRemote, _) | (Action::Conflict, Choice::KeepLocal) => {
+                OpKind::DeleteRemote { dir: it.is_dir }
+            }
+            (Action::DeleteLocal, _) | (Action::Conflict, Choice::KeepServer) => {
+                OpKind::DeleteLocal { dir: it.is_dir }
+            }
+            _ => continue,
+        };
+        match kind {
+            OpKind::Upload => {
+                op.source = it.local;
+                op.expect = state(it.remote);
+            }
+            OpKind::Download => {
+                op.source = it.remote;
+                op.expect = state(it.local);
+            }
+            OpKind::DeleteRemote { dir: false } => op.expect = state(it.remote),
+            OpKind::DeleteLocal { dir: false } => op.expect = state(it.local),
+            OpKind::DeleteRemote { dir: true } | OpKind::DeleteLocal { dir: true } => {
+                let on_remote = matches!(kind, OpKind::DeleteRemote { .. });
+                let (tree, own, other) = if on_remote {
+                    (remote, &it.remote_rel, &it.rel)
+                } else {
+                    (local, &it.rel, &it.remote_rel)
+                };
+                // The other side's spelling of a child is its folder plus the tail.
+                for (key, node, tail) in under(tree, own, plan.fold_case) {
+                    let (rel, remote_rel) = match on_remote {
+                        true => (format!("{other}/{tail}"), key.to_string()),
+                        false => (key.to_string(), format!("{other}/{tail}")),
+                    };
+                    let (dir, expect) = match node {
+                        Node::File(s) => (false, Expect::File(*s)),
+                        _ => (true, Expect::Dir),
+                    };
+                    let kind = match on_remote {
+                        true => OpKind::DeleteRemote { dir },
+                        false => OpKind::DeleteLocal { dir },
+                    };
+                    let list = if dir { &mut dirs } else { &mut files };
+                    list.push(Op {
+                        kind,
+                        rel,
+                        remote_rel,
+                        size: 0,
+                        source: None,
+                        expect,
+                    });
+                }
+                op.expect = Expect::Dir;
+            }
+            _ => {}
+        }
+        op.size = op.source.map_or(0, |s| s.size);
+        op.kind = kind;
+        match op.kind {
+            OpKind::MkdirRemote | OpKind::MkdirLocal => mkdirs.push(op),
+            OpKind::Upload | OpKind::Download => moves.push(op),
+            OpKind::DeleteRemote { dir: true } | OpKind::DeleteLocal { dir: true } => dirs.push(op),
+            _ => files.push(op),
+        }
+    }
+    mkdirs.sort_by_key(|o: &Op| depth(&o.rel));
+    dirs.sort_by_key(|o: &Op| std::cmp::Reverse(depth(&o.rel)));
+    [mkdirs, moves, files, dirs].concat()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1615,5 +1766,211 @@ mod tests {
         }
         let p = two(&l, &r, Some(&old));
         assert_eq!(p.guard, None);
+    }
+
+    fn pi(
+        rel: &str,
+        action: Action,
+        is_dir: bool,
+        l: Option<FileState>,
+        r: Option<FileState>,
+    ) -> PlanItem {
+        PlanItem {
+            local: l,
+            remote: r,
+            ..item(rel, rel, action, is_dir)
+        }
+    }
+
+    fn plan_of(items: Vec<PlanItem>) -> Plan {
+        Plan {
+            items,
+            ..Plan::default()
+        }
+    }
+
+    fn kinds(o: &[Op]) -> Vec<(OpKind, &str)> {
+        o.iter().map(|o| (o.kind.clone(), o.rel.as_str())).collect()
+    }
+
+    #[test]
+    fn ops_order_mkdir_transfer_delete() {
+        let p = plan_of(vec![
+            pi("gone", Action::DeleteRemote, false, None, Some(f(1, 1))),
+            pi("a/b/new", Action::Upload, false, Some(f(2, 2)), None),
+            pi("a/b", Action::MkdirRemote, true, None, None),
+            pi("a", Action::MkdirRemote, true, None, None),
+        ]);
+        let o = ops(&p, &Tree::new(), &Tree::new());
+        assert_eq!(
+            kinds(&o),
+            vec![
+                (OpKind::MkdirRemote, "a"),
+                (OpKind::MkdirRemote, "a/b"),
+                (OpKind::Upload, "a/b/new"),
+                (OpKind::DeleteRemote { dir: false }, "gone"),
+            ]
+        );
+        assert_eq!(o[2].size, 2);
+        assert_eq!(o[2].source, Some(f(2, 2)));
+        assert_eq!(o[0].source, None);
+        assert_eq!(o[0].size, 0);
+    }
+
+    #[test]
+    fn folder_delete_expands_to_files_then_dirs() {
+        let r = tree(&[
+            ("old", Node::Dir),
+            ("old/x", fnode(1, 1)),
+            ("old/s", Node::Dir),
+            ("old/s/y", fnode(2, 2)),
+            ("other", fnode(3, 3)),
+        ]);
+        let p = plan_of(vec![pi("old", Action::DeleteRemote, true, None, None)]);
+        let o = ops(&p, &Tree::new(), &r);
+        assert_eq!(
+            kinds(&o),
+            vec![
+                (OpKind::DeleteRemote { dir: false }, "old/s/y"),
+                (OpKind::DeleteRemote { dir: false }, "old/x"),
+                (OpKind::DeleteRemote { dir: true }, "old/s"),
+                (OpKind::DeleteRemote { dir: true }, "old"),
+            ]
+        );
+        assert_eq!(o[0].expect, Expect::File(f(2, 2)));
+        assert_eq!(o[1].expect, Expect::File(f(1, 1)));
+        assert_eq!(o[2].expect, Expect::Dir);
+        assert_eq!(o[3].expect, Expect::Dir);
+    }
+
+    #[test]
+    fn folder_delete_uses_each_sides_spelling() {
+        let l = tree(&[("Old", Node::Dir), ("Old/X", fnode(1, 1))]);
+        let r = tree(&[("old", Node::Dir), ("old/x", fnode(1, 1))]);
+        let mut it = pi("Old", Action::DeleteLocal, true, None, None);
+        it.remote_rel = "old".into();
+        let mut p = plan_of(vec![it.clone()]);
+        p.fold_case = true;
+        let o = ops(&p, &l, &r);
+        assert_eq!(
+            (o[0].rel.as_str(), o[0].remote_rel.as_str()),
+            ("Old/X", "old/X")
+        );
+        assert_eq!(
+            (o[1].rel.as_str(), o[1].remote_rel.as_str()),
+            ("Old", "old")
+        );
+        it.action = Action::DeleteRemote;
+        let mut p = plan_of(vec![it]);
+        p.fold_case = true;
+        let o = ops(&p, &l, &r);
+        assert_eq!(
+            (o[0].rel.as_str(), o[0].remote_rel.as_str()),
+            ("Old/x", "old/x")
+        );
+    }
+
+    #[test]
+    fn conflict_choices_map_to_ops() {
+        let mk = |c| {
+            let mut i = pi("c", Action::Conflict, false, Some(f(1, 1)), Some(f(2, 9)));
+            i.checked = true;
+            i.choice = c;
+            plan_of(vec![i])
+        };
+        let t = Tree::new();
+        assert!(ops(&mk(Choice::Skip), &t, &t).is_empty());
+        let o = ops(&mk(Choice::KeepLocal), &t, &t);
+        assert_eq!(o[0].kind, OpKind::Upload);
+        assert_eq!(o[0].expect, Expect::File(f(2, 9)));
+        let o = ops(&mk(Choice::KeepServer), &t, &t);
+        assert_eq!(o[0].kind, OpKind::Download);
+        assert_eq!(o[0].expect, Expect::File(f(1, 1)));
+        assert_eq!(o[0].source, Some(f(2, 9)));
+        assert_eq!(o[0].size, 2);
+        let mut i = pi("c", Action::Conflict, false, None, Some(f(2, 9)));
+        i.checked = true;
+        i.choice = Choice::KeepLocal;
+        let o = ops(&plan_of(vec![i.clone()]), &t, &t);
+        assert_eq!(o[0].kind, OpKind::DeleteRemote { dir: false });
+        assert_eq!(o[0].expect, Expect::File(f(2, 9)));
+        i.choice = Choice::KeepServer;
+        let o = ops(&plan_of(vec![i]), &t, &t);
+        assert_eq!(
+            (o[0].kind.clone(), o[0].expect),
+            (OpKind::Download, Expect::Absent)
+        );
+    }
+
+    #[test]
+    fn unchecked_items_have_no_ops() {
+        let mut a = pi("a", Action::Upload, false, Some(f(1, 1)), None);
+        a.checked = false;
+        let mut b = pi("b", Action::MkdirRemote, true, None, None);
+        b.checked = false;
+        let c = pi(
+            "c",
+            Action::AssumedIdentical,
+            false,
+            Some(f(1, 1)),
+            Some(f(1, 9)),
+        );
+        let d = pi(
+            "d",
+            Action::CantSync(CantSync::TypeClash),
+            false,
+            None,
+            None,
+        );
+        let t = Tree::new();
+        assert!(ops(&plan_of(vec![a, b, c, d]), &t, &t).is_empty());
+    }
+
+    #[test]
+    fn expect_is_target_state() {
+        let t = Tree::new();
+        let p = plan_of(vec![
+            pi("a", Action::Upload, false, Some(f(2, 2)), Some(f(1, 5))),
+            pi("b", Action::Upload, false, Some(f(2, 2)), None),
+            pi("c", Action::Download, false, Some(f(7, 7)), Some(f(2, 2))),
+            pi("d", Action::MkdirLocal, true, None, None),
+            pi("e", Action::DeleteLocal, false, Some(f(4, 4)), None),
+        ]);
+        let o = ops(&p, &t, &t);
+        let by = |r: &str| o.iter().find(|o| o.rel == r).unwrap().expect;
+        assert_eq!(by("a"), Expect::File(f(1, 5)));
+        assert_eq!(by("b"), Expect::Absent);
+        assert_eq!(by("c"), Expect::File(f(7, 7)));
+        assert_eq!(by("d"), Expect::Absent);
+        assert_eq!(by("e"), Expect::File(f(4, 4)));
+        let r = tree(&[("old", Node::Dir)]);
+        let p = plan_of(vec![pi("old", Action::DeleteRemote, true, None, None)]);
+        assert_eq!(ops(&p, &t, &r)[0].expect, Expect::Dir);
+    }
+
+    #[test]
+    fn folder_deletes_go_deepest_first_after_file_deletes() {
+        let r = tree(&[
+            ("a", Node::Dir),
+            ("a/b", Node::Dir),
+            ("a/b/f", fnode(1, 1)),
+            ("z", Node::Dir),
+            ("z/g", fnode(1, 1)),
+        ]);
+        let p = plan_of(vec![
+            pi("a", Action::DeleteRemote, true, None, None),
+            pi("z", Action::DeleteRemote, true, None, None),
+        ]);
+        let o = ops(&p, &Tree::new(), &r);
+        assert_eq!(
+            kinds(&o),
+            vec![
+                (OpKind::DeleteRemote { dir: false }, "a/b/f"),
+                (OpKind::DeleteRemote { dir: false }, "z/g"),
+                (OpKind::DeleteRemote { dir: true }, "a/b"),
+                (OpKind::DeleteRemote { dir: true }, "a"),
+                (OpKind::DeleteRemote { dir: true }, "z"),
+            ]
+        );
     }
 }
