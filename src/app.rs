@@ -1056,6 +1056,7 @@ impl SwApp {
                     }
                 }
             }
+            SessionEvent::SyncProgress { .. } | SessionEvent::SyncScanned { .. } => {} // handled once the sync window exists
             SessionEvent::RawReply(r) => self.notify(r, false),
             SessionEvent::Disconnected(err) => {
                 let tab = &mut self.tabs[idx];

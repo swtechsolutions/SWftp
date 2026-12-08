@@ -63,6 +63,10 @@ pub trait RemoteFs: Send {
     async fn set_mtime(&mut self, _path: &str, _mtime: std::time::SystemTime) -> Result<()> {
         Ok(())
     }
+    /// How precisely this connection reports modification times.
+    fn mtime_precision(&self) -> crate::sync::TimePrecision {
+        crate::sync::TimePrecision::Seconds
+    }
     async fn keepalive(&mut self) -> Result<()>;
     async fn close(&mut self);
 }
@@ -175,6 +179,66 @@ pub async fn walk_each(
         }
     }
     Ok(())
+}
+
+/// Everything under `root` as a sync tree, keys relative to `root`. Entries matching `ex` are
+/// skipped (`root` itself is never checked). A folder that can't be listed is `Unreadable`,
+/// except `root`, whose failure is an error. `progress` gets the number of files found so far
+/// after each folder; returning false stops the scan with a "cancelled" error.
+pub async fn scan_tree(
+    conn: &mut Conn,
+    root: &str,
+    ex: &Exclusions,
+    follow_links: bool,
+    mut progress: impl FnMut(usize) -> bool,
+) -> Result<crate::sync::Tree> {
+    use crate::sync::{FileState, Node, TimePrecision};
+    let precision = conn.mtime_precision();
+    let mut tree = crate::sync::Tree::new();
+    let mut files = 0usize;
+    let mut stack = vec![(root.to_string(), String::new(), 0usize)];
+    while let Some((dir, rel, depth)) = stack.pop() {
+        if depth > 64 {
+            tree.insert(rel, Node::Unreadable); // symlink loop guard
+            continue;
+        }
+        let entries = match conn.list(&dir).await {
+            Ok(e) => e,
+            Err(e) if rel.is_empty() => return Err(e),
+            Err(_) => {
+                tree.insert(rel, Node::Unreadable);
+                continue;
+            }
+        };
+        if !rel.is_empty() {
+            tree.insert(rel.clone(), Node::Dir);
+        }
+        for e in entries {
+            if ex.is_excluded(&e.name) {
+                continue;
+            }
+            let key = if rel.is_empty() { e.name.clone() } else { format!("{rel}/{}", e.name) };
+            if e.is_dir() {
+                if e.is_link() && !follow_links {
+                    continue;
+                }
+                stack.push((rjoin(&dir, &e.name), key, depth + 1));
+            } else {
+                use chrono::Timelike;
+                let precision = match &e.modified {
+                    Some(t) if precision == TimePrecision::Minutes && t.num_seconds_from_midnight() == 0 => TimePrecision::Day,
+                    _ => precision,
+                };
+                let mtime = e.modified.map(|t| t.timestamp());
+                tree.insert(key, Node::File(FileState { size: e.size, mtime, precision }));
+                files += 1;
+            }
+        }
+        if !progress(files) {
+            bail!("cancelled");
+        }
+    }
+    Ok(tree)
 }
 
 /// Recursively delete a remote path.

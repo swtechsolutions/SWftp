@@ -27,6 +27,9 @@ pub enum SessionCmd {
     /// the walk after the folder being listed.
     Tree { id: u64, roots: Vec<(String, bool)>, exclusions: Exclusions, cancel: Arc<AtomicBool> },
     Find { root: String, pattern: String },
+    /// Scan a remote folder for sync, skipping `exclusions`. Setting `cancel` stops the scan
+    /// after the folder being listed.
+    SyncScan { id: u64, root: String, exclusions: Exclusions, cancel: Arc<AtomicBool> },
     Disconnect,
 }
 
@@ -49,6 +52,10 @@ pub enum SessionEvent {
     /// that is retried after a lost connection sends items it already sent again.
     Tree { id: u64, items: Vec<TreeItem>, done: bool },
     Found { items: Vec<TreeItem>, done: bool },
+    /// Files found so far by a `SyncScan`.
+    SyncProgress { id: u64, files: usize },
+    /// A `SyncScan` finished: the remote tree, or why it couldn't be made.
+    SyncScanned { id: u64, result: Result<crate::sync::Tree, String> },
     RawReply(String),
     Disconnected(Option<String>),
 }
@@ -134,6 +141,9 @@ async fn run(
                             if let SessionCmd::Tree { id, .. } = &cmd {
                                 cx.send(SessionEvent::Tree { id: *id, items: Vec::new(), done: true });
                             }
+                            if let SessionCmd::SyncScan { id, .. } = &cmd {
+                                cx.send(SessionEvent::SyncScanned { id: *id, result: Err("Not connected".into()) });
+                            }
                             cx.send(SessionEvent::Busy(false));
                             continue;
                         }
@@ -192,6 +202,7 @@ fn report(cmd: &SessionCmd, e: anyhow::Error, cx: &Ctx) {
             cx.send(SessionEvent::Tree { id: *id, items: Vec::new(), done: true });
             cx.send(SessionEvent::Error(format!("Couldn't list every folder to download: {msg}")));
         }
+        SessionCmd::SyncScan { id, .. } => cx.send(SessionEvent::SyncScanned { id: *id, result: Err(msg) }),
         _ => cx.send(SessionEvent::Error(msg)),
     }
 }
@@ -301,6 +312,23 @@ async fn exec(conn: &mut Conn, cmd: &SessionCmd, cx: &Ctx) -> Result<()> {
                 }
             }
             cx.send(SessionEvent::Tree { id: *id, items, done: true });
+        }
+        SessionCmd::SyncScan { id, root, exclusions, cancel } => {
+            let mut last = std::time::Instant::now();
+            let res = remote::scan_tree(conn, root, exclusions, cx.follow_links, |files| {
+                if last.elapsed() >= Duration::from_millis(250) {
+                    cx.send(SessionEvent::SyncProgress { id: *id, files });
+                    last = std::time::Instant::now();
+                }
+                !cancel.load(Ordering::Relaxed)
+            })
+            .await;
+            if cancel.load(Ordering::Relaxed) {
+                // Cancelled: never retry on a fresh connection.
+                cx.send(SessionEvent::SyncScanned { id: *id, result: Err("cancelled".into()) });
+                return Ok(());
+            }
+            cx.send(SessionEvent::SyncScanned { id: *id, result: Ok(res?) });
         }
         SessionCmd::Find { root, pattern } => {
             let mut stack = vec![root.clone()];

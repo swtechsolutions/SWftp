@@ -484,6 +484,10 @@ impl RemoteFs for FtpFs {
         Ok(())
     }
 
+    fn mtime_precision(&self) -> crate::sync::TimePrecision {
+        if self.mlsd { crate::sync::TimePrecision::Seconds } else { crate::sync::TimePrecision::Minutes }
+    }
+
     async fn keepalive(&mut self) -> Result<()> {
         Ok(self.s.noop().await?)
     }

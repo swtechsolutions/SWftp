@@ -157,6 +157,57 @@ pub fn walk(root: &Path, show_hidden: bool, ex: &Exclusions) -> Vec<LocalItem> {
     out
 }
 
+/// Everything under `root` as a sync tree, keys relative to `root`. Hidden files are included;
+/// entries matching `ex` are skipped (`root` itself is never checked). Folder links are not
+/// followed. A subfolder that can't be read is `Unreadable`; `root` failing is an error.
+pub fn scan_tree(root: &Path, ex: &Exclusions) -> std::io::Result<crate::sync::Tree> {
+    use crate::sync::{FileState, Node, TimePrecision};
+    let mut tree = crate::sync::Tree::new();
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, rel)) = stack.pop() {
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if rel.is_empty() => return Err(e),
+            Err(_) => {
+                tree.insert(rel, Node::Unreadable);
+                continue;
+            }
+        };
+        if !rel.is_empty() {
+            tree.insert(rel.clone(), Node::Dir);
+        }
+        for item in rd {
+            let Ok(item) = item else {
+                // An entry we can't even name: nothing under this folder may be deleted.
+                if !rel.is_empty() {
+                    tree.insert(rel.clone(), Node::Unreadable);
+                }
+                continue;
+            };
+            let name = item.file_name().to_string_lossy().to_string();
+            if ex.is_excluded(&name) {
+                continue;
+            }
+            let key = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            let p = item.path();
+            let Ok(ft) = item.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push((p, key));
+            } else if let Ok(m) = std::fs::metadata(&p) {
+                if m.is_dir() {
+                    continue; // don't follow directory links
+                }
+                let mtime = m
+                    .modified()
+                    .ok()
+                    .map(|t| DateTime::<chrono::Utc>::from(t).timestamp());
+                tree.insert(key, Node::File(FileState { size: m.len(), mtime, precision: TimePrecision::Seconds }));
+            }
+        }
+    }
+    Ok(tree)
+}
+
 pub fn delete(path: &Path, to_trash: bool) -> Result<()> {
     if to_trash {
         match trash::delete(path) {
@@ -276,6 +327,33 @@ mod copy_tests {
         let mut r: Vec<String> = items.iter().map(|i| i.rel.clone()).collect();
         r.sort();
         r
+    }
+
+    #[test]
+    fn scan_tree_includes_hidden() {
+        let tmp = scratch("scan-hidden");
+        std::fs::create_dir_all(tmp.join("a")).unwrap();
+        for f in [".htaccess", "a/b.txt", "skip.tmp"] {
+            std::fs::write(tmp.join(f), b"xy").unwrap();
+        }
+        let t = scan_tree(&tmp, &Exclusions::new(&["*.tmp".into()])).unwrap();
+        let keys: Vec<&str> = t.keys().map(|s| s.as_str()).collect();
+        assert_eq!(keys, vec![".htaccess", "a", "a/b.txt"]);
+        assert_eq!(t["a"], crate::sync::Node::Dir);
+        match &t["a/b.txt"] {
+            crate::sync::Node::File(f) => {
+                assert_eq!(f.size, 2);
+                assert!(f.mtime.is_some());
+                assert_eq!(f.precision, crate::sync::TimePrecision::Seconds);
+            }
+            n => panic!("{n:?}"),
+        }
+    }
+
+    #[test]
+    fn scan_tree_root_missing_is_err() {
+        let tmp = scratch("scan-missing");
+        assert!(scan_tree(&tmp.join("nope"), &Exclusions::default()).is_err());
     }
 
     #[test]

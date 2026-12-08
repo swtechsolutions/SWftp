@@ -147,6 +147,24 @@ fn queue_upload_download_tree() {
         let rels: Vec<&str> = kept.iter().map(|i| i.rel.as_str()).collect();
         assert!(rels.iter().all(|r| !r.contains("/b") && !r.ends_with(".bin")), "{rels:?}");
         assert!(rels.contains(&"tree/top.txt") && rels.contains(&"tree/a") && rels.contains(&"tree/empty-dir"), "{rels:?}");
+
+        // Sync scan: keys relative to the root, sizes as written, and cancel stops it.
+        let scanned = remote::scan_tree(&mut c, &rjoin(&remote_base, "tree"), &Exclusions::default(), true, |_| true)
+            .await
+            .unwrap();
+        assert!(scanned.contains_key("a/b/two.bin") && scanned.contains_key("empty-dir"), "{:?}", scanned.keys());
+        assert!(scanned.keys().all(|k| !k.starts_with("tree/")), "{:?}", scanned.keys());
+        assert_eq!(scanned["empty-dir"], swftp::sync::Node::Dir);
+        for (p, size) in [("top.txt", 50_000u64), ("a/one.bin", 100_000), ("a/b/two.bin", 150_000), ("a/b/c/three.bin", 200_000)] {
+            match &scanned[p] {
+                swftp::sync::Node::File(f) => assert_eq!(f.size, size, "{p}"),
+                n => panic!("{p}: {n:?}"),
+            }
+        }
+        let cancelled = remote::scan_tree(&mut c, &rjoin(&remote_base, "tree"), &Exclusions::default(), true, |_| false).await;
+        assert!(cancelled.is_err(), "a scan told to stop is an error");
+        println!("sync scan: {} entries", scanned.len());
+
         for it in items {
             let mut l = back.clone();
             for part in it.rel.split('/') {
