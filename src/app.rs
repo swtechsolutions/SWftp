@@ -763,6 +763,7 @@ impl SwApp {
                     after,
                     forced: None,
                     remote_mtime: e.modified,
+                    sync: None,
                 });
             }
         }
@@ -1026,6 +1027,7 @@ impl SwApp {
                         after: After::Nothing,
                         forced: None,
                         remote_mtime: it.modified,
+                        sync: None,
                     });
                     req.files += usize::from(!it.is_dir);
                 }
@@ -2453,6 +2455,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                             after: After::Nothing,
                             forced: Some(OverwriteAction::Overwrite),
                             remote_mtime: None,
+                            sync: None,
                         });
                     }
                 }
@@ -2810,6 +2813,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                         after: After::Nothing,
                         forced: None,
                         remote_mtime: it.modified,
+                        sync: None,
                     });
                 }
             }
@@ -3040,6 +3044,7 @@ fn upload_transfers(paths: &[PathBuf], remote_dir: &str, site: &Arc<ConnectParam
         after: After::Nothing,
         forced: None,
         remote_mtime: None,
+        sync: None,
     };
     let mut out = Vec::new();
     for p in paths {
