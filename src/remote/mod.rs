@@ -13,6 +13,7 @@ use async_trait::async_trait;
 
 use crate::backend::{Backend, LogLevel, TransferCtl};
 use crate::config::Site;
+use crate::exclude::Exclusions;
 use crate::model::{Entry, Protocol, rjoin};
 
 /// Everything needed to open a connection: the site plus its resolved secret.
@@ -131,19 +132,21 @@ pub struct TreeItem {
 
 /// Recursively list `root` (a directory) on the remote side.
 pub async fn walk(conn: &mut Conn, root: &str, root_rel: &str, out: &mut Vec<TreeItem>, follow_links: bool) -> Result<()> {
-    walk_each(conn, root, root_rel, out, follow_links, |_| true).await
+    walk_each(conn, root, root_rel, out, follow_links, &Exclusions::default(), |_| true).await
 }
 
 /// Like [`walk`], but calls `after_dir` with `out` after each directory is listed, so a
 /// caller can hand finished items on (and drain `out`) while a big tree is still walking.
 /// A directory's own item always comes before its contents. The walk stops early (still
-/// `Ok`) when `after_dir` returns false.
+/// `Ok`) when `after_dir` returns false. Entries matching `ex` are skipped (a matching folder
+/// is never listed); `root` itself is never checked.
 pub async fn walk_each(
     conn: &mut Conn,
     root: &str,
     root_rel: &str,
     out: &mut Vec<TreeItem>,
     follow_links: bool,
+    ex: &Exclusions,
     mut after_dir: impl FnMut(&mut Vec<TreeItem>) -> bool,
 ) -> Result<()> {
     let mut stack = vec![(root.to_string(), root_rel.to_string(), 0usize)];
@@ -153,6 +156,9 @@ pub async fn walk_each(
             continue; // guard against symlink loops
         }
         for e in conn.list(&dir).await? {
+            if ex.is_excluded(&e.name) {
+                continue;
+            }
             let path = rjoin(&dir, &e.name);
             let r = format!("{}/{}", rel, e.name);
             if e.is_dir() {

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local};
 
+use crate::exclude::Exclusions;
 use crate::model::{Entry, EntryKind};
 
 /// The pseudo-path used for "This PC" (list of drives) on Windows.
@@ -126,7 +127,9 @@ pub struct LocalItem {
     pub is_dir: bool,
 }
 
-pub fn walk(root: &Path, show_hidden: bool) -> Vec<LocalItem> {
+/// Everything under `root` (included), folders before their contents. Items matching `ex` are
+/// skipped (a matching folder with all of its contents); `root` itself is never checked.
+pub fn walk(root: &Path, show_hidden: bool, ex: &Exclusions) -> Vec<LocalItem> {
     let mut out = Vec::new();
     let root_name = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let mut stack = vec![(root.to_path_buf(), root_name)];
@@ -136,7 +139,7 @@ pub fn walk(root: &Path, show_hidden: bool) -> Vec<LocalItem> {
         for item in rd.flatten() {
             let name = item.file_name().to_string_lossy().to_string();
             let p = item.path();
-            if !show_hidden && is_hidden(&p, &name) {
+            if (!show_hidden && is_hidden(&p, &name)) || ex.is_excluded(&name) {
                 continue;
             }
             let Ok(ft) = item.file_type() else { continue };
@@ -172,8 +175,8 @@ pub fn delete(path: &Path, to_trash: bool) -> Result<()> {
 
 /// Copy files and folders into `dir` (files dropped from Explorer). An item whose name is
 /// already taken in `dir` gets a free "name (n)" variant. Returns the number of files copied
-/// and one message per failure.
-pub fn copy_into(paths: &[PathBuf], dir: &Path) -> (usize, Vec<String>) {
+/// and one message per failure. Items inside copied folders that match `ex` are skipped.
+pub fn copy_into(paths: &[PathBuf], dir: &Path, ex: &Exclusions) -> (usize, Vec<String>) {
     let mut files = 0;
     let mut errors = Vec::new();
     for src in paths {
@@ -199,7 +202,7 @@ pub fn copy_into(paths: &[PathBuf], dir: &Path) -> (usize, Vec<String>) {
             continue;
         }
         // `walk` lists each folder before its contents, with paths relative to `src`'s parent.
-        for item in walk(src, true) {
+        for item in walk(src, true, ex) {
             let target = match item.rel.split_once('/') {
                 Some((_, rel)) => dst.join(rel),
                 None => dst.clone(),
@@ -267,6 +270,44 @@ pub fn reveal(path: &Path) {
 #[cfg(test)]
 mod copy_tests {
     use super::*;
+    use crate::exclude::Exclusions;
+
+    fn rels(items: &[LocalItem]) -> Vec<String> {
+        let mut r: Vec<String> = items.iter().map(|i| i.rel.clone()).collect();
+        r.sort();
+        r
+    }
+
+    #[test]
+    fn walk_prunes_excluded_but_not_root() {
+        let tmp = scratch("walk-ex");
+        std::fs::create_dir_all(tmp.join("node_modules/a")).unwrap();
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        for f in ["node_modules/a/b.js", "node_modules/x.txt", "src/Thumbs.db", "src/main.rs"] {
+            std::fs::write(tmp.join(f), b"x").unwrap();
+        }
+        // The root itself is what the user picked: it is walked even though it matches.
+        let picked = walk(&tmp.join("node_modules"), true, &Exclusions::new(&["node_modules".into(), "a".into()]));
+        assert_eq!(rels(&picked), vec!["node_modules".to_string(), "node_modules/x.txt".into()]);
+        let all = rels(&walk(&tmp, true, &Exclusions::new(&["node_modules".into(), "thumbs.db".into()])));
+        assert!(all.iter().all(|r| !r.contains("node_modules") && !r.contains("Thumbs.db")), "{all:?}");
+        assert!(all.iter().any(|r| r.ends_with("src/main.rs")), "{all:?}");
+    }
+
+    #[test]
+    fn copy_into_skips_excluded() {
+        let tmp = scratch("copy-ex");
+        let src = tmp.join("proj");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("keep.txt"), b"k").unwrap();
+        std::fs::write(src.join("skip.tmp"), b"s").unwrap();
+        let dst = tmp.join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let (files, errors) = copy_into(std::slice::from_ref(&src), &dst, &Exclusions::new(&["*.tmp".into()]));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(files, 1);
+        assert!(dst.join("proj/keep.txt").exists() && !dst.join("proj/skip.tmp").exists());
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("swftp-copy-test-{name}-{}", std::process::id()));
@@ -287,7 +328,7 @@ mod copy_tests {
         std::fs::create_dir_all(&dst).unwrap();
         std::fs::write(dst.join("loose.txt"), "already here").unwrap();
 
-        let (files, errors) = copy_into(&[src.join("folder"), src.join("loose.txt")], &dst);
+        let (files, errors) = copy_into(&[src.join("folder"), src.join("loose.txt")], &dst, &Exclusions::default());
         assert_eq!((files, errors.len()), (3, 0), "{errors:?}");
         assert_eq!(std::fs::read_to_string(dst.join("folder/a.txt")).unwrap(), "a");
         assert_eq!(std::fs::read_to_string(dst.join("folder/inner/b.txt")).unwrap(), "b");
@@ -298,7 +339,7 @@ mod copy_tests {
         // Dropping a folder whose name has a dot onto itself again keeps the dot in place.
         std::fs::create_dir_all(src.join("my.photos")).unwrap();
         std::fs::create_dir_all(dst.join("my.photos")).unwrap();
-        let (_, errors) = copy_into(&[src.join("my.photos")], &dst);
+        let (_, errors) = copy_into(&[src.join("my.photos")], &dst, &Exclusions::default());
         assert!(errors.is_empty(), "{errors:?}");
         assert!(dst.join("my.photos (1)").is_dir());
         let _ = std::fs::remove_dir_all(&root);
@@ -308,7 +349,7 @@ mod copy_tests {
     fn refuses_to_copy_a_folder_into_itself() {
         let root = scratch("self");
         std::fs::create_dir_all(root.join("f/sub")).unwrap();
-        let (files, errors) = copy_into(&[root.join("f")], &root.join("f/sub"));
+        let (files, errors) = copy_into(&[root.join("f")], &root.join("f/sub"), &Exclusions::default());
         assert_eq!(files, 0);
         assert_eq!(errors.len(), 1);
         assert!(!root.join("f/sub/f").exists());

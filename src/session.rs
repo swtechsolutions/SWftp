@@ -11,6 +11,7 @@ use anyhow::Result;
 use tokio::sync::mpsc;
 
 use crate::backend::{Backend, LogLevel, TransferCtl};
+use crate::exclude::Exclusions;
 use crate::model::Entry;
 use crate::remote::{self, Capabilities, Conn, ConnectParams, TreeItem};
 
@@ -22,8 +23,9 @@ pub enum SessionCmd {
     Chmod { items: Vec<(String, bool)>, mode: u32, recursive: bool, apply_to: ChmodApply },
     CreateFile { path: String },
     Raw(String),
-    /// Walk folders for download. Setting `cancel` stops the walk after the folder being listed.
-    Tree { id: u64, roots: Vec<(String, bool)>, cancel: Arc<AtomicBool> },
+    /// Walk folders for download, skipping `exclusions` inside them. Setting `cancel` stops
+    /// the walk after the folder being listed.
+    Tree { id: u64, roots: Vec<(String, bool)>, exclusions: Exclusions, cancel: Arc<AtomicBool> },
     Find { root: String, pattern: String },
     Disconnect,
 }
@@ -276,7 +278,7 @@ async fn exec(conn: &mut Conn, cmd: &SessionCmd, cx: &Ctx) -> Result<()> {
             cx.be.log(LogLevel::Response, &cx.label, reply.clone());
             cx.send(SessionEvent::RawReply(reply));
         }
-        SessionCmd::Tree { id, roots, cancel } => {
+        SessionCmd::Tree { id, roots, exclusions, cancel } => {
             let mut items = Vec::new();
             let mut last = std::time::Instant::now();
             for (p, is_dir) in roots {
@@ -285,7 +287,7 @@ async fn exec(conn: &mut Conn, cmd: &SessionCmd, cx: &Ctx) -> Result<()> {
                 }
                 let name = crate::model::rname(p).to_string();
                 if *is_dir {
-                    remote::walk_each(conn, p, &name, &mut items, cx.follow_links, |out| {
+                    remote::walk_each(conn, p, &name, &mut items, cx.follow_links, exclusions, |out| {
                         if out.len() >= 1000 || (!out.is_empty() && last.elapsed() >= Duration::from_millis(250)) {
                             cx.send(SessionEvent::Tree { id: *id, items: std::mem::take(out), done: false });
                             last = std::time::Instant::now();
