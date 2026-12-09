@@ -851,6 +851,12 @@ fn under<'a>(tree: &'a Tree, folder: &str) -> impl Iterator<Item = (&'a str, &'a
 
 /// Turns a plan into the ordered operations to run: mkdirs shallow first,
 /// transfers, file deletes, then folder removals deepest first.
+///
+/// The order is only the order they are queued in. With more than one transfer at a time a
+/// delete can start while transfers still run; the only hard wait is a folder removal waiting
+/// for the items inside it (`TransferQueue::waits`). That is safe because a plan never both
+/// copies and deletes one path. Anything that needs a delete to follow a transfer must add a
+/// wait for it.
 pub fn ops(plan: &Plan, local: &Tree, remote: &Tree) -> Vec<Op> {
     let (mut mkdirs, mut moves, mut files, mut dirs) = (vec![], vec![], vec![], vec![]);
     for it in plan.items.iter().filter(|i| i.checked) {
