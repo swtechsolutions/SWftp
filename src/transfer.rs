@@ -945,10 +945,19 @@ async fn remote_target(conn: &mut Conn, path: &str, expect: &Expect) -> Result<T
     })
 }
 
-/// The state of a just-written remote file, as a sync record keeps it.
+/// The state of a just-written remote file, as a sync record keeps it: as the next scan will
+/// see it. Without exact listing times (FTP without MLSD) that is the parent's listing, since
+/// `stat` (MDTM) can differ from LIST by the server's time zone; `stat` answers otherwise.
 async fn remote_state_after(conn: &mut Conn, path: &str) -> Option<FileState> {
+    let precision = conn.mtime_precision();
+    if precision != TimePrecision::Seconds
+        && let Ok((entries, _)) = conn.list_for_sync(&rparent(path)).await
+    {
+        let name = crate::model::rname(path);
+        return entries.iter().find(|e| e.name == name && !e.is_dir()).map(|e| remote_file_state(e, precision));
+    }
     match conn.stat(path).await {
-        Ok(Some(e)) if !e.is_dir() => Some(remote_file_state(&e, conn.mtime_precision())),
+        Ok(Some(e)) if !e.is_dir() => Some(remote_file_state(&e, precision)),
         _ => None,
     }
 }
@@ -1287,6 +1296,9 @@ mod tests {
         markers: BTreeSet<String>,
         mkdirs: Vec<String>,
         minutes: bool,
+        /// Seconds `stat` adds to a file's time: FTP's MDTM (true UTC) against a LIST in the
+        /// server's local time.
+        stat_shift: i64,
     }
 
     impl MemFs {
@@ -1329,7 +1341,8 @@ mod tests {
             Ok(out)
         }
         async fn stat(&mut self, path: &str) -> Result<Option<crate::model::Entry>> {
-            Ok(self.files.get(path).map(|&(size, m)| Self::entry(crate::model::rname(path), size, m)))
+            let shift = chrono::Duration::seconds(self.stat_shift);
+            Ok(self.files.get(path).map(|&(size, m)| Self::entry(crate::model::rname(path), size, m.map(|t| t + shift))))
         }
         async fn mkdir(&mut self, path: &str) -> Result<()> {
             self.mkdirs.push(path.into());
@@ -1408,6 +1421,24 @@ mod tests {
         assert!(block_on(remote_matches(&mut conn, "/b/f", &Expect::File(was))).unwrap());
     }
 
+    #[test]
+    fn uploaded_state_is_what_the_next_scan_lists() {
+        use chrono::TimeZone;
+        let t = Local.with_ymd_and_hms(2024, 5, 1, 12, 30, 0).unwrap();
+        let listed = FileState { size: 3, mtime: Some(t.timestamp()), precision: TimePrecision::Minutes };
+        // LIST-only FTP: the record must hold the listing's time, or the next two-way sync
+        // sees every uploaded file as changed on the server.
+        let mut fs = MemFs { minutes: true, stat_shift: 3 * 3600, ..Default::default() };
+        fs.files.insert("/b/f".into(), (3, Some(t)));
+        let mut conn: Conn = Box::new(fs);
+        assert_eq!(block_on(remote_state_after(&mut conn, "/b/f")), Some(listed));
+        // Exact times (MLSD, SFTP, S3): stat answers.
+        let mut fs = MemFs { stat_shift: 7, ..Default::default() };
+        fs.files.insert("/b/f".into(), (3, Some(t)));
+        let mut conn: Conn = Box::new(fs);
+        let got = block_on(remote_state_after(&mut conn, "/b/f")).unwrap();
+        assert_eq!(got.mtime, Some(t.timestamp() + 7));
+    }
     fn params(name: &str) -> Arc<ConnectParams> {
         let site = Site { name: name.into(), host: "example.com".into(), fallback_password: Some("hunter2".into()), ..Site::default() };
         Arc::new(ConnectParams { site, password: "hunter2".into() })
