@@ -23,6 +23,8 @@ type Stream = AsyncRustlsFtpStream;
 pub struct FtpFs {
     s: Stream,
     mlsd: bool,
+    /// Whether `LIST -a` shows hidden files on this server; `None` until a sync scan checked.
+    list_a: Option<bool>,
     /// Current transfer type is ASCII (otherwise binary).
     ascii: bool,
     be: Backend,
@@ -242,7 +244,7 @@ impl FtpFs {
             Err(_) => false,
         };
 
-        Ok(Self { s, mlsd, ascii: false, be: be.clone(), label })
+        Ok(Self { s, mlsd, list_a: None, ascii: false, be: be.clone(), label })
     }
 
     /// Switch between ASCII (TYPE A) and binary (TYPE I) when needed.
@@ -321,6 +323,74 @@ impl FtpFs {
         }
         Ok((self.s.list(None).await?, false))
     }
+
+    /// Like [`Self::list_lines`], but a plain LIST (which hides dot files) is never used: without
+    /// MLSD it is `LIST -a`, checked against plain LIST the first time (at the scan's root).
+    async fn list_lines_for_sync(&mut self, path: &str) -> Result<(Vec<String>, bool)> {
+        self.s.cwd(path).await.with_context(|| format!("Could not change directory to {path}"))?;
+        if self.mlsd {
+            match self.s.mlsd(None).await {
+                Ok(lines) => return Ok((lines, true)),
+                Err(e) => {
+                    self.be.log(LogLevel::Status, &self.label, format!("MLSD failed ({e}), using LIST"));
+                    self.mlsd = false;
+                }
+            }
+        }
+        match self.list_a {
+            Some(true) => Ok((self.s.list(Some("-a")).await?, false)),
+            Some(false) => bail!(NO_HIDDEN_LISTING),
+            None => {
+                let plain = self.s.list(None).await?;
+                let (verdict, with_a) = judge_list_a(&plain, self.s.list(Some("-a")).await)?;
+                match verdict {
+                    ListA::Untrusted => {
+                        self.list_a = Some(false);
+                        bail!(NO_HIDDEN_LISTING);
+                    }
+                    ListA::Trusted => {
+                        self.list_a = Some(true);
+                        self.be.log(LogLevel::Status, &self.label, "No MLSD: using LIST -a to include hidden files");
+                    }
+                    // An empty folder proves nothing: check again at the next folder.
+                    ListA::Unproven => {}
+                }
+                Ok((with_a, false))
+            }
+        }
+    }
+
+    /// Entries from listing lines, and whether every line was understood. `strict` (sync scans)
+    /// reads LIST lines only as Unix or DOS listings: the lenient parser takes any line it
+    /// doesn't understand as a file named after the whole line, hiding the real name.
+    fn parse_lines(lines: Vec<String>, mlsd: bool, strict: bool) -> (Vec<Entry>, bool) {
+        let mut out = Vec::with_capacity(lines.len());
+        let mut complete = true;
+        for line in lines {
+            let parsed = if mlsd {
+                suppaftp::list::ListParser::parse_mlsd(&line)
+            } else if strict {
+                strict_list_line(&line)
+            } else {
+                FtpFile::from_str(&line)
+            };
+            match parsed {
+                Ok(f) => {
+                    if f.name() == "." || f.name() == ".." {
+                        continue;
+                    }
+                    out.push(Self::convert(&f));
+                }
+                Err(_) => {
+                    if !line.starts_with("total ") && !line.trim().is_empty() {
+                        log::debug!("Unparsed listing line: {line}");
+                        complete = false;
+                    }
+                }
+            }
+        }
+        (out, complete)
+    }
 }
 
 fn jiff_to_local(dt: impl std::fmt::Display) -> Option<DateTime<Local>> {
@@ -345,25 +415,20 @@ impl RemoteFs for FtpFs {
     async fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
         self.be.log(LogLevel::Command, &self.label, format!("Listing {path}"));
         let (lines, mlsd) = self.list_lines(path).await?;
-        let mut out = Vec::with_capacity(lines.len());
-        for line in lines {
-            let parsed = if mlsd { suppaftp::list::ListParser::parse_mlsd(&line) } else { FtpFile::from_str(&line) };
-            match parsed {
-                Ok(f) => {
-                    if f.name() == "." || f.name() == ".." {
-                        continue;
-                    }
-                    out.push(Self::convert(&f));
-                }
-                Err(_) => {
-                    if !line.starts_with("total ") && !line.trim().is_empty() {
-                        log::debug!("Unparsed listing line: {line}");
-                    }
-                }
-            }
-        }
+        let (out, _) = Self::parse_lines(lines, mlsd, false);
         self.be.log(LogLevel::Status, &self.label, format!("Directory listing of {path} successful ({} entries)", out.len()));
         Ok(out)
+    }
+
+    async fn list_for_sync(&mut self, path: &str) -> Result<(Vec<Entry>, bool)> {
+        self.be.log(LogLevel::Command, &self.label, format!("Listing {path}"));
+        let (lines, mlsd) = self.list_lines_for_sync(path).await?;
+        let (out, complete) = Self::parse_lines(lines, mlsd, true);
+        if !complete {
+            self.be.log(LogLevel::Error, &self.label, format!("Some lines of the listing of {path} couldn't be read; it won't be synced"));
+        }
+        self.be.log(LogLevel::Status, &self.label, format!("Directory listing of {path} successful ({} entries)", out.len()));
+        Ok((out, complete))
     }
 
     async fn stat(&mut self, path: &str) -> Result<Option<Entry>> {
@@ -484,11 +549,122 @@ impl RemoteFs for FtpFs {
         Ok(())
     }
 
+    fn mtime_precision(&self) -> crate::sync::TimePrecision {
+        if self.mlsd { crate::sync::TimePrecision::Seconds } else { crate::sync::TimePrecision::Minutes }
+    }
+
     async fn keepalive(&mut self) -> Result<()> {
         Ok(self.s.noop().await?)
     }
 
     async fn close(&mut self) {
         let _ = self.s.quit().await;
+    }
+}
+/// A LIST line as a Unix or DOS listing entry.
+fn strict_list_line(line: &str) -> Result<FtpFile, suppaftp::list::ParseError> {
+    suppaftp::list::ListParser::parse_posix(line).or_else(|_| suppaftp::list::ListParser::parse_dos(line))
+}
+
+/// The names in LIST lines, leaving out "." and ".." and lines that don't parse.
+fn listed_names(lines: &[String]) -> std::collections::BTreeSet<String> {
+    lines
+        .iter()
+        .filter_map(|l| strict_list_line(l).ok())
+        .map(|f| f.name().to_string())
+        .filter(|n| n != "." && n != "..")
+        .collect()
+}
+
+/// Whether `LIST -a` can be trusted to show hidden entries: it worked, and it lists at least
+/// everything plain `LIST` does. A server that takes "-a" as a file name lists nothing (or
+/// fails), which is caught here unless the folder is empty either way.
+fn list_a_trusted(plain: &[String], with_a: Option<&[String]>) -> bool {
+    let Some(with_a) = with_a else { return false };
+    listed_names(plain).is_subset(&listed_names(with_a))
+}
+
+/// What a first `LIST -a` showed about the server.
+#[derive(Debug, PartialEq)]
+enum ListA {
+    Trusted,
+    Untrusted,
+    /// The folder was empty either way: ask again at the next one.
+    Unproven,
+}
+
+/// Judges `LIST -a` against plain `LIST` of the same folder, returning the `-a` lines.
+fn judge_list_a(plain: &[String], with_a: std::result::Result<Vec<String>, FtpError>) -> Result<(ListA, Vec<String>)> {
+    let with_a = match with_a {
+        Ok(v) => Some(v),
+        // The server answered "-a" with a refusal: final for this connection. A data
+        // connection failure (425/426) or a network error says nothing about "-a".
+        Err(FtpError::UnexpectedResponse(r)) if !matches!(r.status.code(), 425 | 426) => None,
+        Err(e) => return Err(anyhow!(e).context("Could not list the folder")),
+    };
+    let verdict = if !list_a_trusted(plain, with_a.as_deref()) {
+        ListA::Untrusted
+    } else if listed_names(plain).is_empty() {
+        ListA::Unproven
+    } else {
+        ListA::Trusted
+    };
+    Ok((verdict, with_a.unwrap_or_default()))
+}
+/// Why a sync scan refuses a server without MLSD whose `LIST -a` can't be trusted.
+const NO_HIDDEN_LISTING: &str = "This FTP server can't list hidden files (no MLSD or LIST -a), so it can't be synced safely.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(names: &[&str]) -> Vec<String> {
+        let mut v = vec!["total 12".to_string()];
+        v.extend(names.iter().map(|n| format!("-rw-r--r--    1 user     group         5 May  6 12:30 {n}")));
+        v
+    }
+
+    #[test]
+    fn list_a_trusted_needs_a_superset() {
+        let plain = lines(&["a.txt", "b.txt"]);
+        // `ls -a` style: adds "." / ".." and hidden files.
+        assert!(list_a_trusted(&plain, Some(&lines(&[".", "..", ".htaccess", "a.txt", "b.txt"]))));
+        // A server that ignores the flag lists the same names.
+        assert!(list_a_trusted(&plain, Some(&plain)));
+        // "-a" taken as a (missing) file name: nothing, an error, or something else.
+        assert!(!list_a_trusted(&plain, Some(&[])));
+        assert!(!list_a_trusted(&plain, None));
+        assert!(!list_a_trusted(&plain, Some(&lines(&["a.txt"]))));
+        assert!(!list_a_trusted(&plain, Some(&["ls: -a: No such file or directory".to_string()])));
+        // An empty folder can't tell either way, but there is nothing to miss in it.
+        assert!(list_a_trusted(&lines(&[]), Some(&[])));
+    }
+
+    #[test]
+    fn list_a_failure_is_only_final_when_the_server_answered() {
+        let plain = lines(&["a.txt"]);
+        let reply = |code: u32| Err(FtpError::UnexpectedResponse(suppaftp::types::Response { status: Status::from(code), body: vec![] }));
+        // The server refused "-a": remembered for the connection.
+        assert_eq!(judge_list_a(&plain, reply(550)).unwrap().0, ListA::Untrusted);
+        assert_eq!(judge_list_a(&plain, reply(501)).unwrap().0, ListA::Untrusted);
+        // A data connection or network hiccup proves nothing: the scan fails, the next one asks again.
+        assert!(judge_list_a(&plain, reply(425)).is_err());
+        assert!(judge_list_a(&plain, reply(426)).is_err());
+        assert!(judge_list_a(&plain, Err(FtpError::ConnectionError(std::io::Error::other("reset")))).is_err());
+        // Listings as before.
+        let a = lines(&[".", "..", ".htaccess", "a.txt"]);
+        assert_eq!(judge_list_a(&plain, Ok(a.clone())).unwrap(), (ListA::Trusted, a));
+        assert_eq!(judge_list_a(&plain, Ok(lines(&[]))).unwrap().0, ListA::Untrusted);
+        assert_eq!(judge_list_a(&lines(&[]), Ok(lines(&[]))).unwrap().0, ListA::Unproven);
+    }
+    #[test]
+    fn sync_listing_with_an_unparsable_line_is_incomplete() {
+        let mut l = lines(&["a.txt"]);
+        l.push("some line no parser understands".into());
+        let (entries, complete) = FtpFs::parse_lines(l, false, true);
+        assert!(!complete);
+        assert_eq!(entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["a.txt"]);
+        let (_, complete) = FtpFs::parse_lines(lines(&["a.txt", ".htaccess"]), false, true);
+        assert!(complete);
     }
 }

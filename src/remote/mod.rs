@@ -44,6 +44,12 @@ pub trait RemoteFs: Send {
     /// Initial / home directory after login.
     async fn home(&mut self) -> Result<String>;
     async fn list(&mut self, path: &str) -> Result<Vec<Entry>>;
+    /// A listing for a sync scan, which must see every entry (hidden ones too). The flag is
+    /// false when the listing may be missing entries (a line that couldn't be parsed): the
+    /// scan then treats the folder as unreadable, never as holding fewer files.
+    async fn list_for_sync(&mut self, path: &str) -> Result<(Vec<Entry>, bool)> {
+        Ok((self.list(path).await?, true))
+    }
     /// Returns `None` if the path does not exist.
     async fn stat(&mut self, path: &str) -> Result<Option<Entry>>;
     async fn mkdir(&mut self, path: &str) -> Result<()>;
@@ -62,6 +68,10 @@ pub trait RemoteFs: Send {
     /// Optionally set the modification time of a remote file after upload.
     async fn set_mtime(&mut self, _path: &str, _mtime: std::time::SystemTime) -> Result<()> {
         Ok(())
+    }
+    /// How precisely this connection reports modification times.
+    fn mtime_precision(&self) -> crate::sync::TimePrecision {
+        crate::sync::TimePrecision::Seconds
     }
     async fn keepalive(&mut self) -> Result<()>;
     async fn close(&mut self);
@@ -177,6 +187,99 @@ pub async fn walk_each(
     Ok(())
 }
 
+/// Everything under `root` as a sync tree, keys relative to `root`. Entries matching `ex` are
+/// skipped (`root` itself is never checked). A folder that can't be listed is `Unreadable`,
+/// except `root`, whose failure is an error. `progress` gets the number of files found so far
+/// after each folder; returning false stops the scan with a "cancelled" error.
+pub async fn scan_tree(
+    conn: &mut Conn,
+    root: &str,
+    ex: &Exclusions,
+    follow_links: bool,
+    progress: impl FnMut(usize) -> bool,
+) -> Result<crate::sync::Tree> {
+    scan_dyn(&mut **conn, root, ex, follow_links, progress).await
+}
+
+async fn scan_dyn(
+    conn: &mut dyn RemoteFs,
+    root: &str,
+    ex: &Exclusions,
+    follow_links: bool,
+    mut progress: impl FnMut(usize) -> bool,
+) -> Result<crate::sync::Tree> {
+    use crate::sync::{FileState, Node};
+    let mut tree = crate::sync::Tree::new();
+    let mut files = 0usize;
+    let mut stack = vec![(root.to_string(), String::new(), 0usize)];
+    while let Some((dir, rel, depth)) = stack.pop() {
+        if depth > 64 {
+            tree.insert(rel, Node::Unreadable); // symlink loop guard
+            continue;
+        }
+        let entries = match conn.list_for_sync(&dir).await {
+            Ok((e, true)) => e,
+            Ok((_, false)) if rel.is_empty() => {
+                bail!("The listing of {dir} had lines that couldn't be read, so it can't be synced safely")
+            }
+            Ok((_, false)) => {
+                // Entries may be missing: nothing here may look deleted.
+                tree.insert(rel, Node::Unreadable);
+                continue;
+            }
+            Err(e) if rel.is_empty() => return Err(e),
+            Err(e) => {
+                // One folder refusing is Unreadable, but a dead connection fails everything:
+                // probe the root so the session can reconnect and retry instead.
+                if let Err(probe) = conn.list(root).await {
+                    return Err(probe.context(e));
+                }
+                tree.insert(rel, Node::Unreadable);
+                continue;
+            }
+        };
+        // Asked after the listing: an FTP server without MLSD falls back to LIST during it.
+        let precision = conn.mtime_precision();
+        if !rel.is_empty() {
+            tree.insert(rel.clone(), Node::Dir);
+        }
+        for e in entries {
+            if ex.is_excluded(&e.name) {
+                continue;
+            }
+            let key = if rel.is_empty() { e.name.clone() } else { format!("{rel}/{}", e.name) };
+            if e.is_dir() {
+                if e.is_link() && !follow_links {
+                    // Not followed, but not absent either: nothing under it may be deleted on
+                    // the other side.
+                    tree.insert(key, Node::Unreadable);
+                    continue;
+                }
+                stack.push((rjoin(&dir, &e.name), key, depth + 1));
+            } else {
+                let precision = listed_precision(e.modified.as_ref(), precision);
+                let mtime = e.modified.map(|t| t.timestamp());
+                tree.insert(key, Node::File(FileState { size: e.size, mtime, precision }));
+                files += 1;
+            }
+        }
+        if !progress(files) {
+            bail!("cancelled");
+        }
+    }
+    Ok(tree)
+}
+
+/// The precision of one listed time on a connection with `precision`. A LIST entry showing
+/// only a date (older files) is UTC midnight, as suppaftp parses LIST times as UTC civil time.
+pub fn listed_precision(modified: Option<&chrono::DateTime<chrono::Local>>, precision: crate::sync::TimePrecision) -> crate::sync::TimePrecision {
+    use crate::sync::TimePrecision;
+    match modified {
+        Some(t) if precision == TimePrecision::Minutes && t.naive_utc().time() == chrono::NaiveTime::MIN => TimePrecision::Day,
+        _ => precision,
+    }
+}
+
 /// Recursively delete a remote path.
 pub async fn delete_recursive(conn: &mut Conn, path: &str, is_dir: bool, be: &Backend, label: &str) -> Result<()> {
     if !is_dir {
@@ -205,4 +308,236 @@ pub async fn delete_recursive(conn: &mut Conn, path: &str, is_dir: bool, be: &Ba
         conn.delete_dir(&d).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use std::collections::{HashMap, HashSet};
+
+    use chrono::{Local, TimeZone, Utc};
+
+    use super::*;
+    use crate::model::EntryKind;
+    use crate::sync::{FileState, Node, TimePrecision};
+
+    /// A remote with scripted folders. Listing a folder in `failing` is an error; the root fails
+    /// from its `root_fails_from`th listing on; listing `flip_on` makes the precision Minutes.
+    #[derive(Default)]
+    struct Fake {
+        dirs: HashMap<String, Vec<Entry>>,
+        failing: HashSet<String>,
+        root: String,
+        root_lists: usize,
+        root_fails_from: Option<usize>,
+        flip_on: Option<String>,
+        minutes: bool,
+        /// Folders whose sync listing had a line that couldn't be parsed.
+        incomplete: HashSet<String>,
+    }
+
+    /// `h:m` is UTC civil time, as suppaftp parses LIST times.
+    fn entry(name: &str, kind: EntryKind, h: u32, m: u32) -> Entry {
+        let modified = Some(Utc.with_ymd_and_hms(2024, 5, 6, h, m, 0).unwrap().with_timezone(&Local));
+        Entry { name: name.into(), kind, size: 5, modified, perms: None, owner: None }
+    }
+    fn file(name: &str) -> Entry {
+        entry(name, EntryKind::File, 12, 30)
+    }
+    fn dir(name: &str) -> Entry {
+        entry(name, EntryKind::Dir, 12, 30)
+    }
+
+    #[async_trait]
+    impl RemoteFs for Fake {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        async fn home(&mut self) -> Result<String> {
+            Ok("/".into())
+        }
+        async fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
+            if path == self.root {
+                self.root_lists += 1;
+                if self.root_fails_from.is_some_and(|n| self.root_lists >= n) {
+                    bail!("root gone");
+                }
+            }
+            if self.flip_on.as_deref() == Some(path) {
+                self.minutes = true;
+            }
+            if self.failing.contains(path) {
+                bail!("permission denied");
+            }
+            self.dirs.get(path).cloned().ok_or_else(|| anyhow::anyhow!("no such folder {path}"))
+        }
+        async fn list_for_sync(&mut self, path: &str) -> Result<(Vec<Entry>, bool)> {
+            let entries = self.list(path).await?;
+            Ok((entries, !self.incomplete.contains(path)))
+        }
+        async fn stat(&mut self, _path: &str) -> Result<Option<Entry>> {
+            Ok(None)
+        }
+        async fn mkdir(&mut self, _path: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_file(&mut self, _path: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_dir(&mut self, _path: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn rename(&mut self, _from: &str, _to: &str, _is_dir: bool) -> Result<()> {
+            Ok(())
+        }
+        async fn download(&mut self, _r: &str, _l: &Path, _o: u64, _c: &TransferCtl) -> Result<()> {
+            Ok(())
+        }
+        async fn upload(&mut self, _l: &Path, _r: &str, _o: u64, _c: &TransferCtl) -> Result<()> {
+            Ok(())
+        }
+        fn mtime_precision(&self) -> TimePrecision {
+            if self.minutes { TimePrecision::Minutes } else { TimePrecision::Seconds }
+        }
+        async fn keepalive(&mut self) -> Result<()> {
+            Ok(())
+        }
+        async fn close(&mut self) {}
+    }
+
+    fn fake(root_entries: Vec<Entry>) -> Fake {
+        let mut f = Fake { root: "/r".into(), ..Default::default() };
+        f.dirs.insert("/r".into(), root_entries);
+        f
+    }
+
+    fn scan(f: &mut Fake, ex: &Exclusions, progress: impl FnMut(usize) -> bool) -> Result<crate::sync::Tree> {
+        scan_links(f, ex, true, progress)
+    }
+
+    fn scan_links(f: &mut Fake, ex: &Exclusions, follow: bool, mut progress: impl FnMut(usize) -> bool) -> Result<crate::sync::Tree> {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(scan_dyn(f, "/r", ex, follow, &mut progress))
+    }
+
+    #[test]
+    fn incomplete_listing_marks_folder_unreadable() {
+        let mut f = fake(vec![dir("site"), file("a.txt")]);
+        f.dirs.insert("/r/site".into(), vec![file("index.html")]);
+        f.incomplete.insert("/r/site".into());
+        let t = scan(&mut f, &Exclusions::default(), |_| true).unwrap();
+        assert_eq!(t["site"], Node::Unreadable);
+        assert!(!t.contains_key("site/index.html"), "{t:?}");
+        assert!(t.contains_key("a.txt"));
+    }
+
+    #[test]
+    fn incomplete_root_listing_is_an_error() {
+        let mut f = fake(vec![file("a.txt")]);
+        f.incomplete.insert("/r".into());
+        assert!(scan(&mut f, &Exclusions::default(), |_| true).is_err());
+    }
+
+    #[test]
+    fn two_way_never_deletes_what_an_incomplete_listing_missed() {
+        use crate::sync::{Action, Record, SyncMode, SyncOptions, build_plan};
+        // The server's listing of "site" lost `.htaccess` (hidden, or a line that didn't parse).
+        let mut f = fake(vec![dir("site")]);
+        f.dirs.insert("/r/site".into(), vec![file("index.html")]);
+        f.incomplete.insert("/r/site".into());
+        let remote = scan(&mut f, &Exclusions::default(), |_| true).unwrap();
+        let st = FileState { size: 5, mtime: Some(1), precision: TimePrecision::Seconds };
+        let mut local = crate::sync::Tree::new();
+        local.insert("site".into(), Node::Dir);
+        local.insert("site/.htaccess".into(), Node::File(st));
+        local.insert("site/index.html".into(), Node::File(st));
+        let mut record = Record::default();
+        record.dirs.insert("site".into());
+        record.files.insert("site/.htaccess".into(), (st, st));
+        record.files.insert("site/index.html".into(), (st, st));
+        let plan = build_plan(&local, &remote, Some(&record), SyncOptions { mode: SyncMode::TwoWay, delete: false }, false);
+        assert!(!plan.items.iter().any(|i| matches!(i.action, Action::DeleteLocal | Action::DeleteRemote)), "{:?}", plan.items);
+    }
+
+    #[test]
+    fn folder_link_not_followed_is_unreadable() {
+        let mut f = fake(vec![entry("ln", EntryKind::Link { to_dir: true }, 1, 0), file("a.txt")]);
+        let t = scan_links(&mut f, &Exclusions::default(), false, |_| true).unwrap();
+        assert_eq!(t["ln"], Node::Unreadable);
+        assert!(t.contains_key("a.txt"));
+    }
+
+    fn prec(t: &crate::sync::Tree, key: &str) -> TimePrecision {
+        match &t[key] {
+            Node::File(FileState { precision, .. }) => *precision,
+            n => panic!("{key}: {n:?}"),
+        }
+    }
+
+    #[test]
+    fn unreadable_subfolder_is_marked_and_siblings_scanned() {
+        let mut f = fake(vec![dir("bad"), dir("good")]);
+        f.dirs.insert("/r/good".into(), vec![file("x.txt")]);
+        f.failing.insert("/r/bad".into());
+        let t = scan(&mut f, &Exclusions::default(), |_| true).unwrap();
+        assert_eq!(t["bad"], Node::Unreadable);
+        assert_eq!(t["good"], Node::Dir);
+        assert!(t.contains_key("good/x.txt"), "{t:?}");
+    }
+
+    #[test]
+    fn root_list_failure_is_an_error() {
+        let mut f = fake(vec![]);
+        f.failing.insert("/r".into());
+        assert!(scan(&mut f, &Exclusions::default(), |_| true).is_err());
+    }
+
+    #[test]
+    fn dead_connection_mid_scan_is_an_error_not_unreadable() {
+        let mut f = fake(vec![dir("a")]);
+        f.failing.insert("/r/a".into());
+        f.root_fails_from = Some(2); // the probe of the root fails too
+        assert!(scan(&mut f, &Exclusions::default(), |_| true).is_err());
+    }
+
+    #[test]
+    fn excluded_folder_is_pruned_with_its_subtree() {
+        // "node_modules" isn't scripted, so listing it would make it Unreadable.
+        let mut f = fake(vec![dir("node_modules"), file("keep.txt"), file("skip.tmp")]);
+        let ex = Exclusions::new(&["node_modules".into(), "*.tmp".into()]);
+        let t = scan(&mut f, &ex, |_| true).unwrap();
+        assert_eq!(t.keys().map(|k| k.as_str()).collect::<Vec<_>>(), vec!["keep.txt"]);
+    }
+
+    #[test]
+    fn minutes_precision_marks_midnight_as_day() {
+        let mut f = fake(vec![entry("mid.txt", EntryKind::File, 0, 0), entry("late.txt", EntryKind::File, 0, 1)]);
+        f.minutes = true;
+        let t = scan(&mut f, &Exclusions::default(), |_| true).unwrap();
+        assert_eq!(prec(&t, "mid.txt"), TimePrecision::Day);
+        assert_eq!(prec(&t, "late.txt"), TimePrecision::Minutes);
+    }
+
+    #[test]
+    fn precision_change_mid_scan_is_picked_up() {
+        let mut f = fake(vec![dir("d"), entry("a.txt", EntryKind::File, 0, 1)]);
+        f.dirs.insert("/r/d".into(), vec![entry("b.txt", EntryKind::File, 0, 0)]);
+        f.flip_on = Some("/r/d".into()); // listing "d" falls back to plain LIST
+        let t = scan(&mut f, &Exclusions::default(), |_| true).unwrap();
+        assert_eq!(prec(&t, "a.txt"), TimePrecision::Seconds);
+        assert_eq!(prec(&t, "d/b.txt"), TimePrecision::Day);
+    }
+
+    #[test]
+    fn progress_counts_up_and_false_cancels() {
+        let mut f = fake(vec![dir("d1"), dir("d2"), file("r.txt")]);
+        f.dirs.insert("/r/d1".into(), vec![file("a")]);
+        f.dirs.insert("/r/d2".into(), vec![file("b")]);
+        let mut seen = Vec::new();
+        let r = scan(&mut f, &Exclusions::default(), |n| {
+            seen.push(n);
+            seen.len() < 2
+        });
+        assert_eq!(seen, vec![1, 2]);
+        assert!(format!("{:#}", r.unwrap_err()).contains("cancelled"));
+    }
 }

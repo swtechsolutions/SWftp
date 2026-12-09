@@ -157,11 +157,135 @@ pub fn walk(root: &Path, show_hidden: bool, ex: &Exclusions) -> Vec<LocalItem> {
     out
 }
 
+/// What `stat` found for a file-or-link entry.
+struct StatInfo {
+    is_dir: bool,
+    size: u64,
+    mtime: Option<i64>,
+}
+
+enum EntryCheck {
+    /// A real folder: scan it.
+    Dir,
+    /// A link (or junction) to a folder, or a link whose target is gone: not followed, and
+    /// recorded as unreadable so nothing under the same name on the other side can look deleted.
+    Link,
+    File(crate::sync::FileState),
+    /// The entry exists but couldn't be examined, so its folder can't be trusted.
+    Unreadable,
+}
+
+/// Decide what to do with one directory entry. `kind` is `(is_dir, is_symlink)` from the entry
+/// itself (not following links); `stat` follows links.
+fn check_entry(kind: std::io::Result<(bool, bool)>, stat: impl FnOnce() -> std::io::Result<StatInfo>) -> EntryCheck {
+    let Ok((is_dir, is_symlink)) = kind else { return EntryCheck::Unreadable };
+    if is_dir {
+        return EntryCheck::Dir;
+    }
+    match stat() {
+        Ok(m) if m.is_dir => EntryCheck::Link,
+        Ok(m) => EntryCheck::File(crate::sync::FileState {
+            size: m.size,
+            mtime: m.mtime,
+            precision: crate::sync::TimePrecision::Seconds,
+        }),
+        // A link whose target is gone is reported, not left out: absent, the other side's copy
+        // would be deleted. A real file we can't stat must not look deleted either.
+        Err(_) if is_symlink => EntryCheck::Link,
+        Err(_) => EntryCheck::Unreadable,
+    }
+}
+
+/// Everything under `root` as a sync tree, keys relative to `root`. Hidden files are included;
+/// entries matching `ex` are skipped (`root` itself is never checked). Folder links (and
+/// junctions) are not followed, and links whose target is gone are not skipped: each is `Unreadable`. A subfolder that can't be read is `Unreadable`; `root` failing is an error.
+pub fn scan_tree(
+    root: &Path,
+    ex: &Exclusions,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<crate::sync::Tree> {
+    use crate::sync::Node;
+    let mut tree = crate::sync::Tree::new();
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, rel)) = stack.pop() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if rel.is_empty() => return Err(e),
+            Err(_) => {
+                tree.insert(rel, Node::Unreadable);
+                continue;
+            }
+        };
+        if !rel.is_empty() {
+            tree.insert(rel.clone(), Node::Dir);
+        }
+        // Any entry we can't examine makes the whole folder untrustworthy: nothing under it
+        // may be deleted on either side.
+        let mut bad: Option<std::io::Error> = None;
+        for item in rd {
+            let item = match item {
+                Ok(i) => i,
+                Err(e) => {
+                    bad = Some(e);
+                    continue;
+                }
+            };
+            let name = item.file_name().to_string_lossy().to_string();
+            if ex.is_excluded(&name) {
+                continue;
+            }
+            let key = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            let p = item.path();
+            let kind = item.file_type().map(|ft| (ft.is_dir(), ft.is_symlink()));
+            let check = check_entry(kind, || {
+                let m = std::fs::metadata(&p)?;
+                let mtime = m.modified().ok().map(|t| DateTime::<chrono::Utc>::from(t).timestamp());
+                Ok(StatInfo { is_dir: m.is_dir(), size: m.len(), mtime })
+            });
+            match check {
+                EntryCheck::Dir => stack.push((p, key)),
+                EntryCheck::Link => {
+                    tree.insert(key, Node::Unreadable);
+                }
+                EntryCheck::File(f) => {
+                    tree.insert(key, Node::File(f));
+                }
+                EntryCheck::Unreadable => bad = Some(std::io::Error::other(format!("can't read {}", p.display()))),
+            }
+        }
+        if let Some(e) = bad {
+            if rel.is_empty() {
+                return Err(e);
+            }
+            tree.insert(rel, Node::Unreadable);
+        }
+    }
+    Ok(tree)
+}
+
 pub fn delete(path: &Path, to_trash: bool) -> Result<()> {
+    delete_reporting(path, to_trash, |msg| log::warn!("{msg}"))
+}
+
+/// Like [`delete`], but `on_fallback` hears about a failed move to the trash (the item is then
+/// deleted permanently), so a caller can tell the user.
+pub fn delete_reporting(path: &Path, to_trash: bool, on_fallback: impl FnOnce(String)) -> Result<()> {
+    delete_with(path, to_trash, |p| trash::delete(p).map_err(|e| e.to_string()), on_fallback)
+}
+
+fn delete_with(
+    path: &Path,
+    to_trash: bool,
+    trash: impl FnOnce(&Path) -> std::result::Result<(), String>,
+    on_fallback: impl FnOnce(String),
+) -> Result<()> {
     if to_trash {
-        match trash::delete(path) {
+        match trash(path) {
             Ok(()) => return Ok(()),
-            Err(e) => log::warn!("Moving to trash failed ({e}); deleting permanently"),
+            Err(e) => on_fallback(format!("Moving {} to the trash failed ({e}); deleting it permanently", path.display())),
         }
     }
     let m = std::fs::symlink_metadata(path)?;
@@ -271,11 +395,116 @@ pub fn reveal(path: &Path) {
 mod copy_tests {
     use super::*;
     use crate::exclude::Exclusions;
+    use std::sync::atomic::AtomicBool;
 
     fn rels(items: &[LocalItem]) -> Vec<String> {
         let mut r: Vec<String> = items.iter().map(|i| i.rel.clone()).collect();
         r.sort();
         r
+    }
+
+    #[test]
+    fn scan_tree_includes_hidden() {
+        let tmp = scratch("scan-hidden");
+        std::fs::create_dir_all(tmp.join("a")).unwrap();
+        for f in [".htaccess", "a/b.txt", "skip.tmp"] {
+            std::fs::write(tmp.join(f), b"xy").unwrap();
+        }
+        let t = scan_tree(&tmp, &Exclusions::new(&["*.tmp".into()]), &AtomicBool::new(false)).unwrap();
+        let keys: Vec<&str> = t.keys().map(|s| s.as_str()).collect();
+        assert_eq!(keys, vec![".htaccess", "a", "a/b.txt"]);
+        assert_eq!(t["a"], crate::sync::Node::Dir);
+        match &t["a/b.txt"] {
+            crate::sync::Node::File(f) => {
+                assert_eq!(f.size, 2);
+                assert!(f.mtime.is_some());
+                assert_eq!(f.precision, crate::sync::TimePrecision::Seconds);
+            }
+            n => panic!("{n:?}"),
+        }
+    }
+
+    fn info(is_dir: bool) -> StatInfo {
+        StatInfo { is_dir, size: 3, mtime: Some(7) }
+    }
+    fn err() -> std::io::Error {
+        std::io::Error::other("boom")
+    }
+
+    #[test]
+    fn check_entry_file_type_failure_is_unreadable() {
+        assert!(matches!(check_entry(Err(err()), || Ok(info(false))), EntryCheck::Unreadable));
+    }
+
+    #[test]
+    fn check_entry_stat_failure_on_real_file_is_unreadable() {
+        assert!(matches!(check_entry(Ok((false, false)), || Err(err())), EntryCheck::Unreadable));
+    }
+
+    #[test]
+    fn check_entry_dangling_link_is_unreadable_not_absent() {
+        // Left out, the file the link stood for would look deleted and the other side's copy
+        // would be deleted with it.
+        assert!(matches!(check_entry(Ok((false, true)), || Err(err())), EntryCheck::Link));
+    }
+
+    #[test]
+    fn check_entry_dir_link_is_unreadable_and_file_kept() {
+        // Not followed, but it must not look absent: the other side's folder would be deleted.
+        assert!(matches!(check_entry(Ok((false, true)), || Ok(info(true))), EntryCheck::Link));
+        assert!(matches!(check_entry(Ok((true, false)), || Err(err())), EntryCheck::Dir));
+        match check_entry(Ok((false, false)), || Ok(info(false))) {
+            EntryCheck::File(f) => assert_eq!((f.size, f.mtime), (3, Some(7))),
+            _ => panic!("expected a file"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scan_tree_marks_a_junction_unreadable() {
+        let tmp = scratch("scan-junction");
+        std::fs::create_dir_all(tmp.join("real")).unwrap();
+        std::fs::write(tmp.join("real/f.txt"), b"x").unwrap();
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(tmp.join("j"))
+            .arg(tmp.join("real"))
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !ok {
+            eprintln!("can't create a junction here; skipped");
+            return;
+        }
+        let t = scan_tree(&tmp, &Exclusions::default(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(t["j"], crate::sync::Node::Unreadable, "{t:?}");
+        assert!(t.contains_key("real/f.txt") && !t.contains_key("j/f.txt"), "{t:?}");
+        let _ = std::fs::remove_dir(tmp.join("j"));
+    }
+
+    #[test]
+    fn trash_failure_is_reported_and_deletes_permanently() {
+        let tmp = scratch("trash-fallback");
+        let f = tmp.join("a.txt");
+        std::fs::write(&f, b"x").unwrap();
+        let mut told = Vec::new();
+        delete_with(&f, true, |_| Err("no trash here".into()), |m| told.push(m)).unwrap();
+        assert!(!f.exists());
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("no trash here") && told[0].contains(&f.display().to_string()), "{told:?}");
+    }
+
+    #[test]
+    fn scan_tree_stops_when_cancelled() {
+        let tmp = scratch("scan-cancel");
+        std::fs::create_dir_all(tmp.join("sub")).unwrap();
+        std::fs::write(tmp.join("sub/a"), "x").unwrap();
+        let e = scan_tree(&tmp, &Exclusions::default(), &AtomicBool::new(true)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::Interrupted);
+    }
+    #[test]
+    fn scan_tree_root_missing_is_err() {
+        let tmp = scratch("scan-missing");
+        assert!(scan_tree(&tmp.join("nope"), &Exclusions::default(), &AtomicBool::new(false)).is_err());
     }
 
     #[test]

@@ -16,5 +16,6 @@ pub mod model;
 pub mod os_drop;
 pub mod remote;
 pub mod session;
+pub mod sync;
 pub mod transfer;
 pub mod ui;

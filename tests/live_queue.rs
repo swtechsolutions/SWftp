@@ -12,19 +12,63 @@ use swftp::exclude::Exclusions;
 use swftp::local;
 use swftp::model::{LogonType, Protocol, rjoin};
 use swftp::remote::{self, ConnectParams};
-use swftp::transfer::{After, Direction, Kind, NewTransfer, Status, TransferQueue};
+use swftp::sync::{Expect, FileState, Node};
+use swftp::transfer::{After, Completed, Direction, Kind, NewTransfer, Status, SyncInfo, TransferQueue};
 
-fn run_queue(q: &mut TransferQueue, be: &Backend, settings: &Settings) {
+fn run_queue(q: &mut TransferQueue, be: &Backend, settings: &Settings) -> Vec<Completed> {
     let start = Instant::now();
+    let mut done = Vec::new();
     loop {
         q.pump(be, settings);
-        q.poll(settings.retries);
+        done.extend(q.poll(settings.retries));
         if q.active.is_empty() {
             break;
         }
         assert!(start.elapsed() < Duration::from_secs(60), "queue did not finish");
         std::thread::sleep(Duration::from_millis(20));
     }
+    done
+}
+
+/// A runtime and backend that trust the test server's host key, and the site to use.
+/// Overwrite prompts are answered "Skip + apply to all" and counted in `prompts`.
+fn connect_setup(addr: &str, prompts: Arc<std::sync::atomic::AtomicUsize>) -> (tokio::runtime::Runtime, Backend, Arc<ConnectParams>) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let be = Backend::new(rt.handle().clone(), egui::Context::default(), 15);
+    let be2 = be.clone();
+    rt.spawn(async move {
+        loop {
+            while let Some(p) = be2.take_prompt() {
+                match p {
+                    Prompt::HostKey { reply, .. } => {
+                        let _ = reply.send(TrustDecision::AcceptOnce);
+                    }
+                    Prompt::Overwrite { reply, .. } => {
+                        prompts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let _ = reply.send(OverwriteReply { action: OverwriteAction::Skip, apply_to_all: true, new_name: None });
+                    }
+                    Prompt::Certificate { reply, .. } => {
+                        let _ = reply.send(TrustDecision::Reject);
+                    }
+                    Prompt::Password { reply, .. } => {
+                        let _ = reply.send(None);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    let (host, port) = addr.rsplit_once(':').unwrap();
+    let site = Site {
+        name: "queue-test".into(),
+        protocol: Protocol::Sftp,
+        host: host.into(),
+        port: port.parse().unwrap(),
+        user: "test".into(),
+        logon: LogonType::Normal,
+        ..Site::default()
+    };
+    (rt, be, Arc::new(ConnectParams { site, password: "test".into() }))
 }
 
 fn write_tree(root: &Path) {
@@ -43,46 +87,9 @@ fn queue_upload_download_tree() {
         println!("SWFTP_SFTP not set; skipping");
         return;
     };
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let be = Backend::new(rt.handle().clone(), egui::Context::default(), 15);
     // answer prompts: trust the host key; for overwrite prompts choose Skip + apply to all
-    let be2 = be.clone();
     let overwrite_prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let op2 = overwrite_prompts.clone();
-    rt.spawn(async move {
-        loop {
-            while let Some(p) = be2.take_prompt() {
-                match p {
-                    Prompt::HostKey { reply, .. } => {
-                        let _ = reply.send(TrustDecision::AcceptOnce);
-                    }
-                    Prompt::Overwrite { reply, .. } => {
-                        op2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        let _ = reply.send(OverwriteReply { action: OverwriteAction::Skip, apply_to_all: true, new_name: None });
-                    }
-                    Prompt::Certificate { reply, .. } => {
-                        let _ = reply.send(TrustDecision::Reject);
-                    }
-                    Prompt::Password { reply, .. } => {
-                        let _ = reply.send(None);
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    });
-
-    let (host, port) = addr.rsplit_once(':').unwrap();
-    let site = Site {
-        name: "queue-test".into(),
-        protocol: Protocol::Sftp,
-        host: host.into(),
-        port: port.parse().unwrap(),
-        user: "test".into(),
-        logon: LogonType::Normal,
-        ..Site::default()
-    };
-    let params = Arc::new(ConnectParams { site, password: "test".into() });
+    let (rt, be, params) = connect_setup(&addr, overwrite_prompts.clone());
     let settings = Settings { concurrent_transfers: 3, ..Settings::default() };
 
     let tmp = std::env::temp_dir().join(format!("swftp-q-{}", uuid::Uuid::new_v4().simple()));
@@ -103,6 +110,7 @@ fn queue_upload_download_tree() {
             after: After::Nothing,
             forced: None,
             remote_mtime: None,
+            sync: None,
         });
     }
     let n = q.active.len();
@@ -147,6 +155,24 @@ fn queue_upload_download_tree() {
         let rels: Vec<&str> = kept.iter().map(|i| i.rel.as_str()).collect();
         assert!(rels.iter().all(|r| !r.contains("/b") && !r.ends_with(".bin")), "{rels:?}");
         assert!(rels.contains(&"tree/top.txt") && rels.contains(&"tree/a") && rels.contains(&"tree/empty-dir"), "{rels:?}");
+
+        // Sync scan: keys relative to the root, sizes as written, and cancel stops it.
+        let scanned = remote::scan_tree(&mut c, &rjoin(&remote_base, "tree"), &Exclusions::default(), true, |_| true)
+            .await
+            .unwrap();
+        assert!(scanned.contains_key("a/b/two.bin") && scanned.contains_key("empty-dir"), "{:?}", scanned.keys());
+        assert!(scanned.keys().all(|k| !k.starts_with("tree/")), "{:?}", scanned.keys());
+        assert_eq!(scanned["empty-dir"], swftp::sync::Node::Dir);
+        for (p, size) in [("top.txt", 50_000u64), ("a/one.bin", 100_000), ("a/b/two.bin", 150_000), ("a/b/c/three.bin", 200_000)] {
+            match &scanned[p] {
+                swftp::sync::Node::File(f) => assert_eq!(f.size, size, "{p}"),
+                n => panic!("{p}: {n:?}"),
+            }
+        }
+        let cancelled = remote::scan_tree(&mut c, &rjoin(&remote_base, "tree"), &Exclusions::default(), true, |_| false).await;
+        assert!(cancelled.is_err(), "a scan told to stop is an error");
+        println!("sync scan: {} entries", scanned.len());
+
         for it in items {
             let mut l = back.clone();
             for part in it.rel.split('/') {
@@ -162,6 +188,7 @@ fn queue_upload_download_tree() {
                 after: After::Nothing,
                 forced: None,
                 remote_mtime: it.modified,
+                sync: None,
             });
         }
         c.close().await;
@@ -187,6 +214,7 @@ fn queue_upload_download_tree() {
             after: After::Nothing,
             forced: None,
             remote_mtime: None,
+            sync: None,
         });
     }
     run_queue(&mut q, &be, &settings);
@@ -209,6 +237,7 @@ fn queue_upload_download_tree() {
             after: After::Nothing,
             forced: Some(OverwriteAction::OverwriteIfDifferentSize),
             remote_mtime: None,
+            sync: None,
         });
     }
     run_queue(&mut q, &be, &settings);
@@ -220,6 +249,126 @@ fn queue_upload_download_tree() {
     // cleanup
     rt.block_on(async {
         let mut c = remote::connect(&params, &be).await.unwrap();
+        remote::delete_recursive(&mut c, &remote_base, true, &be, "test").await.unwrap();
+        c.close().await;
+        q.pool.close_all().await;
+    });
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Sync items as `sync::ops` emits them: deletes run as one item per file then folders
+/// deepest first, and every item re-checks its target against what the preview saw.
+#[test]
+#[ignore]
+fn sync_queue_items() {
+    let Ok(addr) = std::env::var("SWFTP_SFTP") else {
+        println!("SWFTP_SFTP not set; skipping");
+        return;
+    };
+    let prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (rt, be, params) = connect_setup(&addr, prompts.clone());
+    let settings = Settings { concurrent_transfers: 3, ..Settings::default() };
+    let tmp = std::env::temp_dir().join(format!("swftp-qs-{}", uuid::Uuid::new_v4().simple()));
+    let src = tmp.join("tree");
+    write_tree(&src);
+    let remote_base = format!("/qs-{}", uuid::Uuid::new_v4().simple());
+    let rpath = |rel: &str| rjoin(&remote_base, &format!("tree/{rel}"));
+    let transfer = |dir, kind, local: std::path::PathBuf, remote: String, size, sync: Option<SyncInfo>| NewTransfer {
+        dir,
+        kind,
+        local,
+        remote,
+        size,
+        site: params.clone(),
+        after: After::Nothing,
+        forced: sync.as_ref().map(|_| OverwriteAction::Overwrite),
+        remote_mtime: None,
+        sync,
+    };
+    let sync = |expect| Some(SyncInfo { run: Some(1), expect });
+
+    // ---- the server copy, and the preview's scan of it
+    let mut q = TransferQueue::default();
+    for item in local::walk(&src, false, &Exclusions::default()) {
+        let kind = if item.is_dir { Kind::Mkdir } else { Kind::File };
+        q.add(transfer(Direction::Upload, kind, item.path, rjoin(&remote_base, &item.rel), item.size, None));
+    }
+    run_queue(&mut q, &be, &settings);
+    assert!(q.failed.is_empty());
+    let scanned = rt.block_on(async {
+        let mut c = remote::connect(&params, &be).await.unwrap();
+        let t = remote::scan_tree(&mut c, &rjoin(&remote_base, "tree"), &Exclusions::default(), true, |_| true).await.unwrap();
+        c.close().await;
+        t
+    });
+    let state = |rel: &str| match scanned[rel] {
+        Node::File(s) => s,
+        n => panic!("{rel}: {n:?}"),
+    };
+
+    // ---- a file added after the preview
+    std::fs::write(src.join("a/late.txt"), b"late").unwrap();
+    q.add(transfer(Direction::Upload, Kind::File, src.join("a/late.txt"), rpath("a/late.txt"), 4, None));
+    run_queue(&mut q, &be, &settings);
+    assert!(q.failed.is_empty());
+
+    // ---- what the plan queues
+    let mut ids = std::collections::HashMap::new();
+    for rel in ["a/one.bin", "a/b/two.bin", "a/b/c/three.bin"] {
+        let t = transfer(Direction::Upload, Kind::Delete { dir: false }, src.join(rel), rpath(rel), 0, sync(Expect::File(state(rel))));
+        ids.insert(q.add(t), rel);
+    }
+    for rel in ["a/b/c", "a/b", "a"] {
+        let t = transfer(Direction::Upload, Kind::Delete { dir: true }, src.join(rel), rpath(rel), 0, sync(Expect::Dir));
+        ids.insert(q.add(t), rel);
+    }
+    // Changed on the server since the preview: the preview saw another size.
+    std::fs::write(src.join("top.txt"), b"new local content").unwrap();
+    let wrong = FileState { size: 1, ..state("top.txt") };
+    let t = transfer(Direction::Upload, Kind::File, src.join("top.txt"), rpath("top.txt"), 17, sync(Expect::File(wrong)));
+    ids.insert(q.add(t), "top.txt");
+    // New on the server.
+    std::fs::write(src.join("new.txt"), b"brand new").unwrap();
+    let t = transfer(Direction::Upload, Kind::File, src.join("new.txt"), rpath("new.txt"), 9, sync(Expect::Absent));
+    ids.insert(q.add(t), "new.txt");
+    // New locally.
+    let dl = tmp.join("dl").join("top.txt");
+    let t = transfer(Direction::Download, Kind::File, dl.clone(), rpath("top.txt"), 50_000, sync(Expect::Absent));
+    ids.insert(q.add(t), "dl top.txt");
+
+    let done = run_queue(&mut q, &be, &settings);
+    assert!(q.failed.is_empty(), "failed: {:?}", q.failed.iter().map(|t| (&t.remote, &t.status)).collect::<Vec<_>>());
+    let status = |rel: &str| {
+        let id = ids.iter().find(|(_, r)| **r == rel).map(|(id, _)| *id).unwrap();
+        q.finished.iter().find(|t| t.id == id).unwrap().status.clone()
+    };
+    let completed = |rel: &str| {
+        let id = ids.iter().find(|(_, r)| **r == rel).map(|(id, _)| *id).unwrap();
+        done.iter().find(|c| c.id == id).unwrap()
+    };
+    for rel in ["a/one.bin", "a/b/two.bin", "a/b/c/three.bin", "a/b/c", "a/b", "new.txt", "dl top.txt"] {
+        assert_eq!(status(rel), Status::Done, "{rel}");
+        assert_eq!(completed(rel).sync_run, Some(1), "{rel}");
+    }
+    assert_eq!(status("a"), Status::Skipped("folder not empty".into()));
+    assert_eq!(status("top.txt"), Status::Skipped("changed since preview".into()));
+    assert_eq!(completed("a/one.bin").target, None, "deletes have no target state");
+    assert_eq!(completed("new.txt").target.map(|s| s.size), Some(9));
+    assert_eq!(completed("dl top.txt").target.map(|s| s.size), Some(50_000));
+    assert_eq!(std::fs::read(&dl).unwrap().len(), 50_000);
+    assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 0, "sync items never ask");
+
+    rt.block_on(async {
+        let mut c = remote::connect(&params, &be).await.unwrap();
+        for rel in ["a/one.bin", "a/b/two.bin", "a/b/c/three.bin", "a/b/c", "a/b"] {
+            assert!(c.stat(&rpath(rel)).await.unwrap().is_none(), "{rel} still there");
+        }
+        let a: Vec<String> = c.list(&rpath("a")).await.unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(a, ["late.txt"], "the folder keeps the file added after the preview");
+        assert_eq!(c.stat(&rpath("top.txt")).await.unwrap().map(|e| e.size), Some(50_000), "changed target untouched");
+        assert_eq!(c.stat(&rpath("new.txt")).await.unwrap().map(|e| e.size), Some(9));
+        println!("sync items: deletes kept a/late.txt and its folder, changed target skipped, new files copied");
+
         remote::delete_recursive(&mut c, &remote_base, true, &be, "test").await.unwrap();
         c.close().await;
         q.pool.close_all().await;

@@ -1,7 +1,7 @@
 //! The transfer queue: concurrent uploads/downloads over pooled connections, with
 //! overwrite handling, resume, retries, speed limits and progress/ETA tracking.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,6 +18,7 @@ use crate::backend::{Backend, FileInfo, LogLevel, OverwriteReply, Prompt, Transf
 use crate::config::{OverwriteAction, Settings, Site};
 use crate::model::{rjoin, rparent};
 use crate::remote::{self, Conn, ConnectParams};
+use crate::sync::{self, Expect, FileState, TimePrecision};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Direction {
@@ -30,7 +31,22 @@ pub enum Kind {
     File,
     /// Create an (empty) directory on the target side.
     Mkdir,
+    /// Delete a file, or an empty folder (`dir`). `Upload` deletes on the server,
+    /// `Download` locally. Never prompts and ignores the overwrite policy.
+    Delete { dir: bool },
 }
+
+/// Marks a transfer that is one step of a folder sync.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncInfo {
+    /// The sync run that queued it; `None` once restored from disk.
+    #[serde(skip)]
+    pub run: Option<u64>,
+    /// The target as the preview saw it. If it is different now, the item is skipped.
+    pub expect: Expect,
+}
+
+const CHANGED: &str = "changed since preview";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
@@ -76,9 +92,20 @@ pub struct Transfer {
     /// A target an earlier attempt renamed to but wrote nothing into. The next attempt
     /// reuses it only if it is still missing or empty (see [`reusable_local`]).
     reuse: Option<(PathBuf, String)>,
+    pub sync: Option<SyncInfo>,
+    /// An earlier attempt passed its checks and started writing its target, so the target
+    /// is this transfer's own partial work, not a change made by someone else.
+    acted: bool,
 }
 
 impl Transfer {
+    /// What the next attempt must find at its target before acting, if anything: sync items
+    /// check, except when they continue their own partial target from an earlier attempt.
+    fn recheck(&self) -> Option<Expect> {
+        let own_target = self.acted || self.forced == Some(OverwriteAction::Resume) || self.reuse.is_some();
+        self.sync.as_ref().filter(|_| !own_target).map(|s| s.expect)
+    }
+
     /// After an interrupted attempt: if it had already written data to its target, make the
     /// next attempt resume that target. If nothing was written, the original overwrite
     /// decision is kept, so an unrelated existing file is never "resumed" (appended to). After
@@ -87,6 +114,7 @@ impl Transfer {
     /// is still missing or empty then: another transfer or another client may have taken it.
     fn prepare_resume(&mut self) {
         let resolved = self.resolved.lock().take();
+        self.acted |= resolved.is_some();
         if self.progress.load(Ordering::Relaxed) == 0 {
             if let Some((local, remote)) = resolved
                 && (local != self.local || remote != self.remote)
@@ -131,6 +159,7 @@ pub struct NewTransfer {
     pub after: After,
     pub forced: Option<OverwriteAction>,
     pub remote_mtime: Option<DateTime<Local>>,
+    pub sync: Option<SyncInfo>,
 }
 
 /// State of a transfer as saved in `queue.json` so the queue survives a restart.
@@ -156,6 +185,8 @@ pub struct SavedTransfer {
     #[serde(default)]
     pub forced: Option<OverwriteAction>,
     pub state: SavedState,
+    #[serde(default)]
+    pub sync: Option<SyncInfo>,
 }
 
 const QUEUE_FILE: &str = "queue.json";
@@ -170,14 +201,20 @@ pub fn save_saved(items: &[SavedTransfer]) -> Result<()> {
 }
 
 pub struct Completed {
+    pub id: u64,
     pub dir: Direction,
     pub ok: bool,
     pub local: PathBuf,
     pub remote: String,
     pub site: Arc<ConnectParams>,
     pub after: After,
+    /// The sync run the item belonged to (`None` outside a sync or after a restart).
+    pub sync_run: Option<u64>,
+    /// The target's state after a successful sync file transfer, if it could be read.
+    pub target: Option<FileState>,
 }
 
+#[derive(Debug, PartialEq)]
 enum Outcome {
     Done,
     Skipped(String),
@@ -186,6 +223,7 @@ enum Outcome {
 struct Finished {
     id: u64,
     result: Result<Outcome, (String, bool)>, // (message, cancelled)
+    target: Option<FileState>,
 }
 
 #[derive(Default)]
@@ -257,7 +295,12 @@ pub struct TransferQueue {
     /// serialises overwrite prompts so only one dialog is shown at a time
     prompt_lock: Arc<tokio::sync::Mutex<()>>,
     pub total_bytes_done: u64,
+    /// The paths index `waits` built, kept between pumps while the queue holds the same items.
+    wait_index: Option<((usize, u64), WaitIndex)>,
 }
+
+/// Every active item's path per (site, server side).
+type WaitIndex = BTreeSet<(Uuid, bool, String)>;
 
 impl Default for TransferQueue {
     fn default() -> Self {
@@ -276,6 +319,7 @@ impl Default for TransferQueue {
             overwrite_all: Arc::new(Mutex::new([None, None])),
             prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
             total_bytes_done: 0,
+            wait_index: None,
         }
     }
 }
@@ -305,6 +349,8 @@ impl TransferQueue {
             resumed_from: Arc::new(AtomicU64::new(0)),
             resolved: Arc::new(Mutex::new(None)),
             reuse: None,
+            sync: t.sync,
+            acted: false,
         });
         id
     }
@@ -334,6 +380,8 @@ impl TransferQueue {
                 remote_mtime: t.remote_mtime,
                 forced,
                 state,
+                // Restored items still re-check their target, but belong to no live run.
+                sync: t.sync.as_ref().map(|s| SyncInfo { run: None, expect: s.expect }),
             }
         };
         let active = self.active.iter().filter(|t| t.after == After::Nothing).map(|t| saved(t, SavedState::Queued));
@@ -378,6 +426,7 @@ impl TransferQueue {
                 after: After::Nothing,
                 forced: s.forced,
                 remote_mtime: s.remote_mtime,
+                sync: s.sync.map(|s| SyncInfo { run: None, ..s }),
             });
             let status = match s.state {
                 SavedState::Queued => continue,
@@ -490,14 +539,16 @@ impl TransferQueue {
             *per_site.entry(t.site.site.id).or_default() += 1;
         }
         // File transfers create their own parent directories, so Mkdir items (empty
-        // directories) need no ordering guarantees.
+        // directories) need no ordering guarantees. Folder deletes wait for everything
+        // queued inside them (see `waits`).
+        let mut index = self.take_wait_index();
         for i in 0..self.active.len() {
             if running >= max {
                 break;
             }
             let t = &self.active[i];
             let site_id = t.site.site.id;
-            if t.status != Status::Queued {
+            if t.status != Status::Queued || self.waits(i, &mut index) {
                 continue;
             }
             let site_max = if t.site.site.max_connections > 0 { t.site.site.max_connections as usize } else { max };
@@ -508,6 +559,56 @@ impl TransferQueue {
             running += 1;
             self.start(i, be, settings);
         }
+        self.keep_wait_index(index);
+    }
+
+    /// Which items are active: ids only grow and are never reused, so the same count and id
+    /// sum means the same items (any swap adds larger ids than it removes).
+    fn wait_key(&self) -> (usize, u64) {
+        (self.active.len(), self.active.iter().fold(0u64, |s, t| s.wrapping_add(t.id)))
+    }
+
+    /// The index kept from the last pump, if the queue still holds the same items.
+    fn take_wait_index(&mut self) -> Option<WaitIndex> {
+        let key = self.wait_key();
+        self.wait_index.take().filter(|(k, _)| *k == key).map(|(_, i)| i)
+    }
+
+    fn keep_wait_index(&mut self, index: Option<WaitIndex>) {
+        let key = self.wait_key();
+        self.wait_index = index.map(|i| (key, i));
+    }
+
+    /// Whether item `i` is a folder delete that must wait: some other queued or running item
+    /// of the same site has a path inside that folder on the same side. A folder is removed
+    /// only when empty, so removing it before the deletes inside it have run would skip it as
+    /// "folder not empty". Containment is strict, so nested folders go deepest first and
+    /// can't wait on each other. `index` is built on first use and kept while the queue holds
+    /// the same items (see `take_wait_index`).
+    fn waits(&self, i: usize, index: &mut Option<WaitIndex>) -> bool {
+        let t = &self.active[i];
+        if t.kind != (Kind::Delete { dir: true }) {
+            return false;
+        }
+        let index = index.get_or_insert_with(|| {
+            let mut set = BTreeSet::new();
+            for t in &self.active {
+                set.insert((t.site.site.id, true, side_key(t, true)));
+                set.insert((t.site.site.id, false, side_key(t, false)));
+            }
+            set
+        });
+        let (site, server) = (t.site.site.id, t.dir == Direction::Upload);
+        let prefix = format!("{}/", side_key(t, server));
+        index
+            .range((site, server, prefix.clone())..)
+            .next()
+            .is_some_and(|(s, sv, k)| *s == site && *sv == server && k.starts_with(&prefix))
+    }
+
+    #[cfg(test)]
+    fn must_wait(&self, i: usize) -> bool {
+        self.waits(i, &mut None)
     }
 
     fn start(&mut self, idx: usize, be: &Backend, settings: &Settings) {
@@ -558,6 +659,9 @@ impl TransferQueue {
             resumed_from: t.resumed_from.clone(),
             resolved: t.resolved.clone(),
             reuse: t.reuse.clone(),
+            expect: t.recheck(),
+            sync: t.sync.is_some(),
+            delete_to_trash: settings.delete_to_trash,
         };
         let pool = self.pool.clone();
         let tx = self.tx.clone();
@@ -567,28 +671,39 @@ impl TransferQueue {
         be.rt.spawn(async move {
             let id = job.id;
             let label = job.site.label();
-            let result = run_job(&job, &pool, &be2, &ow, &plock).await;
+            let mut target = None;
+            let result = run_job(&job, &pool, &be2, &ow, &plock, &mut target).await;
+            // Local folders and deletes are named by their local path, the rest by the remote one.
+            let path = match (job.dir, job.kind) {
+                (Direction::Download, Kind::Mkdir | Kind::Delete { .. }) => job.local.display().to_string(),
+                _ => job.remote.clone(),
+            };
             let result = match result {
                 Ok(o) => {
                     match &o {
                         Outcome::Done => be2.log(
                             LogLevel::Success,
                             &label,
-                            format!("{} {} finished", if job.dir == Direction::Download { "Download of" } else { "Upload of" }, job.remote),
+                            match (job.kind, job.dir) {
+                                (Kind::Delete { .. }, _) => format!("Deleted {path}"),
+                                (_, Direction::Download) => format!("Download of {path} finished"),
+                                (_, Direction::Upload) => format!("Upload of {path} finished"),
+                            },
                         ),
-                        Outcome::Skipped(why) => be2.log(LogLevel::Status, &label, format!("Skipped {}: {why}", job.remote)),
+                        Outcome::Skipped(why) => be2.log(LogLevel::Status, &label, format!("Skipped {path}: {why}")),
                     }
                     Ok(o)
                 }
                 Err(e) => {
                     let c = is_cancelled(&e);
                     if !c {
-                        be2.log(LogLevel::Error, &label, format!("Transfer of {} failed: {e:#}", job.remote));
+                        let what = if matches!(job.kind, Kind::Delete { .. }) { "Deleting" } else { "Transfer of" };
+                        be2.log(LogLevel::Error, &label, format!("{what} {path} failed: {e:#}"));
                     }
                     Err((format!("{e:#}"), c))
                 }
             };
-            let _ = tx.send(Finished { id, result });
+            let _ = tx.send(Finished { id, result, target });
             be2.ctx.request_repaint();
         });
     }
@@ -610,12 +725,15 @@ impl TransferQueue {
                         Outcome::Skipped(s) => Status::Skipped(s),
                     };
                     out.push(Completed {
+                        id: t.id,
                         dir: t.dir,
                         ok: t.status == Status::Done,
                         local: t.local.clone(),
                         remote: t.remote.clone(),
                         site: t.site.clone(),
                         after: t.after,
+                        sync_run: t.sync.as_ref().and_then(|s| s.run),
+                        target: f.target,
                     });
                     t.speed = 0.0;
                     self.finished.push(t);
@@ -636,12 +754,15 @@ impl TransferQueue {
                         t.status = Status::Failed(msg);
                         t.speed = 0.0;
                         out.push(Completed {
+                            id: t.id,
                             dir: t.dir,
                             ok: false,
                             local: t.local.clone(),
                             remote: t.remote.clone(),
                             site: t.site.clone(),
                             after: t.after,
+                            sync_run: t.sync.as_ref().and_then(|s| s.run),
+                            target: None,
                         });
                         self.failed.push(t);
                     }
@@ -684,6 +805,201 @@ struct Job {
     resumed_from: Arc<AtomicU64>,
     resolved: Arc<Mutex<Option<(PathBuf, String)>>>,
     reuse: Option<(PathBuf, String)>,
+    /// What the target must still be before acting (sync items, see [`Transfer::recheck`]).
+    expect: Option<Expect>,
+    /// A sync item: report the target's state after a successful file transfer.
+    sync: bool,
+    delete_to_trash: bool,
+}
+
+/// A path as compared by [`TransferQueue::waits`]: the remote path, or the local one with
+/// `/` separators (and, on Windows, ignoring case). No trailing separator.
+fn side_key(t: &Transfer, server: bool) -> String {
+    let s = if server {
+        t.remote.clone()
+    } else {
+        let s = t.local.to_string_lossy();
+        if cfg!(windows) { s.replace('\\', "/").to_lowercase() } else { s.into_owned() }
+    };
+    s.trim_end_matches('/').to_string()
+}
+
+/// What a sync item finds at its target now.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Target {
+    Absent,
+    File(FileState),
+    Dir,
+    /// Something a scan doesn't list as a file or folder (e.g. a link to a folder).
+    Other,
+}
+
+/// Whether the target is still what the preview saw.
+fn matches(expect: &Expect, now: &Target) -> bool {
+    match (expect, now) {
+        (Expect::Absent, Target::Absent) | (Expect::Dir, Target::Dir) => true,
+        (Expect::File(was), Target::File(is)) => sync::same(was, is),
+        _ => false,
+    }
+}
+
+fn changed() -> Outcome {
+    Outcome::Skipped(CHANGED.into())
+}
+
+/// A local file's state as the sync scanner records it.
+fn local_file_state(m: &std::fs::Metadata) -> FileState {
+    let mtime = m.modified().ok().map(|t| DateTime::<chrono::Utc>::from(t).timestamp());
+    FileState { size: m.len(), mtime, precision: TimePrecision::Seconds }
+}
+
+/// The local target as the sync scanner would see it: links to files count as files, links to
+/// folders and broken links are not listed by a scan.
+fn local_target(path: &Path) -> std::io::Result<Target> {
+    let m = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Target::Absent),
+        Err(e) => return Err(e),
+    };
+    if m.is_dir() {
+        return Ok(Target::Dir);
+    }
+    if !m.file_type().is_symlink() {
+        return Ok(Target::File(local_file_state(&m)));
+    }
+    Ok(match std::fs::metadata(path) {
+        Ok(m) if m.is_dir() => Target::Other,
+        Ok(m) => Target::File(local_file_state(&m)),
+        Err(_) => Target::Other,
+    })
+}
+
+/// Create a local folder. For a sync item a folder already there is fine; anything else in
+/// the way is a change.
+fn local_mkdir(path: &Path, expect: Option<&Expect>) -> Result<Outcome> {
+    if expect.is_some() {
+        match local_target(path)? {
+            Target::Dir => return Ok(Outcome::Done),
+            Target::Absent => {}
+            _ => return Ok(changed()),
+        }
+    }
+    std::fs::create_dir_all(path)?;
+    Ok(Outcome::Done)
+}
+
+/// Delete a local file (to the trash if asked), or a local folder only if it is empty.
+fn local_delete(path: &Path, dir: bool, expect: Option<&Expect>, to_trash: bool, on_fallback: impl FnOnce(String)) -> Result<Outcome> {
+    if let Some(e) = expect
+        && !matches(e, &local_target(path)?)
+    {
+        return Ok(changed());
+    }
+    if dir {
+        // Excluded files and files added after the preview were never queued for deletion:
+        // they keep their folder.
+        if std::fs::read_dir(path)?.next().is_some() {
+            return Ok(Outcome::Skipped("folder not empty".into()));
+        }
+        // Nothing in it to recover, so no trash.
+        std::fs::remove_dir(path)?;
+    } else {
+        crate::local::delete_reporting(path, to_trash, on_fallback)?;
+    }
+    Ok(Outcome::Done)
+}
+
+/// A remote file's state as the sync scanner records it.
+fn remote_file_state(e: &crate::model::Entry, precision: TimePrecision) -> FileState {
+    let precision = remote::listed_precision(e.modified.as_ref(), precision);
+    FileState { size: e.size, mtime: e.modified.map(|t| t.timestamp()), precision }
+}
+
+/// Whether the remote target is still what the preview saw. `stat` answers most cases. When
+/// it disagrees, the parent's listing decides, as the scan used listings: `stat` doesn't
+/// see folders on S3 or most FTP servers, and FTP's SIZE/MDTM can differ from its LIST.
+async fn remote_matches(conn: &mut Conn, path: &str, expect: &Expect) -> Result<bool> {
+    Ok(matches(expect, &remote_target(conn, path, expect).await?))
+}
+
+/// What is at `path` now, as far as checking `expect` needs: `stat` answers when it agrees;
+/// otherwise the parent's listing (as the scan saw it) decides.
+async fn remote_target(conn: &mut Conn, path: &str, expect: &Expect) -> Result<Target> {
+    let now = match conn.stat(path).await? {
+        None => Target::Absent,
+        Some(e) if e.is_dir() => Target::Dir,
+        Some(e) => Target::File(remote_file_state(&e, conn.mtime_precision())),
+    };
+    if matches(expect, &now) || *expect == Expect::Absent {
+        return Ok(now); // for Absent, stat found something
+    }
+    // A parent that can't be listed (e.g. gone) holds nothing the preview expected.
+    let Ok((entries, complete)) = conn.list_for_sync(&rparent(path)).await else { return Ok(Target::Other) };
+    let precision = conn.mtime_precision();
+    let name = crate::model::rname(path);
+    Ok(match entries.iter().find(|e| e.name == name) {
+        None if complete => Target::Absent,
+        None => Target::Other,
+        Some(e) if e.is_dir() => Target::Dir,
+        Some(e) => Target::File(remote_file_state(e, precision)),
+    })
+}
+
+/// The state of a just-written remote file, as a sync record keeps it: as the next scan will
+/// see it. Without exact listing times (FTP without MLSD) that is the parent's listing, since
+/// `stat` (MDTM) can differ from LIST by the server's time zone; `stat` answers otherwise.
+async fn remote_state_after(conn: &mut Conn, path: &str) -> Option<FileState> {
+    let precision = conn.mtime_precision();
+    if precision != TimePrecision::Seconds
+        && let Ok((entries, _)) = conn.list_for_sync(&rparent(path)).await
+    {
+        let name = crate::model::rname(path);
+        return entries.iter().find(|e| e.name == name && !e.is_dir()).map(|e| remote_file_state(e, precision));
+    }
+    match conn.stat(path).await {
+        Ok(Some(e)) if !e.is_dir() => Some(remote_file_state(&e, precision)),
+        _ => None,
+    }
+}
+
+/// Delete a remote file, or a remote folder only if it is empty.
+async fn remote_delete(conn: &mut Conn, path: &str, dir: bool, expect: Option<&Expect>) -> Result<Outcome> {
+    if let Some(e) = expect {
+        match remote_target(conn, path, e).await? {
+            now if matches(e, &now) => {}
+            // On S3 a folder without a marker is gone once its files are: nothing left to do.
+            Target::Absent if dir && *e == Expect::Dir => return Ok(Outcome::Done),
+            _ => return Ok(changed()),
+        }
+    }
+    if !dir {
+        conn.delete_file(path).await?;
+        return Ok(Outcome::Done);
+    }
+    // Re-list: files added after the preview, or excluded from it (or hidden from a plain
+    // listing), keep the folder.
+    let (left, complete) = conn.list_for_sync(path).await?;
+    if !left.is_empty() || !complete {
+        return Ok(Outcome::Skipped("folder not empty".into()));
+    }
+    conn.delete_dir(path).await?;
+    Ok(Outcome::Done)
+}
+
+/// Create a remote folder (a `Mkdir` item). For a sync item a folder already there is fine,
+/// but a file in the way is a change.
+async fn remote_mkdir(conn: &mut Conn, pool: &Pool, site: Uuid, path: &str, expect: Option<&Expect>, sync: bool) -> Result<Outcome> {
+    if expect.is_some() && conn.stat(path).await?.is_some_and(|e| !e.is_dir()) {
+        return Ok(changed());
+    }
+    if conn.capabilities().needs_mkdir {
+        ensure_remote_dir(conn, pool, site, path).await?;
+    } else if sync {
+        // S3 needs no folders for uploads, but an empty synced folder must exist (as a `key/`
+        // marker) or the next scan wouldn't see it and would plan deleting it on the other side.
+        conn.mkdir(path).await?;
+    }
+    Ok(Outcome::Done)
 }
 
 /// Whether a local target left by an earlier attempt can be written without asking: it is
@@ -701,13 +1017,20 @@ async fn run_job(
     be: &Backend,
     ow: &Mutex<[Option<OverwriteAction>; 2]>,
     plock: &tokio::sync::Mutex<()>,
+    target: &mut Option<FileState>,
 ) -> Result<Outcome> {
-    if job.kind == Kind::Mkdir && job.dir == Direction::Download {
-        tokio::fs::create_dir_all(&job.local).await?;
-        return Ok(Outcome::Done);
+    // Local folders and local deletes need no connection.
+    if job.dir == Direction::Download && job.kind != Kind::File {
+        let (kind, path, expect, trash) = (job.kind, job.local.clone(), job.expect, job.delete_to_trash);
+        let (be, label) = (be.clone(), job.site.label());
+        return tokio::task::spawn_blocking(move || match kind {
+            Kind::Delete { dir } => local_delete(&path, dir, expect.as_ref(), trash, |msg| be.log(LogLevel::Error, &label, msg)),
+            _ => local_mkdir(&path, expect.as_ref()),
+        })
+        .await?;
     }
     let mut conn = pool.get(&job.site, be).await?;
-    let r = run_with_conn(job, &mut conn, pool, be, ow, plock).await;
+    let r = run_with_conn(job, &mut conn, pool, be, ow, plock, target).await;
     match &r {
         Ok(_) => pool.put(job.site.site.id, conn).await,
         Err(_) => conn.close().await, // state unknown after an error; don't reuse
@@ -769,12 +1092,19 @@ async fn run_with_conn(
     be: &Backend,
     ow: &Mutex<[Option<OverwriteAction>; 2]>,
     plock: &tokio::sync::Mutex<()>,
+    target: &mut Option<FileState>,
 ) -> Result<Outcome> {
     let caps = conn.capabilities();
     let site_id = job.site.site.id;
 
     match job.dir {
         Direction::Download => {
+            // (Local folders and deletes were handled in `run_job`.)
+            if let Some(e) = &job.expect
+                && !matches(e, &local_target(&job.local)?)
+            {
+                return Ok(changed());
+            }
             if let Some(parent) = job.local.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
@@ -830,14 +1160,22 @@ async fn run_with_conn(
             {
                 let _ = f.set_modified(SystemTime::from(t));
             }
+            if job.sync {
+                *target = std::fs::metadata(&local).ok().map(|m| local_file_state(&m));
+            }
             Ok(Outcome::Done)
         }
         Direction::Upload => {
+            if let Kind::Delete { dir } = job.kind {
+                return remote_delete(conn, &job.remote, dir, job.expect.as_ref()).await;
+            }
             if job.kind == Kind::Mkdir {
-                if caps.needs_mkdir {
-                    ensure_remote_dir(conn, pool, site_id, &job.remote).await?;
-                }
-                return Ok(Outcome::Done);
+                return remote_mkdir(conn, pool, site_id, &job.remote, job.expect.as_ref(), job.sync).await;
+            }
+            if let Some(e) = &job.expect
+                && !remote_matches(conn, &job.remote, e).await?
+            {
+                return Ok(changed());
             }
             if caps.needs_mkdir {
                 ensure_remote_dir(conn, pool, site_id, &rparent(&job.remote)).await?;
@@ -904,6 +1242,9 @@ async fn run_with_conn(
             {
                 let _ = conn.set_mtime(&remote_path, m).await;
             }
+            if job.sync {
+                *target = remote_state_after(conn, &remote_path).await;
+            }
             Ok(Outcome::Done)
         }
     }
@@ -947,6 +1288,157 @@ async fn ensure_remote_dir(conn: &mut Conn, pool: &Pool, site: Uuid, dir: &str) 
 mod tests {
     use super::*;
 
+    /// An S3-like remote in memory: folders are key prefixes (plus `key/` markers made by
+    /// `mkdir`), `stat` sees only files, and no folder needs creating before an upload.
+    #[derive(Default)]
+    struct MemFs {
+        files: std::collections::BTreeMap<String, (u64, Option<DateTime<Local>>)>,
+        markers: BTreeSet<String>,
+        mkdirs: Vec<String>,
+        minutes: bool,
+        /// Seconds `stat` adds to a file's time: FTP's MDTM (true UTC) against a LIST in the
+        /// server's local time.
+        stat_shift: i64,
+    }
+
+    impl MemFs {
+        fn entry(name: &str, size: u64, modified: Option<DateTime<Local>>) -> crate::model::Entry {
+            crate::model::Entry { name: name.into(), kind: crate::model::EntryKind::File, size, modified, perms: None, owner: None }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl remote::RemoteFs for MemFs {
+        fn capabilities(&self) -> remote::Capabilities {
+            remote::Capabilities::default()
+        }
+        async fn home(&mut self) -> Result<String> {
+            Ok("/".into())
+        }
+        async fn list(&mut self, path: &str) -> Result<Vec<crate::model::Entry>> {
+            let prefix = format!("{}/", path.trim_end_matches('/'));
+            let mut out = Vec::new();
+            let mut dirs = BTreeSet::new();
+            for k in self.files.keys().chain(self.markers.iter()) {
+                if let Some(rest) = k.strip_prefix(&prefix) {
+                    match rest.split_once('/') {
+                        Some((d, _)) => {
+                            dirs.insert(d.to_string());
+                        }
+                        None if self.files.contains_key(k) => {
+                            let (size, m) = self.files[k];
+                            out.push(Self::entry(rest, size, m));
+                        }
+                        None => {
+                            dirs.insert(rest.to_string());
+                        }
+                    }
+                }
+            }
+            for d in dirs {
+                out.push(crate::model::Entry { kind: crate::model::EntryKind::Dir, ..Self::entry(&d, 0, None) });
+            }
+            Ok(out)
+        }
+        async fn stat(&mut self, path: &str) -> Result<Option<crate::model::Entry>> {
+            let shift = chrono::Duration::seconds(self.stat_shift);
+            Ok(self.files.get(path).map(|&(size, m)| Self::entry(crate::model::rname(path), size, m.map(|t| t + shift))))
+        }
+        async fn mkdir(&mut self, path: &str) -> Result<()> {
+            self.mkdirs.push(path.into());
+            self.markers.insert(path.into());
+            Ok(())
+        }
+        async fn delete_file(&mut self, path: &str) -> Result<()> {
+            self.files.remove(path);
+            Ok(())
+        }
+        async fn delete_dir(&mut self, path: &str) -> Result<()> {
+            self.markers.remove(path);
+            Ok(())
+        }
+        async fn rename(&mut self, _f: &str, _t: &str, _d: bool) -> Result<()> {
+            Ok(())
+        }
+        async fn download(&mut self, _r: &str, _l: &Path, _o: u64, _c: &TransferCtl) -> Result<()> {
+            Ok(())
+        }
+        async fn upload(&mut self, _l: &Path, _r: &str, _o: u64, _c: &TransferCtl) -> Result<()> {
+            Ok(())
+        }
+        fn mtime_precision(&self) -> TimePrecision {
+            if self.minutes { TimePrecision::Minutes } else { TimePrecision::Seconds }
+        }
+        async fn keepalive(&mut self) -> Result<()> {
+            Ok(())
+        }
+        async fn close(&mut self) {}
+    }
+
+    fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(f)
+    }
+
+    #[test]
+    fn sync_mkdir_creates_the_folder_even_without_needs_mkdir() {
+        let pool = Pool::default();
+        let mut conn: Conn = Box::<MemFs>::default();
+        let r = block_on(remote_mkdir(&mut conn, &pool, Uuid::nil(), "/b/d", Some(&Expect::Absent), true));
+        assert_eq!(r.ok(), Some(Outcome::Done));
+        // The folder now shows up in a listing, so the next scan sees it.
+        let listed = block_on(conn.list("/b")).unwrap();
+        assert!(listed.iter().any(|e| e.name == "d" && e.is_dir()), "{listed:?}");
+        // Outside a sync nothing changes: S3 needs no folder before an upload.
+        let mut conn: Conn = Box::<MemFs>::default();
+        let r = block_on(remote_mkdir(&mut conn, &pool, Uuid::nil(), "/b/e", None, false));
+        assert_eq!(r.ok(), Some(Outcome::Done));
+        assert!(block_on(conn.list("/b")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sync_folder_delete_of_a_prefix_already_gone_is_done() {
+        // On S3 a folder with no marker disappears once its files are deleted.
+        let mut conn: Conn = Box::<MemFs>::default();
+        let r = block_on(remote_delete(&mut conn, "/b/d", true, Some(&Expect::Dir)));
+        assert_eq!(r.ok(), Some(Outcome::Done));
+        // A file where the folder was is still a change.
+        let mut fs = MemFs::default();
+        fs.files.insert("/b/d".into(), (1, None));
+        let mut conn: Conn = Box::new(fs);
+        let r = block_on(remote_delete(&mut conn, "/b/d", true, Some(&Expect::Dir)));
+        assert_eq!(r.ok(), Some(changed()));
+    }
+
+    #[test]
+    fn day_only_remote_time_still_matches_its_preview() {
+        use chrono::TimeZone;
+        // A LIST entry with only a date: UTC midnight, scanned as Day precision.
+        let t = chrono::Utc.with_ymd_and_hms(2024, 5, 1, 0, 0, 0).unwrap();
+        let was = FileState { size: 3, mtime: Some(t.timestamp()), precision: TimePrecision::Day };
+        let mut fs = MemFs { minutes: true, ..Default::default() };
+        fs.files.insert("/b/f".into(), (3, Some(t.with_timezone(&Local))));
+        let mut conn: Conn = Box::new(fs);
+        assert!(block_on(remote_matches(&mut conn, "/b/f", &Expect::File(was))).unwrap());
+    }
+
+    #[test]
+    fn uploaded_state_is_what_the_next_scan_lists() {
+        use chrono::TimeZone;
+        let t = Local.with_ymd_and_hms(2024, 5, 1, 12, 30, 0).unwrap();
+        let listed = FileState { size: 3, mtime: Some(t.timestamp()), precision: TimePrecision::Minutes };
+        // LIST-only FTP: the record must hold the listing's time, or the next two-way sync
+        // sees every uploaded file as changed on the server.
+        let mut fs = MemFs { minutes: true, stat_shift: 3 * 3600, ..Default::default() };
+        fs.files.insert("/b/f".into(), (3, Some(t)));
+        let mut conn: Conn = Box::new(fs);
+        assert_eq!(block_on(remote_state_after(&mut conn, "/b/f")), Some(listed));
+        // Exact times (MLSD, SFTP, S3): stat answers.
+        let mut fs = MemFs { stat_shift: 7, ..Default::default() };
+        fs.files.insert("/b/f".into(), (3, Some(t)));
+        let mut conn: Conn = Box::new(fs);
+        let got = block_on(remote_state_after(&mut conn, "/b/f")).unwrap();
+        assert_eq!(got.mtime, Some(t.timestamp() + 7));
+    }
     fn params(name: &str) -> Arc<ConnectParams> {
         let site = Site { name: name.into(), host: "example.com".into(), fallback_password: Some("hunter2".into()), ..Site::default() };
         Arc::new(ConnectParams { site, password: "hunter2".into() })
@@ -963,7 +1455,198 @@ mod tests {
             after,
             forced: None,
             remote_mtime: None,
+            sync: None,
         })
+    }
+
+    fn sync_item(q: &mut TransferQueue, site: &Arc<ConnectParams>, dir: Direction, kind: Kind, paths: (&str, &str), expect: Expect) -> u64 {
+        q.add(NewTransfer {
+            dir,
+            kind,
+            local: PathBuf::from(paths.0),
+            remote: paths.1.into(),
+            size: 0,
+            site: site.clone(),
+            after: After::Nothing,
+            forced: Some(OverwriteAction::Overwrite),
+            remote_mtime: None,
+            sync: Some(SyncInfo { run: Some(7), expect }),
+        })
+    }
+
+    #[test]
+    fn saved_sync_info_roundtrips_without_run() {
+        let a = params("A");
+        let mut q = TransferQueue::default();
+        sync_item(&mut q, &a, Direction::Upload, Kind::Delete { dir: true }, ("C:/tmp/x", "/x"), Expect::Absent);
+        let json = serde_json::to_string(&q.snapshot()).unwrap();
+        let mut r = TransferQueue::default();
+        r.restore(serde_json::from_str(&json).unwrap(), |_| a.clone());
+        assert_eq!(r.active[0].sync, Some(SyncInfo { run: None, expect: Expect::Absent }));
+        assert_eq!(r.active[0].kind, Kind::Delete { dir: true });
+
+        // A queue file written before sync existed still loads.
+        let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+        old[0].as_object_mut().unwrap().remove("sync");
+        let old: Vec<SavedTransfer> = serde_json::from_value(old).unwrap();
+        assert_eq!(old[0].sync, None);
+    }
+
+    /// Retrying a sync item whose own earlier attempt already wrote to its target must not
+    /// look like "changed since preview": the target is ours now.
+    #[test]
+    fn sync_recheck_skipped_when_resuming_own_target() {
+        let a = params("A");
+        let mut q = TransferQueue::default();
+        let s = FileState { size: 5, mtime: Some(1_700_000_000), precision: TimePrecision::Seconds };
+        let id = sync_item(&mut q, &a, Direction::Download, Kind::File, ("C:/tmp/f", "/f"), Expect::File(s));
+        let t = q.active.iter_mut().find(|t| t.id == id).unwrap();
+        assert_eq!(t.recheck(), Some(Expect::File(s)), "a first attempt checks its target");
+        *t.resolved.lock() = Some((t.local.clone(), t.remote.clone()));
+        t.progress.store(10, Ordering::Relaxed);
+        t.prepare_resume();
+        assert_eq!(t.forced, Some(OverwriteAction::Resume));
+        assert_eq!(t.recheck(), None, "resuming its own partial target");
+
+        // Opened (and so possibly truncated) its target, then dropped before any data.
+        let id = sync_item(&mut q, &a, Direction::Upload, Kind::File, ("C:/tmp/g", "/g"), Expect::File(s));
+        let t = q.active.iter_mut().find(|t| t.id == id).unwrap();
+        *t.resolved.lock() = Some((t.local.clone(), t.remote.clone()));
+        t.prepare_resume();
+        assert_eq!(t.forced, Some(OverwriteAction::Overwrite));
+        assert_eq!(t.recheck(), None, "its own emptied target is not a change");
+
+        // Failed before touching the target: still checked.
+        let id = sync_item(&mut q, &a, Direction::Upload, Kind::File, ("C:/tmp/h", "/h"), Expect::Absent);
+        let t = q.active.iter_mut().find(|t| t.id == id).unwrap();
+        t.prepare_resume();
+        assert_eq!(t.recheck(), Some(Expect::Absent));
+
+        // Restored after a restart while resuming: not checked either.
+        let json = serde_json::to_string(&q.snapshot()).unwrap();
+        let mut r = TransferQueue::default();
+        r.restore(serde_json::from_str(&json).unwrap(), |_| a.clone());
+        assert_eq!(r.active[0].recheck(), None);
+        assert_eq!(r.active[2].recheck(), Some(Expect::Absent));
+
+        // Items outside a sync never check.
+        let plain = item(&mut q, &a, "/plain", After::Nothing);
+        assert_eq!(q.active.iter().find(|t| t.id == plain).unwrap().recheck(), None);
+    }
+
+    /// A folder is removed only after everything queued inside it has finished, deepest
+    /// first, whatever the concurrency.
+    #[test]
+    fn wait_index_is_kept_between_pumps_until_the_queue_changes() {
+        let a = params("A");
+        let mut q = TransferQueue::default();
+        let file = Expect::File(FileState { size: 1, mtime: None, precision: TimePrecision::Seconds });
+        sync_item(&mut q, &a, Direction::Upload, Kind::Delete { dir: false }, ("C:/l/a/f", "/r/a/f"), file);
+        sync_item(&mut q, &a, Direction::Upload, Kind::Delete { dir: true }, ("C:/l/a", "/r/a"), Expect::Dir);
+        let mut index = q.take_wait_index();
+        assert!(q.waits(1, &mut index));
+        q.keep_wait_index(index);
+        // Nothing changed: the next pump reuses it.
+        let index = q.take_wait_index();
+        assert!(index.is_some());
+        q.keep_wait_index(index);
+        // The file inside finished: the old index would still say "wait".
+        q.active.remove(0);
+        let mut index = q.take_wait_index();
+        assert!(index.is_none());
+        assert!(!q.waits(0, &mut index));
+        q.keep_wait_index(index);
+        // Something new inside it: rebuilt again.
+        sync_item(&mut q, &a, Direction::Upload, Kind::Delete { dir: false }, ("C:/l/a/g", "/r/a/g"), file);
+        let mut index = q.take_wait_index();
+        assert!(index.is_none());
+        assert!(q.waits(0, &mut index));
+    }
+    #[test]
+    fn folder_delete_waits_for_items_inside_it() {
+        let (a, b) = (params("A"), params("B"));
+        let mut q = TransferQueue::default();
+        let file = Expect::File(FileState { size: 1, mtime: None, precision: TimePrecision::Seconds });
+        let del = |dir| Kind::Delete { dir };
+        sync_item(&mut q, &a, Direction::Upload, del(false), ("C:/l/a/b/f", "/r/a/b/f"), file);
+        sync_item(&mut q, &a, Direction::Upload, del(true), ("C:/l/a/b", "/r/a/b"), Expect::Dir);
+        sync_item(&mut q, &a, Direction::Upload, del(true), ("C:/l/a", "/r/a"), Expect::Dir);
+        sync_item(&mut q, &a, Direction::Upload, del(true), ("C:/l/ab", "/r/ab"), Expect::Dir);
+        sync_item(&mut q, &b, Direction::Upload, del(true), ("C:/l/a/b", "/r/a/b"), Expect::Dir);
+        assert!(!q.must_wait(0), "file deletes never wait");
+        assert!(q.must_wait(1), "/r/a/b waits for its file");
+        assert!(q.must_wait(2), "/r/a waits for /r/a/b");
+        assert!(!q.must_wait(3), "/r/ab is not inside /r/a");
+        assert!(!q.must_wait(4), "another site's items don't count");
+        q.active.remove(0);
+        assert!(!q.must_wait(0), "/r/a/b is free once its file is done");
+        assert!(q.must_wait(1));
+
+        // Local side: compared by local path.
+        let mut q = TransferQueue::default();
+        sync_item(&mut q, &a, Direction::Download, del(false), ("/l/x/f", "/elsewhere/f"), file);
+        sync_item(&mut q, &a, Direction::Download, del(true), ("/l/x", "/r/x"), Expect::Dir);
+        assert!(q.must_wait(1));
+        if cfg!(windows) {
+            // Either separator, any case.
+            let mut q = TransferQueue::default();
+            sync_item(&mut q, &a, Direction::Download, del(false), ("C:/L/x/f", "/r/x/f"), file);
+            sync_item(&mut q, &a, Direction::Download, del(true), ("c:\\l\\X", "/r/x"), Expect::Dir);
+            assert!(q.must_wait(1));
+        }
+    }
+
+    #[test]
+    fn local_sync_items_check_their_target() {
+        let dir = std::env::temp_dir().join(format!("swftp-sync-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let changed = Ok(Outcome::Skipped("changed since preview".into()));
+
+        // File delete: only the file the preview saw.
+        let f = dir.join("f.txt");
+        std::fs::write(&f, b"hello").unwrap();
+        let Ok(Target::File(s)) = local_target(&f) else { panic!("not a file") };
+        assert_eq!(s.size, 5);
+        assert_eq!(s.precision, TimePrecision::Seconds);
+        let wrong = Expect::File(FileState { size: 6, ..s });
+        assert_eq!(local_delete(&f, false, Some(&wrong), false, |_| {}).map_err(|e| e.to_string()), changed);
+        assert!(f.exists(), "a changed file is kept");
+        assert_eq!(local_delete(&f, false, Some(&Expect::File(s)), false, |_| {}).ok(), Some(Outcome::Done));
+        assert!(!f.exists());
+        assert_eq!(local_target(&f).ok(), Some(Target::Absent));
+
+        // Folder delete: only when empty, never recursive.
+        let d = dir.join("d");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join("late.txt"), b"x").unwrap();
+        assert_eq!(local_delete(&d, true, Some(&Expect::Dir), false, |_| {}).ok(), Some(Outcome::Skipped("folder not empty".into())));
+        assert!(d.join("late.txt").exists());
+        std::fs::remove_file(d.join("late.txt")).unwrap();
+        assert_eq!(local_delete(&d, true, Some(&Expect::Dir), false, |_| {}).ok(), Some(Outcome::Done));
+        assert!(!d.exists());
+        assert_eq!(local_delete(&d, true, Some(&Expect::Dir), false, |_| {}).map_err(|e| e.to_string()), changed, "already gone");
+
+        // Mkdir: a folder already there is fine, a file in the way is a change.
+        assert_eq!(local_mkdir(&dir, Some(&Expect::Absent)).ok(), Some(Outcome::Done));
+        let g = dir.join("g");
+        std::fs::write(&g, b"").unwrap();
+        assert_eq!(local_mkdir(&g, Some(&Expect::Absent)).map_err(|e| e.to_string()), changed);
+        assert!(g.is_file());
+        assert_eq!(local_mkdir(&dir.join("new"), Some(&Expect::Absent)).ok(), Some(Outcome::Done));
+        assert!(dir.join("new").is_dir());
+
+        // Expectations against what is there now.
+        let g_state = match local_target(&g) {
+            Ok(Target::File(s)) => s,
+            t => panic!("{t:?}"),
+        };
+        assert!(!matches(&Expect::Absent, &Target::File(g_state)));
+        assert!(matches(&Expect::File(g_state), &Target::File(g_state)));
+        assert!(!matches(&Expect::File(g_state), &Target::Dir));
+        assert!(matches(&Expect::Dir, &Target::Dir));
+        assert!(!matches(&Expect::Dir, &Target::Absent));
+        assert!(!matches(&Expect::Absent, &Target::Other));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

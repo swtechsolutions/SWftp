@@ -50,6 +50,8 @@ fn table(ui: &mut egui::Ui, id: &str, items: &[Transfer], show_progress: bool) -
                         (Direction::Download, Kind::File) => (ic::ARROW_DOWN, theme::accent()),
                         (Direction::Upload, Kind::File) => (ic::ARROW_UP, theme::OK),
                         (_, Kind::Mkdir) => (ic::FOLDER_PLUS, theme::WARN),
+                        (_, Kind::Delete { dir: true }) => (ic::FOLDER_MINUS, theme::WARN),
+                        (_, Kind::Delete { dir: false }) => (ic::TRASH, theme::WARN),
                     };
                     ui.label(RichText::new(icon).color(c));
                 });
@@ -78,6 +80,8 @@ fn table(ui: &mut egui::Ui, id: &str, items: &[Transfer], show_progress: bool) -
                     let (txt, color) = match &t.status {
                         Status::Queued => ("Queued".to_string(), weak),
                         Status::Running if t.kind == Kind::Mkdir => ("Creating directory".to_string(), weak),
+                        Status::Running if matches!(t.kind, Kind::Delete { .. }) => ("Deleting".to_string(), weak),
+                        Status::Done if matches!(t.kind, Kind::Delete { .. }) => ("Deleted".to_string(), theme::OK),
                         Status::Running => (
                             format!(
                                 "{}/s   {} left{}",

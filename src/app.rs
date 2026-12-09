@@ -19,9 +19,11 @@ use crate::os_drop;
 use crate::model::{Entry, FtpEncryption, LogonType, Protocol, human_size, mode_to_string, rjoin, rname, rparent, string_to_mode};
 use crate::remote::{Capabilities, ConnectParams};
 use crate::session::{self, ChmodApply, SessionCmd, SessionEvent, SessionHandle};
+use crate::sync::{Op, OpKind, Record};
 use crate::transfer::{self, After, Direction, Kind, NewTransfer, TransferQueue};
 use crate::ui::pane::{Mark, Pane, PaneAction, Side};
 use crate::ui::site_manager::{SiteManager, SiteManagerAction};
+use crate::ui::sync_view::{self, CancelOnDrop, Preview, Scan, SyncAction, SyncRequest, SyncState};
 use crate::ui::{queue_view, settings_view, theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,6 +222,24 @@ pub struct SwApp {
     /// Background copies / folder scans still running, for the status bar.
     copies_running: usize,
     scans_running: usize,
+    /// The folder sync window: options, scan or preview.
+    sync: Option<SyncState>,
+    /// Two-way syncs still running, by run id: their record is updated as items finish.
+    sync_runs: HashMap<u64, SyncRun>,
+    next_sync_run: u64,
+}
+
+/// A started two-way sync whose record follows its items as they finish.
+struct SyncRun {
+    record_path: PathBuf,
+    record: Record,
+    /// The op behind each queued transfer still pending.
+    ops_by_transfer: HashMap<u64, Op>,
+    /// The user was already told the record couldn't be saved: tell them once per run.
+    save_failed: bool,
+    /// The record changed since it was last written.
+    dirty: bool,
+    last_save: Instant,
 }
 
 /// A finished copy of files dropped onto the local pane.
@@ -300,6 +320,9 @@ impl SwApp {
             upload_scans: std::sync::mpsc::channel(),
             copies_running: 0,
             scans_running: 0,
+            sync: None,
+            sync_runs: HashMap::new(),
+            next_sync_run: 1,
         };
         app.apply_limits();
         app.new_tab(local_start);
@@ -763,6 +786,7 @@ impl SwApp {
                     after,
                     forced: None,
                     remote_mtime: e.modified,
+                    sync: None,
                 });
             }
         }
@@ -861,6 +885,14 @@ impl SwApp {
         let done = self.queue.poll(self.settings.retries);
         let now = Instant::now();
         for c in done {
+            // A two-way sync item finished: its record follows (failures change nothing). It is
+            // written below, at most about once a second while the run goes on.
+            if let Some(run) = c.sync_run.and_then(|r| self.sync_runs.get_mut(&r))
+                && let Some(op) = run.ops_by_transfer.remove(&c.id)
+                && record_completed(&mut run.record, &op, c.ok, c.target)
+            {
+                run.dirty = true;
+            }
             if !c.ok {
                 continue;
             }
@@ -887,6 +919,32 @@ impl SwApp {
                             t.refresh_local_at.get_or_insert(now + std::time::Duration::from_millis(400));
                         }
                     }
+                }
+            }
+        }
+        // Items cancelled (or failed) leave the queue without updating the record, and a later
+        // manual retry mustn't either: forget them, and drop runs with nothing left pending.
+        if !self.sync_runs.is_empty() {
+            let pending: HashSet<u64> = self.queue.active.iter().map(|t| t.id).collect();
+            let mut failures = Vec::new();
+            self.sync_runs.retain(|_, run| {
+                run.ops_by_transfer.retain(|id, _| pending.contains(id));
+                let finished = run.ops_by_transfer.is_empty();
+                if record_save_due(run.dirty, finished, run.last_save, now) {
+                    run.dirty = false;
+                    run.last_save = now;
+                    if let Err(e) = crate::sync::save_record(&run.record_path, &run.record) {
+                        let msg = format!("Could not save the sync record: {e:#}");
+                        let first = !std::mem::replace(&mut run.save_failed, true);
+                        failures.push((msg, first));
+                    }
+                }
+                !finished
+            });
+            for (msg, first) in failures {
+                self.be.log(LogLevel::Error, "SWftp", msg.clone());
+                if first {
+                    self.notify(msg, true);
                 }
             }
         }
@@ -918,6 +976,288 @@ impl SwApp {
                     }
                 }
             }
+        }
+    }
+
+    // ------------------------------------------------------------ folder sync
+
+    /// Syncing the folders tab `idx` shows: only while connected with both folders open.
+    fn sync_request(&self, idx: usize) -> Option<SyncRequest> {
+        let tab = self.tabs.get(idx)?;
+        if tab.state != ConnState::Connected || tab.site.is_none() || tab.local.path.is_empty() || tab.remote.path.is_empty() {
+            return None;
+        }
+        Some(SyncRequest {
+            tab: tab.id,
+            local_root: PathBuf::from(&tab.local.path),
+            remote_root: tab.remote.path.clone(),
+            options: Default::default(),
+            job_name: None,
+        })
+    }
+
+    /// Scans both sides of `req`. The local folder is walked on a thread, the server through
+    /// the tab's session; the preview opens once both are in.
+    fn begin_sync_scan(&mut self, req: SyncRequest) {
+        let Some(idx) = self.tab_index(req.tab) else { return };
+        let ex = self.tab_exclusions(idx);
+        let tab = &self.tabs[idx];
+        let (Some(site), Some(session)) = (tab.site.clone(), tab.session.as_ref()) else {
+            self.sync = None;
+            self.notify("Not connected", true);
+            return;
+        };
+        // Two runs on one pair would each save their own record, the last one winning.
+        if req.effective_options().mode == crate::sync::SyncMode::TwoWay
+            && pair_running(&self.sync_runs, &crate::sync::record_path(site.site.id, &req.local_root.to_string_lossy(), &req.remote_root))
+        {
+            self.sync = None;
+            self.notify("A two-way sync of these folders is still running. Try again when it has finished.", true);
+            return;
+        }
+        let id = self.next_tree;
+        self.next_tree += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        session.send(SessionCmd::SyncScan { id, root: req.remote_root.clone(), exclusions: ex.clone(), cancel: cancel.clone() });
+        let (tx, local_rx) = std::sync::mpsc::channel();
+        let (root, ctx, stop) = (req.local_root.clone(), self.be.ctx.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(local::scan_tree(&root, &ex, &stop).map_err(|e| e.to_string()));
+            ctx.request_repaint();
+        });
+        self.sync = Some(SyncState::Scanning(Scan {
+            req,
+            site,
+            id,
+            cancel: CancelOnDrop(cancel),
+            files: 0,
+            local: None,
+            remote: None,
+            local_rx,
+            error: None,
+        }));
+    }
+
+    /// Picks up the local scan's result, and notices a connection that went away mid-scan.
+    fn poll_sync_scan(&mut self) {
+        let Some(SyncState::Scanning(s)) = &mut self.sync else { return };
+        if s.error.is_some() {
+            return;
+        }
+        match s.local_rx.try_recv() {
+            Ok(Ok(tree)) => s.local = Some(tree),
+            Ok(Err(e)) => s.error = Some(format!("local folder: {e}")),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) if s.local.is_none() => s.error = Some("the local scan stopped".into()),
+            Err(_) => {}
+        }
+        let tab = s.req.tab;
+        let gone = self.tab_index(tab).is_none_or(|i| self.tabs[i].session.is_none());
+        if let Some(SyncState::Scanning(s)) = &mut self.sync
+            && s.remote.is_none()
+            && s.error.is_none()
+            && gone
+        {
+            s.error = Some("the connection to the server was closed".into());
+        }
+        self.finish_sync_scan();
+    }
+
+    /// Both sides scanned: plan the sync and show the preview. A failed side stops the other.
+    fn finish_sync_scan(&mut self) {
+        let Some(SyncState::Scanning(s)) = &mut self.sync else { return };
+        if s.error.is_some() {
+            s.cancel.0.store(true, Ordering::Relaxed);
+            return;
+        }
+        if s.local.is_none() || s.remote.is_none() {
+            return;
+        }
+        let Some(SyncState::Scanning(s)) = self.sync.take() else { return };
+        let Scan { req, site, local, remote, .. } = s;
+        let (local, remote) = (local.unwrap_or_default(), remote.unwrap_or_default());
+        let opts = req.effective_options();
+        let (record_path, record, record_problem) = if opts.mode == crate::sync::SyncMode::TwoWay {
+            let path = crate::sync::record_path(site.site.id, &req.local_root.to_string_lossy(), &req.remote_root);
+            match crate::sync::load_record(&path) {
+                Ok(record) => (Some(path), record, None),
+                Err(e) => {
+                    let why = format!("{e:#}");
+                    self.be.log(LogLevel::Error, "SWftp", format!("Sync record {}: {why}", path.display()));
+                    (Some(path), None, Some(why))
+                }
+            }
+        } else {
+            (None, None, None)
+        };
+        let plan = crate::sync::build_plan(&local, &remote, record.as_ref(), opts, cfg!(windows));
+        let in_sync = already_in_sync(&plan, &local, &remote);
+        let mut preview = Preview::new(req, site, plan, local, remote, record_path, record, in_sync);
+        preview.record_problem = record_problem;
+        self.sync = Some(SyncState::Preview(Box::new(preview)));
+    }
+
+    /// Two-way: saves what matched at preview time (and the old entries of what is pending).
+    /// The last value says whether saving failed (the user has been told).
+    fn save_record_at_start(&mut self, p: &Preview) -> Option<(PathBuf, Record, bool)> {
+        let path = p.record_path.clone()?;
+        // An unreadable record is kept beside the new one, not overwritten.
+        if p.record_problem.is_some()
+            && let Err(e) = crate::sync::set_aside_record(&path)
+        {
+            self.be.log(LogLevel::Error, "SWftp", format!("Could not set the old sync record aside: {e}"));
+        }
+        let record = crate::sync::record_at_start(p.record.as_ref(), &p.plan, &p.local, &p.remote);
+        let failed = match crate::sync::save_record(&path, &record) {
+            Ok(()) => false,
+            Err(e) => {
+                let msg = format!("Could not save the sync record: {e:#}");
+                self.be.log(LogLevel::Error, "SWftp", msg.clone());
+                self.notify(msg, true);
+                true
+            }
+        };
+        Some((path, record, failed))
+    }
+
+    /// Queues the preview's work.
+    fn start_sync(&mut self, p: &Preview) {
+        let run = self.next_sync_run;
+        self.next_sync_run += 1;
+        let record = self.save_record_at_start(p);
+        let mut ops_by_transfer = HashMap::new();
+        let ops = crate::sync::ops(&p.plan, &p.local, &p.remote);
+        let count = ops.len();
+        for op in ops {
+            let (dir, kind) = op_side(&op.kind);
+            let (local, remote) = op_paths(&p.req.local_root, &p.req.remote_root, &op);
+            let remote_mtime = match (dir, kind) {
+                (Direction::Download, Kind::File) => {
+                    use chrono::TimeZone;
+                    op.source.as_ref().and_then(crate::sync::downloaded_mtime).and_then(|t| chrono::Local.timestamp_opt(t, 0).single())
+                }
+                _ => None,
+            };
+            let id = self.queue.add(NewTransfer {
+                dir,
+                kind,
+                local,
+                remote,
+                size: op.size,
+                site: p.site.clone(),
+                after: After::Nothing,
+                forced: Some(OverwriteAction::Overwrite),
+                remote_mtime,
+                sync: Some(transfer::SyncInfo { run: Some(run), expect: op.expect }),
+            });
+            if record.is_some() {
+                ops_by_transfer.insert(id, op);
+            }
+        }
+        let save_failed = record.as_ref().is_some_and(|r| r.2);
+        if let Some((record_path, record, save_failed)) = record
+            && !ops_by_transfer.is_empty()
+        {
+            self.sync_runs.insert(run, SyncRun { record_path, record, ops_by_transfer, save_failed, dirty: false, last_save: Instant::now() });
+        }
+        // Don't cover up a record that couldn't be saved.
+        if !save_failed {
+            let text = match (count, p.record_path.is_some()) {
+                (0, true) => "Nothing to transfer; the sync state was recorded".to_string(),
+                (0, false) => "Nothing to transfer".to_string(),
+                (n, _) => format!("Queued {n} sync item(s)"),
+            };
+            self.notify(text, false);
+        }
+    }
+
+    /// Appends the preview's folder pair and options to its site's saved jobs.
+    fn save_sync_job(&mut self, p: &Preview, name: String) {
+        let job = crate::config::SyncJob {
+            name,
+            local: p.req.local_root.to_string_lossy().to_string(),
+            remote: p.req.remote_root.clone(),
+            options: p.req.effective_options(),
+        };
+        match self.sites.sites.iter_mut().find(|s| s.id == p.site.site.id) {
+            Some(s) => {
+                s.sync_jobs.push(job.clone());
+                // An open Site Manager would otherwise save its old job list over this one.
+                if let Some(sm) = &mut self.site_manager {
+                    sm.job_added(&self.sites, p.site.site.id, &job);
+                }
+                match self.sites.save() {
+                    Ok(()) => self.notify("Sync job saved", false),
+                    Err(e) => self.notify(format!("Could not save the sync job: {e:#}"), true),
+                }
+            }
+            None => self.notify("Save this connection in the Site Manager to keep sync jobs", true),
+        }
+    }
+
+    fn sync_window(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.sync.take() else { return };
+        let actions = sync_view::show(ctx, &mut state);
+        let mut keep = true;
+        for a in actions {
+            match a {
+                SyncAction::Scan | SyncAction::Rescan => {
+                    let req = match &state {
+                        SyncState::Options(r) => r.clone(),
+                        SyncState::Scanning(s) => s.req.clone(),
+                        SyncState::Preview(p) => p.req.clone(),
+                    };
+                    // Dropping the old state stops a scan still running.
+                    drop(state);
+                    self.begin_sync_scan(req);
+                    return;
+                }
+                SyncAction::Cancel => keep = false,
+                SyncAction::Close => {
+                    if let SyncState::Preview(p) = &state {
+                        self.save_record_at_start(p);
+                    }
+                    keep = false;
+                }
+                SyncAction::Start => {
+                    if let SyncState::Preview(p) = &state
+                        && p.start_allowed()
+                    {
+                        self.start_sync(p);
+                        keep = false;
+                    }
+                }
+                SyncAction::SaveJob(name) => {
+                    if let SyncState::Preview(p) = &state {
+                        self.save_sync_job(p, name);
+                    }
+                }
+                SyncAction::Check(i, v) => {
+                    if let SyncState::Preview(p) = &mut state
+                        && let Some(it) = p.plan.items.get_mut(i)
+                    {
+                        it.checked = v;
+                    }
+                }
+                SyncAction::SetChoice(i, c) => {
+                    if let SyncState::Preview(p) = &mut state {
+                        p.set_choice(Some(i), c);
+                    }
+                }
+                SyncAction::SetAllConflicts(c) => {
+                    if let SyncState::Preview(p) = &mut state {
+                        p.set_choice(None, c);
+                    }
+                }
+                SyncAction::MakeConflict(i) => {
+                    if let SyncState::Preview(p) = &mut state {
+                        p.plan.make_conflict(i);
+                        p.regroup();
+                    }
+                }
+            }
+        }
+        if keep && self.sync.is_none() {
+            self.sync = Some(state);
         }
     }
 
@@ -1026,6 +1366,7 @@ impl SwApp {
                         after: After::Nothing,
                         forced: None,
                         remote_mtime: it.modified,
+                        sync: None,
                     });
                     req.files += usize::from(!it.is_dir);
                 }
@@ -1054,6 +1395,25 @@ impl SwApp {
                     if done {
                         s.running = false;
                     }
+                }
+            }
+            SessionEvent::SyncProgress { id, files } => {
+                if let Some(SyncState::Scanning(s)) = &mut self.sync
+                    && s.id == id
+                {
+                    s.files = files;
+                }
+            }
+            SessionEvent::SyncScanned { id, result } => {
+                if let Some(SyncState::Scanning(s)) = &mut self.sync
+                    && s.id == id
+                    && s.error.is_none()
+                {
+                    match result {
+                        Ok(tree) => s.remote = Some(tree),
+                        Err(e) => s.error = Some(format!("server folder: {e}")),
+                    }
+                    self.finish_sync_scan();
                 }
             }
             SessionEvent::RawReply(r) => self.notify(r, false),
@@ -1631,6 +1991,37 @@ impl SwApp {
                     }
                 }
             });
+            ui.menu_button("Sync", |ui| {
+                let idx = self.active;
+                let here = self.sync_request(idx);
+                if ui.add_enabled(here.is_some(), egui::Button::new(format!("{}  Synchronize these folders…", ic::ARROWS_CLOCKWISE))).clicked() {
+                    self.sync = here.map(SyncState::Options);
+                    ui.close();
+                }
+                let tab = &self.tabs[idx];
+                let connected = tab.state == ConnState::Connected;
+                let site_id = tab.site.as_ref().map(|s| s.site.id);
+                let jobs = site_id.and_then(|id| self.sites.get(id)).map(|s| s.sync_jobs.clone()).unwrap_or_default();
+                if !jobs.is_empty() {
+                    ui.separator();
+                }
+                let tab_id = tab.id;
+                for job in jobs {
+                    let label = if job.name.is_empty() { sync_view::arrows(&format!("{} → {}", job.local, job.remote)) } else { job.name.clone() };
+                    let ok = connected && !job.local.is_empty() && !job.remote.is_empty();
+                    if ui.add_enabled(ok, egui::Button::new(format!("{}  {label}", ic::ARROWS_CLOCKWISE))).clicked() {
+                        let req = SyncRequest {
+                            tab: tab_id,
+                            local_root: PathBuf::from(&job.local),
+                            remote_root: job.remote.clone(),
+                            options: job.options,
+                            job_name: Some(job.name.clone()).filter(|n| !n.is_empty()),
+                        };
+                        self.begin_sync_scan(req);
+                        ui.close();
+                    }
+                }
+            });
             ui.menu_button("Help", |ui| {
                 if ui.button(format!("{}  About SWftp", ic::INFO)).clicked() {
                     self.dialog = Some(Dialog::About);
@@ -1811,6 +2202,14 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                 {
                     self.settings.show_tree = !self.settings.show_tree;
                     self.save_settings();
+                }
+                let here = self.sync_request(self.active);
+                if ui
+                    .add_enabled(here.is_some(), egui::Button::new(RichText::new(ic::ARROWS_CLOCKWISE).size(16.0)).frame(false))
+                    .on_hover_text("Synchronize these folders")
+                    .clicked()
+                {
+                    self.sync = here.map(SyncState::Options);
                 }
                 let tab = &mut self.tabs[self.active];
                 if ui
@@ -2452,6 +2851,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                             after: After::Nothing,
                             forced: Some(OverwriteAction::Overwrite),
                             remote_mtime: None,
+                            sync: None,
                         });
                     }
                 }
@@ -2809,6 +3209,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                         after: After::Nothing,
                         forced: None,
                         remote_mtime: it.modified,
+                        sync: None,
                     });
                 }
             }
@@ -2957,6 +3358,7 @@ impl eframe::App for SwApp {
         self.process_completed();
         self.finish_local_copies();
         self.finish_upload_scans();
+        self.poll_sync_scan();
         if os_drop::hovering(ctx) {
             // No mouse moves reach the window during the drag; keep the drop hint following it.
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
@@ -3005,6 +3407,7 @@ impl eframe::App for SwApp {
         self.site_manager_window(&ctx);
         self.settings_window(&ctx);
         self.search_window(&ctx);
+        self.sync_window(&ctx);
         self.dialogs(&ctx);
         self.prompts(&ctx);
         self.shortcuts(&ctx);
@@ -3017,6 +3420,12 @@ impl eframe::App for SwApp {
         self.save_settings();
         // Save before cancelling, which would otherwise mark everything as cancelled.
         self.save_queue();
+        // Two-way records are written at most once a second while a run goes on.
+        for run in self.sync_runs.values().filter(|r| r.dirty) {
+            if let Err(e) = crate::sync::save_record(&run.record_path, &run.record) {
+                log::warn!("Could not save the sync record: {e:#}");
+            }
+        }
         self.queue.cancel_all();
         let pool = self.queue.pool.clone();
         let _ = self._rt.block_on(async move {
@@ -3039,6 +3448,7 @@ fn upload_transfers(paths: &[PathBuf], remote_dir: &str, site: &Arc<ConnectParam
         after: After::Nothing,
         forced: None,
         remote_mtime: None,
+        sync: None,
     };
     let mut out = Vec::new();
     for p in paths {
@@ -3055,9 +3465,70 @@ fn upload_transfers(paths: &[PathBuf], remote_dir: &str, site: &Arc<ConnectParam
     out
 }
 
+/// The local and remote paths of a sync op: `rel` joined under the local root one segment at
+/// a time, `remote_rel` under the remote root.
+fn op_paths(local_root: &Path, remote_root: &str, op: &Op) -> (PathBuf, String) {
+    let mut local = local_root.to_path_buf();
+    for part in op.rel.split('/').filter(|p| !p.is_empty()) {
+        local.push(part);
+    }
+    (local, rjoin(remote_root, &op.remote_rel))
+}
+
+/// Nothing for the preview to show: no work, and no conflicts, assumed-identical or
+/// can't-sync items for the user to see first.
+fn already_in_sync(plan: &crate::sync::Plan, local: &crate::sync::Tree, remote: &crate::sync::Tree) -> bool {
+    use crate::sync::Action;
+    crate::sync::ops(plan, local, remote).is_empty()
+        && !plan.items.iter().any(|i| matches!(i.action, Action::Conflict | Action::AssumedIdentical | Action::CantSync(_)))
+}
+
+/// The queue side and item kind of a sync op: server-side changes are uploads, local ones
+/// downloads.
+fn op_side(kind: &OpKind) -> (Direction, Kind) {
+    match *kind {
+        OpKind::Upload => (Direction::Upload, Kind::File),
+        OpKind::Download => (Direction::Download, Kind::File),
+        OpKind::MkdirRemote => (Direction::Upload, Kind::Mkdir),
+        OpKind::MkdirLocal => (Direction::Download, Kind::Mkdir),
+        OpKind::DeleteRemote { dir } => (Direction::Upload, Kind::Delete { dir }),
+        OpKind::DeleteLocal { dir } => (Direction::Download, Kind::Delete { dir }),
+    }
+}
+
+/// Updates a two-way record for one finished op. `target` is the state of the side the
+/// transfer wrote. Failed or skipped items change nothing. Returns whether it changed.
+/// How often at most a running two-way sync rewrites its record.
+const RECORD_SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether a run's record should be written now: it changed, and the run has finished (nothing
+/// pending, or it is being dropped) or the last write was long enough ago.
+fn record_save_due(dirty: bool, finished: bool, last_save: Instant, now: Instant) -> bool {
+    dirty && (finished || now.duration_since(last_save) >= RECORD_SAVE_EVERY)
+}
+
+/// Whether a two-way run on the folder pair whose record is `path` still has work queued.
+fn pair_running(runs: &HashMap<u64, SyncRun>, path: &std::path::Path) -> bool {
+    runs.values().any(|r| r.record_path == path && !r.ops_by_transfer.is_empty())
+}
+
+fn record_completed(record: &mut Record, op: &Op, ok: bool, target: Option<crate::sync::FileState>) -> bool {
+    if !ok {
+        return false;
+    }
+    match op.kind {
+        OpKind::Upload => record.done(&op.rel, op.source, target),
+        OpKind::Download => record.done(&op.rel, target, op.source),
+        OpKind::MkdirRemote | OpKind::MkdirLocal => record.done_dir(&op.rel),
+        OpKind::DeleteRemote { .. } | OpKind::DeleteLocal { .. } => record.done(&op.rel, None, None),
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::{Expect, FileState};
 
     #[test]
     fn global_change_outcome_maps_choices() {
@@ -3066,5 +3537,109 @@ mod tests {
         assert_eq!(global_change_outcome(ExclusionScope::AllSites, &sel), Some(None));
         assert_eq!(global_change_outcome(ExclusionScope::Selected, &sel), Some(Some(sel.clone())));
         assert_eq!(global_change_outcome(ExclusionScope::NewOnly, &sel), None);
+    }
+
+    fn op(kind: OpKind, rel: &str, remote_rel: &str, source: Option<FileState>) -> Op {
+        Op { kind, rel: rel.into(), remote_rel: remote_rel.into(), size: source.map_or(0, |s| s.size), source, expect: Expect::Absent }
+    }
+
+    fn st(size: u64, mtime: i64) -> FileState {
+        FileState { size, mtime: Some(mtime), precision: crate::sync::TimePrecision::Seconds }
+    }
+
+    #[test]
+    fn a_pair_with_a_run_still_queued_is_running() {
+        let run = |path: &str, pending: bool| SyncRun {
+            record_path: PathBuf::from(path),
+            record: Record::default(),
+            ops_by_transfer: if pending { [(1, op(OpKind::MkdirRemote, "d", "d", None))].into_iter().collect() } else { HashMap::new() },
+            save_failed: false,
+            dirty: false,
+            last_save: Instant::now(),
+        };
+        let runs: HashMap<u64, SyncRun> = [(1, run("a.json", true)), (2, run("b.json", false))].into_iter().collect();
+        assert!(pair_running(&runs, std::path::Path::new("a.json")));
+        assert!(!pair_running(&runs, std::path::Path::new("b.json")));
+        assert!(!pair_running(&runs, std::path::Path::new("c.json")));
+    }
+    #[test]
+    fn record_saves_are_throttled_but_never_lost_at_the_end() {
+        let t0 = Instant::now();
+        let soon = t0 + std::time::Duration::from_millis(300);
+        let later = t0 + RECORD_SAVE_EVERY;
+        assert!(!record_save_due(false, true, t0, later), "nothing changed");
+        assert!(!record_save_due(true, false, t0, soon), "saved too recently");
+        assert!(record_save_due(true, false, t0, later));
+        assert!(record_save_due(true, true, t0, soon), "the run finished");
+    }
+
+    #[test]
+    fn op_paths_join_rel() {
+        let o = op(OpKind::Upload, "a/b.txt", "a/B.txt", None);
+        let (l, r) = op_paths(Path::new("C:/l"), "/r", &o);
+        assert_eq!(l, Path::new("C:/l").join("a").join("b.txt"));
+        assert_eq!(r, "/r/a/B.txt");
+        let (_, r) = op_paths(Path::new("C:/l"), "/", &o);
+        assert_eq!(r, "/a/B.txt");
+    }
+
+    #[test]
+    fn op_sides_map_kinds() {
+        assert_eq!(op_side(&OpKind::Upload), (Direction::Upload, Kind::File));
+        assert_eq!(op_side(&OpKind::Download), (Direction::Download, Kind::File));
+        assert_eq!(op_side(&OpKind::MkdirRemote), (Direction::Upload, Kind::Mkdir));
+        assert_eq!(op_side(&OpKind::MkdirLocal), (Direction::Download, Kind::Mkdir));
+        assert_eq!(op_side(&OpKind::DeleteRemote { dir: true }), (Direction::Upload, Kind::Delete { dir: true }));
+        assert_eq!(op_side(&OpKind::DeleteLocal { dir: false }), (Direction::Download, Kind::Delete { dir: false }));
+    }
+
+    #[test]
+    fn record_done_upload_and_download() {
+        let mut r = Record::default();
+        assert!(record_completed(&mut r, &op(OpKind::Upload, "a.txt", "A.txt", Some(st(1, 10))), true, Some(st(1, 11))));
+        assert_eq!(r.files["a.txt"], (st(1, 10), st(1, 11)));
+        assert!(record_completed(&mut r, &op(OpKind::Download, "b.txt", "b.txt", Some(st(2, 20))), true, Some(st(2, 21))));
+        assert_eq!(r.files["b.txt"], (st(2, 21), st(2, 20)));
+    }
+
+    #[test]
+    fn record_done_mkdir_and_delete() {
+        let mut r = Record::default();
+        r.files.insert("d/x".into(), (st(1, 1), st(1, 1)));
+        assert!(record_completed(&mut r, &op(OpKind::MkdirLocal, "e", "e", None), true, None));
+        assert!(r.dirs.contains("e"));
+        assert!(record_completed(&mut r, &op(OpKind::DeleteRemote { dir: false }, "d/x", "d/x", None), true, None));
+        assert!(r.files.is_empty());
+        r.dirs.insert("d".into());
+        assert!(record_completed(&mut r, &op(OpKind::DeleteLocal { dir: true }, "d", "d", None), true, None));
+        assert!(!r.dirs.contains("d"));
+    }
+
+    fn item(action: crate::sync::Action) -> crate::sync::PlanItem {
+        let s = Some(st(5, 5));
+        crate::sync::PlanItem { rel: "a".into(), remote_rel: "a".into(), action, is_dir: false, local: s, remote: s, checked: true, choice: Default::default() }
+    }
+
+    #[test]
+    fn in_sync_only_when_nothing_to_show() {
+        use crate::sync::{Action, CantSync, Plan, Tree};
+        let t = Tree::new();
+        let only = |a| Plan { items: vec![item(a)], ..Plan::default() };
+        let unchanged = Plan { unchanged: vec!["a".into()], ..Plan::default() };
+        assert!(already_in_sync(&unchanged, &t, &t));
+        assert!(!already_in_sync(&only(Action::AssumedIdentical), &t, &t));
+        assert!(!already_in_sync(&only(Action::CantSync(CantSync::TypeClash)), &t, &t));
+        assert!(!already_in_sync(&only(Action::Conflict), &t, &t));
+        assert!(!already_in_sync(&only(Action::Upload), &t, &t));
+    }
+
+    #[test]
+    fn record_unchanged_when_not_ok() {
+        let mut r = Record::default();
+        r.files.insert("a.txt".into(), (st(1, 1), st(1, 1)));
+        let before = r.clone();
+        assert!(!record_completed(&mut r, &op(OpKind::Upload, "a.txt", "a.txt", Some(st(5, 5))), false, None));
+        assert!(!record_completed(&mut r, &op(OpKind::DeleteLocal { dir: false }, "a.txt", "a.txt", None), false, None));
+        assert_eq!(r, before);
     }
 }
