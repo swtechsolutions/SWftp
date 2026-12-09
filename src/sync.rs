@@ -87,9 +87,26 @@ fn fnv1a64(s: &str) -> u64 {
     })
 }
 
+/// A folder pair as the record knows it: trailing separators dropped (a root keeps its own),
+/// and on Windows the local folder in one spelling, since `C:\Www` and `c:/www/` are the same
+/// folder there. Server paths keep their case.
+fn record_key(local_root: &str, remote_root: &str) -> String {
+    let local = if cfg!(windows) {
+        local_root.replace('/', "\\").to_lowercase()
+    } else {
+        local_root.to_string()
+    };
+    let trim = |s: &str, sep: &[char]| {
+        let t = s.trim_end_matches(sep);
+        // Keep a root's separator (`/`, `C:\`) so it stays distinct from no path at all.
+        if t.is_empty() || t.ends_with(':') { &s[..(t.len() + 1).min(s.len())] } else { t }.to_string()
+    };
+    format!("{}\n{}", trim(&local, &['\\', '/']), trim(remote_root, &['/']))
+}
+
 /// Where the record of a folder pair lives.
 pub fn record_path(site: uuid::Uuid, local_root: &str, remote_root: &str) -> PathBuf {
-    let hash = fnv1a64(&format!("{local_root}\n{remote_root}"));
+    let hash = fnv1a64(&record_key(local_root, remote_root));
     crate::config::config_dir()
         .join("sync")
         .join(format!("{site}-{hash:016x}.json"))
@@ -1570,6 +1587,16 @@ mod tests {
     }
 
     #[test]
+    fn record_path_ignores_trailing_separators_and_local_case() {
+        let site = uuid::Uuid::from_u128(0x1234);
+        let a = record_path(site, r"C:\work", "/www");
+        assert_eq!(a, record_path(site, r"C:\work\", "/www/"));
+        assert_ne!(a, record_path(site, r"C:\work", "/WWW"), "server paths keep their case");
+        assert_ne!(record_path(site, "C:\\", "/"), record_path(site, "C:", ""));
+        #[cfg(windows)]
+        assert_eq!(a, record_path(site, "c:/Work/", "/www"));
+    }
+    #[test]
     fn record_path_is_stable() {
         let site = uuid::Uuid::from_u128(0x1234);
         let a = record_path(site, "C:\\work", "/www");
@@ -1579,7 +1606,7 @@ mod tests {
         let name = a.file_name().unwrap().to_str().unwrap().to_string();
         assert_eq!(
             name,
-            format!("{site}-{:016x}.json", fnv1a64("C:\\work\n/www"))
+            format!("{site}-{:016x}.json", fnv1a64(&record_key("C:\\work", "/www")))
         );
         // Known FNV-1a 64 vectors.
         assert_eq!(fnv1a64(""), 0xcbf29ce484222325);
