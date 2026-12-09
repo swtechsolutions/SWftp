@@ -295,7 +295,12 @@ pub struct TransferQueue {
     /// serialises overwrite prompts so only one dialog is shown at a time
     prompt_lock: Arc<tokio::sync::Mutex<()>>,
     pub total_bytes_done: u64,
+    /// The paths index `waits` built, kept between pumps while the queue holds the same items.
+    wait_index: Option<((usize, u64), WaitIndex)>,
 }
+
+/// Every active item's path per (site, server side).
+type WaitIndex = BTreeSet<(Uuid, bool, String)>;
 
 impl Default for TransferQueue {
     fn default() -> Self {
@@ -314,6 +319,7 @@ impl Default for TransferQueue {
             overwrite_all: Arc::new(Mutex::new([None, None])),
             prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
             total_bytes_done: 0,
+            wait_index: None,
         }
     }
 }
@@ -535,7 +541,7 @@ impl TransferQueue {
         // File transfers create their own parent directories, so Mkdir items (empty
         // directories) need no ordering guarantees. Folder deletes wait for everything
         // queued inside them (see `waits`).
-        let mut index = None;
+        let mut index = self.take_wait_index();
         for i in 0..self.active.len() {
             if running >= max {
                 break;
@@ -553,14 +559,33 @@ impl TransferQueue {
             running += 1;
             self.start(i, be, settings);
         }
+        self.keep_wait_index(index);
+    }
+
+    /// Which items are active: ids only grow and are never reused, so the same count and id
+    /// sum means the same items (any swap adds larger ids than it removes).
+    fn wait_key(&self) -> (usize, u64) {
+        (self.active.len(), self.active.iter().fold(0u64, |s, t| s.wrapping_add(t.id)))
+    }
+
+    /// The index kept from the last pump, if the queue still holds the same items.
+    fn take_wait_index(&mut self) -> Option<WaitIndex> {
+        let key = self.wait_key();
+        self.wait_index.take().filter(|(k, _)| *k == key).map(|(_, i)| i)
+    }
+
+    fn keep_wait_index(&mut self, index: Option<WaitIndex>) {
+        let key = self.wait_key();
+        self.wait_index = index.map(|i| (key, i));
     }
 
     /// Whether item `i` is a folder delete that must wait: some other queued or running item
     /// of the same site has a path inside that folder on the same side. A folder is removed
     /// only when empty, so removing it before the deletes inside it have run would skip it as
     /// "folder not empty". Containment is strict, so nested folders go deepest first and
-    /// can't wait on each other. `index` is built on first use and reused within one pump.
-    fn waits(&self, i: usize, index: &mut Option<BTreeSet<(Uuid, bool, String)>>) -> bool {
+    /// can't wait on each other. `index` is built on first use and kept while the queue holds
+    /// the same items (see `take_wait_index`).
+    fn waits(&self, i: usize, index: &mut Option<WaitIndex>) -> bool {
         let t = &self.active[i];
         if t.kind != (Kind::Delete { dir: true }) {
             return false;
@@ -1480,6 +1505,32 @@ mod tests {
 
     /// A folder is removed only after everything queued inside it has finished, deepest
     /// first, whatever the concurrency.
+    #[test]
+    fn wait_index_is_kept_between_pumps_until_the_queue_changes() {
+        let a = params("A");
+        let mut q = TransferQueue::default();
+        let file = Expect::File(FileState { size: 1, mtime: None, precision: TimePrecision::Seconds });
+        sync_item(&mut q, &a, Direction::Upload, Kind::Delete { dir: false }, ("C:/l/a/f", "/r/a/f"), file);
+        sync_item(&mut q, &a, Direction::Upload, Kind::Delete { dir: true }, ("C:/l/a", "/r/a"), Expect::Dir);
+        let mut index = q.take_wait_index();
+        assert!(q.waits(1, &mut index));
+        q.keep_wait_index(index);
+        // Nothing changed: the next pump reuses it.
+        let index = q.take_wait_index();
+        assert!(index.is_some());
+        q.keep_wait_index(index);
+        // The file inside finished: the old index would still say "wait".
+        q.active.remove(0);
+        let mut index = q.take_wait_index();
+        assert!(index.is_none());
+        assert!(!q.waits(0, &mut index));
+        q.keep_wait_index(index);
+        // Something new inside it: rebuilt again.
+        sync_item(&mut q, &a, Direction::Upload, Kind::Delete { dir: false }, ("C:/l/a/g", "/r/a/g"), file);
+        let mut index = q.take_wait_index();
+        assert!(index.is_none());
+        assert!(q.waits(0, &mut index));
+    }
     #[test]
     fn folder_delete_waits_for_items_inside_it() {
         let (a, b) = (params("A"), params("B"));
