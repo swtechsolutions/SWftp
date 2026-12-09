@@ -30,7 +30,7 @@ SWftp should tell its user when a newer version has been released on the Gogs re
   - only when "Check for updates at startup" is on (Settings, on by default)
   - only when the last automatic check was more than 24 hours ago
 
-  The time of the last automatic check is saved with the settings.
+  The time of the last successful check is saved with the settings; a failed one is retried at the next start. A newer version found is remembered too, so the bar shows again at each start until that version is installed or skipped.
 - **What counts as newer:**
   - Take the release with the highest version among those that are neither `draft` nor `prerelease`.
   - Read the version from `tag_name` with a leading `v` removed, and compare it numerically, part by part (`0.10.0` > `0.9.2`).

@@ -556,6 +556,8 @@ pub struct Settings {
     pub last_update_check: i64,
     /// A release the user chose to skip: automatic checks don't show it.
     pub skipped_version: String,
+    /// The newer release the last successful check found (empty if none): shown at startup.
+    pub update_seen: String,
 }
 
 impl Default for Settings {
@@ -602,6 +604,7 @@ impl Default for Settings {
             check_updates: true,
             last_update_check: 0,
             skipped_version: String::new(),
+            update_seen: String::new(),
         }
     }
 }

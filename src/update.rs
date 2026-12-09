@@ -91,6 +91,20 @@ pub fn outcome(result: Result<Option<String>, String>, current: &str, skipped: &
     }
 }
 
+/// The bar to show at startup for an update found by an earlier check, unless it has been
+/// installed or skipped since.
+pub fn startup_bar(seen: &str, current: &str, skipped: &str) -> Option<String> {
+    (is_newer(seen, current) && seen != skipped).then(|| seen.to_string())
+}
+
+/// Remembers a check's result: a successful one sets the check time and the newer version
+/// found (empty when there is none); a failed one changes nothing, so the next start retries.
+pub fn after_check(last_check: &mut i64, seen: &mut String, result: &Result<Option<String>, String>, current: &str, now: i64) {
+    if let Ok(newest) = result {
+        *last_check = now;
+        *seen = newest.clone().filter(|v| is_newer(v, current)).unwrap_or_default();
+    }
+}
 /// Fetches the releases list and returns the newest final version (`None` if none parses).
 pub async fn fetch_newest(proxy: Option<crate::remote::proxy::ProxyConfig>) -> Result<Option<String>> {
     let mut client = reqwest::Client::builder()
@@ -171,6 +185,28 @@ mod tests {
         assert_eq!(outcome(Err("offline".into()), "0.4.0", "", true), Outcome::Failed("offline".into()));
     }
 
+    #[test]
+    fn a_found_update_shows_again_at_the_next_start() {
+        // Found earlier and not skipped: the bar comes back without waiting a day.
+        assert_eq!(startup_bar("0.5.0", "0.4.0", ""), Some("0.5.0".to_string()));
+        assert_eq!(startup_bar("0.5.0", "0.4.0", "0.5.0"), None);
+        // Installed since: nothing to show.
+        assert_eq!(startup_bar("0.5.0", "0.5.0", ""), None);
+        assert_eq!(startup_bar("", "0.4.0", ""), None);
+    }
+
+    #[test]
+    fn only_a_successful_check_is_remembered() {
+        let (mut last, mut seen) = (100, String::new());
+        after_check(&mut last, &mut seen, &Ok(Some("0.5.0".into())), "0.4.0", 5_000);
+        assert_eq!((last, seen.as_str()), (5_000, "0.5.0"));
+        // Offline: the next start tries again, and the known update stays.
+        after_check(&mut last, &mut seen, &Err("offline".into()), "0.4.0", 9_000);
+        assert_eq!((last, seen.as_str()), (5_000, "0.5.0"));
+        // Up to date (or the release was withdrawn): forgotten.
+        after_check(&mut last, &mut seen, &Ok(Some("0.4.0".into())), "0.4.0", 9_000);
+        assert_eq!((last, seen.as_str()), (9_000, ""));
+    }
     /// Reads the real releases list: `cargo test --lib fetch_newest_live -- --ignored`.
     #[test]
     #[ignore]

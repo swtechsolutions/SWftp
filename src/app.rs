@@ -336,8 +336,12 @@ impl SwApp {
             update_rx: None,
             update_available: None,
         };
-        if app.settings.check_updates && crate::update::check_due(app.settings.last_update_check, chrono::Utc::now().timestamp()) {
-            app.update_due_at = Some(Instant::now() + std::time::Duration::from_secs(5));
+        if app.settings.check_updates {
+            // An update found earlier shows again until it is installed or skipped.
+            app.update_available = crate::update::startup_bar(&app.settings.update_seen, crate::update::current_version(), &app.settings.skipped_version);
+            if crate::update::check_due(app.settings.last_update_check, chrono::Utc::now().timestamp()) {
+                app.update_due_at = Some(Instant::now() + std::time::Duration::from_secs(5));
+            }
         }
         app.apply_limits();
         app.new_tab(local_start);
@@ -492,10 +496,6 @@ impl SwApp {
 
     /// Starts an update check in the background; its result arrives in `poll_update`.
     fn start_update_check(&mut self, manual: bool) {
-        if !manual {
-            self.settings.last_update_check = chrono::Utc::now().timestamp();
-            self.save_settings();
-        }
         let (tx, rx) = std::sync::mpsc::channel();
         let proxy = crate::remote::proxy::ProxyConfig::from_settings(&self.settings);
         let ctx = self.be.ctx.clone();
@@ -528,10 +528,16 @@ impl SwApp {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("the check stopped unexpectedly".into()),
         };
         self.update_rx = None;
+        let current = crate::update::current_version();
         if let Err(e) = &result {
             self.be.log(LogLevel::Error, "SWftp", format!("Update check failed: {e}"));
         }
-        let current = crate::update::current_version();
+        // A failed check isn't recorded, so the next start tries again.
+        let s = &mut self.settings;
+        crate::update::after_check(&mut s.last_update_check, &mut s.update_seen, &result, current, chrono::Utc::now().timestamp());
+        if result.is_ok() {
+            self.save_settings();
+        }
         match crate::update::outcome(result, current, &self.settings.skipped_version, manual) {
             crate::update::Outcome::Show(v) => self.update_available = Some(v),
             crate::update::Outcome::UpToDate => self.notify(format!("You're up to date ({current})"), false),
@@ -3603,6 +3609,7 @@ fn keep_runtime_fields(draft: &mut Settings, current: &Settings) {
     draft.recent = current.recent.clone();
     draft.last_update_check = current.last_update_check;
     draft.skipped_version = current.skipped_version.clone();
+    draft.update_seen = current.update_seen.clone();
 }
 
 fn update_bar_text(latest: &str, current: &str) -> String {
@@ -3657,10 +3664,12 @@ mod tests {
         // While Settings was open: an automatic check ran and the user skipped a version.
         current.last_update_check = 1_000;
         current.skipped_version = "0.5.0".into();
+        current.update_seen = "0.6.0".into();
         current.recent.push(RecentConnection { protocol: Protocol::Ftp, host: "h".into(), port: 21, user: "u".into() });
         keep_runtime_fields(&mut draft, &current);
         assert_eq!(draft.last_update_check, 1_000);
         assert_eq!(draft.skipped_version, "0.5.0");
+        assert_eq!(draft.update_seen, "0.6.0");
         assert_eq!(draft.recent.len(), 1);
         assert!(!draft.check_updates, "the user's own change stays");
     }
