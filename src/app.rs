@@ -1111,7 +1111,7 @@ impl SwApp {
             let remote_mtime = match (dir, kind) {
                 (Direction::Download, Kind::File) => {
                     use chrono::TimeZone;
-                    op.source.and_then(|s| s.mtime).and_then(|t| chrono::Local.timestamp_opt(t, 0).single())
+                    op.source.as_ref().and_then(crate::sync::downloaded_mtime).and_then(|t| chrono::Local.timestamp_opt(t, 0).single())
                 }
                 _ => None,
             };

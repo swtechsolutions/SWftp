@@ -316,6 +316,24 @@ fn day_of(s: &FileState, t: i64) -> Option<chrono::NaiveDate> {
     }
 }
 
+/// The time to give a downloaded copy of `remote`, so the next scan finds it the same. A
+/// day-only time becomes local noon of the listed date: the local copy is dated in local time,
+/// and UTC midnight would fall on the day before west of UTC.
+pub fn downloaded_mtime(remote: &FileState) -> Option<i64> {
+    use chrono::TimeZone;
+    let t = remote.mtime?;
+    if remote.precision != TimePrecision::Day {
+        return Some(t);
+    }
+    let date = chrono::DateTime::from_timestamp(t, 0)?.date_naive();
+    let noon = date.and_hms_opt(12, 0, 0)?;
+    chrono::Local
+        .from_local_datetime(&noon)
+        .earliest()
+        .map(|d| d.timestamp())
+        .or(Some(t))
+}
+
 /// Equal size, and times within the margin (same calendar day for `Day`).
 /// With a time missing, only the size counts.
 pub fn same(a: &FileState, b: &FileState) -> bool {
@@ -931,6 +949,19 @@ mod tests {
         assert!(same(&day(2024, 5, 1), &day(2024, 5, 1)));
         assert!(newer(&day(2024, 5, 2), &day(2024, 5, 1)));
         assert!(!newer(&day(2024, 5, 1), &day(2024, 5, 2)));
+    }
+
+    #[test]
+    fn day_only_download_is_the_same_on_the_next_scan() {
+        // West of UTC, the listed date's UTC midnight falls on the day before locally: a copy
+        // stamped with it would look older and be downloaded again on every run.
+        let remote = day(2024, 5, 1);
+        let local = f(5, downloaded_mtime(&remote).unwrap());
+        assert!(same(&local, &remote));
+        assert!(!newer(&remote, &local));
+        assert!(!newer(&local, &remote));
+        // Times from a precise listing are kept as they are.
+        assert_eq!(downloaded_mtime(&f(5, 1234)), Some(1234));
     }
 
     #[test]
