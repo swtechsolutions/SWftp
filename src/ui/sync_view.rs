@@ -67,6 +67,8 @@ pub struct Preview {
     pub record: Option<Record>,
     /// Nothing to do at all: no ops, conflicts or can't-sync items.
     pub in_sync: bool,
+    /// Two-way only: why the record exists but couldn't be read. The run is then a first sync.
+    pub record_problem: Option<String>,
     /// "I understand this deletes N files" is ticked.
     pub guard_ok: bool,
     /// The job name being typed after "Save as job".
@@ -184,6 +186,7 @@ impl Preview {
             record_path,
             record,
             in_sync,
+            record_problem: None,
             guard_ok: false,
             job_name: None,
             collapsed,
@@ -377,6 +380,16 @@ enum Row {
 fn preview_ui(ui: &mut egui::Ui, p: &mut Preview, actions: &mut Vec<SyncAction>) {
     paths_header(ui, &p.req, true);
     ui.separator();
+    if let Some(why) = &p.record_problem {
+        ui.colored_label(
+            theme::WARN,
+            format!(
+                "{}  The record of the last sync couldn't be read ({why}). This run is treated as a first sync: nothing is deleted, and same-size files are assumed identical. Start keeps the old record as a .bad file.",
+                ic::WARNING
+            ),
+        );
+        ui.separator();
+    }
     if p.in_sync {
         ui.add_space(12.0);
         ui.label(RichText::new(format!("{}  Already in sync", ic::CHECK_CIRCLE)).size(16.0).color(theme::OK));

@@ -112,10 +112,23 @@ pub fn record_path(site: uuid::Uuid, local_root: &str, remote_root: &str) -> Pat
         .join(format!("{site}-{hash:016x}.json"))
 }
 
-/// `None` when the file is missing or can't be read or parsed.
-pub fn load_record(path: &Path) -> Option<Record> {
-    let s = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(s.strip_prefix('\u{feff}').unwrap_or(&s)).ok()
+/// `Ok(None)` when there is no record yet; an error when one exists but can't be read or
+/// parsed (locked, damaged), so the user can be told rather than get a silent first sync.
+pub fn load_record(path: &Path) -> anyhow::Result<Option<Record>> {
+    use anyhow::Context;
+    let s = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("can't read it"),
+    };
+    let r = serde_json::from_str(s.strip_prefix('\u{feff}').unwrap_or(&s)).context("it is damaged")?;
+    Ok(Some(r))
+}
+
+/// Moves an unreadable record to `<name>.json.bad`, keeping its history, before a new one
+/// takes its place.
+pub fn set_aside_record(path: &Path) -> std::io::Result<()> {
+    std::fs::rename(path, path.with_extension("json.bad"))
 }
 
 /// Writes a temp file beside the target, then renames it over the target.
@@ -1598,17 +1611,22 @@ mod tests {
     fn record_roundtrip() {
         let dir = std::env::temp_dir().join(format!("swftp-sync-test-{}", uuid::Uuid::new_v4()));
         let path = dir.join("sub").join("r.json");
-        assert_eq!(load_record(&path), None);
+        assert_eq!(load_record(&path).unwrap(), None);
         let mut r = rec_a();
         r.dirs.insert("d".into());
         save_record(&path, &r).unwrap();
-        assert_eq!(load_record(&path), Some(r.clone()));
+        assert_eq!(load_record(&path).unwrap(), Some(r.clone()));
         // Saving again replaces the file.
         r.done("a", None, None);
         save_record(&path, &r).unwrap();
-        assert_eq!(load_record(&path), Some(r));
+        assert_eq!(load_record(&path).unwrap(), Some(r));
+        // A damaged record is an error, not "no record": the user is told.
         std::fs::write(&path, "not json").unwrap();
-        assert_eq!(load_record(&path), None);
+        assert!(load_record(&path).is_err());
+        // Set aside before a new one is saved, so its history can still be recovered.
+        set_aside_record(&path).unwrap();
+        assert_eq!(load_record(&path).unwrap(), None);
+        assert_eq!(std::fs::read_to_string(path.with_extension("json.bad")).unwrap(), "not json");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

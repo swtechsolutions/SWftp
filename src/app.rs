@@ -1068,22 +1068,36 @@ impl SwApp {
         let Scan { req, site, local, remote, .. } = s;
         let (local, remote) = (local.unwrap_or_default(), remote.unwrap_or_default());
         let opts = req.effective_options();
-        let (record_path, record) = if opts.mode == crate::sync::SyncMode::TwoWay {
+        let (record_path, record, record_problem) = if opts.mode == crate::sync::SyncMode::TwoWay {
             let path = crate::sync::record_path(site.site.id, &req.local_root.to_string_lossy(), &req.remote_root);
-            let record = crate::sync::load_record(&path);
-            (Some(path), record)
+            match crate::sync::load_record(&path) {
+                Ok(record) => (Some(path), record, None),
+                Err(e) => {
+                    let why = format!("{e:#}");
+                    self.be.log(LogLevel::Error, "SWftp", format!("Sync record {}: {why}", path.display()));
+                    (Some(path), None, Some(why))
+                }
+            }
         } else {
-            (None, None)
+            (None, None, None)
         };
         let plan = crate::sync::build_plan(&local, &remote, record.as_ref(), opts, cfg!(windows));
         let in_sync = already_in_sync(&plan, &local, &remote);
-        self.sync = Some(SyncState::Preview(Box::new(Preview::new(req, site, plan, local, remote, record_path, record, in_sync))));
+        let mut preview = Preview::new(req, site, plan, local, remote, record_path, record, in_sync);
+        preview.record_problem = record_problem;
+        self.sync = Some(SyncState::Preview(Box::new(preview)));
     }
 
     /// Two-way: saves what matched at preview time (and the old entries of what is pending).
     /// The last value says whether saving failed (the user has been told).
     fn save_record_at_start(&mut self, p: &Preview) -> Option<(PathBuf, Record, bool)> {
         let path = p.record_path.clone()?;
+        // An unreadable record is kept beside the new one, not overwritten.
+        if p.record_problem.is_some()
+            && let Err(e) = crate::sync::set_aside_record(&path)
+        {
+            self.be.log(LogLevel::Error, "SWftp", format!("Could not set the old sync record aside: {e}"));
+        }
         let record = crate::sync::record_at_start(p.record.as_ref(), &p.plan, &p.local, &p.remote);
         let failed = match crate::sync::save_record(&path, &record) {
             Ok(()) => false,
