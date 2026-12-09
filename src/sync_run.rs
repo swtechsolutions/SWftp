@@ -55,6 +55,8 @@ pub struct Tally {
     /// Every delete op, so a folder delete counts each file it removes as well.
     pub deleted: usize,
     pub changed_since_preview: usize,
+    /// Skips for any other reason: `(rel path, reason)`.
+    pub other_skipped: Vec<(String, String)>,
     /// `(rel path, error)`
     pub failed: Vec<(String, String)>,
 }
@@ -165,8 +167,12 @@ impl Run {
                 OpKind::MkdirRemote | OpKind::MkdirLocal => t.folders_made += 1,
                 OpKind::DeleteRemote { .. } | OpKind::DeleteLocal { .. } => t.deleted += 1,
             }
-        } else if c.skipped.as_deref() == Some(transfer::CHANGED) {
-            t.changed_since_preview += 1;
+        } else if let Some(why) = &c.skipped {
+            if why == transfer::CHANGED {
+                t.changed_since_preview += 1;
+            } else {
+                t.other_skipped.push((op.rel.clone(), why.clone()));
+            }
         } else if let Some(e) = &c.error {
             t.failed.push((op.rel.clone(), e.clone()));
         }
@@ -197,6 +203,12 @@ impl Run {
             self.save_failed = true;
             format!("Could not save the sync record: {e:#}")
         })
+    }
+
+    /// Forgets pending items no longer queued (cancelled or removed): they no longer keep the
+    /// run going, and a later manual retry of one doesn't touch the record or the tally.
+    pub fn forget_missing(&mut self, still_queued: impl Fn(u64) -> bool) {
+        self.ops_by_transfer.retain(|id, _| still_queued(*id));
     }
 
     /// A record save has already failed during this run (so the user has been told once).
@@ -494,11 +506,49 @@ mod tests {
         assert!(!run.on_completed(&done(1, 8, true, None)), "another run's item");
         assert!(run.on_completed(&skipped));
 
-        let want = Tally { uploaded: 1, downloaded: 1, folders_made: 1, deleted: 1, changed_since_preview: 1, failed: vec![] };
+        let want = Tally { uploaded: 1, downloaded: 1, folders_made: 1, deleted: 1, changed_since_preview: 1, ..Tally::default() };
         assert_eq!(run.tally, want);
         assert_eq!(run.done(), 5);
         assert!(run.finished());
         assert_eq!(run.save_now(), Ok(()), "no record to write");
+    }
+
+    #[test]
+    fn other_skips_are_listed_with_their_reason() {
+        let plan = Plan { items: vec![plan_item("d", Action::DeleteRemote, true, None, Some(st(0, 0)))], ..Plan::default() };
+        let prepared = Prepared { plan, local: Tree::new(), remote: Tree::new(), record_path: None, record: None, record_problem: None, in_sync: false };
+        let mut q = TransferQueue::default();
+        let (mut run, _) = Run::start(&mut q, &params(), Path::new("C:/l"), "/r", &prepared, 1);
+        let mut skipped = done(id_of(&run, "d"), 1, false, None);
+        skipped.skipped = Some("folder not empty".into());
+        assert!(run.on_completed(&skipped));
+        assert_eq!(run.tally, Tally { other_skipped: vec![("d".into(), "folder not empty".into())], ..Tally::default() });
+    }
+
+    #[test]
+    fn forget_missing_lets_a_cancelled_run_finish() {
+        let path = temp_dir().join("pair.json");
+        let mut old = Record::default();
+        old.files.insert("b.txt".into(), (st(1, 1), st(1, 1)));
+        crate::sync::save_record(&path, &old).unwrap();
+        let local = tree(&[("a.txt", Node::File(st(5, 5))), ("b.txt", Node::File(st(2, 2)))]);
+        let remote = tree(&[("b.txt", Node::File(st(1, 1)))]);
+        let prepared = prepare_at(Some(path.clone()), SyncOptions { mode: SyncMode::TwoWay, delete: false }, local, remote);
+        let mut q = TransferQueue::default();
+        let (mut run, _) = Run::start(&mut q, &params(), Path::new("C:/l"), "/r", &prepared, 4);
+        let (a, b) = (id_of(&run, "a.txt"), id_of(&run, "b.txt"));
+        assert!(run.on_completed(&done(a, 4, true, Some(st(5, 6)))));
+        run.forget_missing(|id| id != b);
+        assert!(run.finished(), "the cancelled item no longer counts as pending");
+        // A later manual retry of the forgotten item changes neither the record nor the tally.
+        run.on_completed(&done(b, 4, true, Some(st(2, 3))));
+        assert_eq!((run.tally.uploaded, run.done()), (1, 1));
+        assert_eq!(run.save_now(), Ok(()));
+
+        let on_disk = crate::sync::load_record(&path).unwrap().unwrap();
+        assert_eq!(on_disk.files["a.txt"], (st(5, 5), st(5, 6)));
+        assert_eq!(on_disk.files["b.txt"], (st(1, 1), st(1, 1)), "the forgotten item keeps its old entry");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
