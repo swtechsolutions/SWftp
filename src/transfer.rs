@@ -616,6 +616,15 @@ impl TransferQueue {
         self.waits(i, &mut None)
     }
 
+    /// Tests: marks item `id` running and posts its successful finish, as a transfer task would.
+    #[cfg(test)]
+    pub(crate) fn finish_running_for_test(&mut self, id: u64, target: Option<FileState>) {
+        if let Some(t) = self.active.iter_mut().find(|t| t.id == id) {
+            t.status = Status::Running;
+        }
+        let _ = self.tx.send(Finished { id, result: Ok(Outcome::Done), target });
+    }
+
     fn start(&mut self, idx: usize, be: &Backend, settings: &Settings) {
         let t = &mut self.active[idx];
         t.status = Status::Running;

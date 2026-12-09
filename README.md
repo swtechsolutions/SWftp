@@ -97,7 +97,7 @@ swftp-cli --help                    Show help
 - Only one sync runs per folder pair at a time, whether it was started by the app or by the tool.
 
 **Task Scheduler example**
-- Program: `"C:\Program Files\SWftp\swftp-cli.exe"`
+- Program: `"C:\Program Files\SWftp\swftp-cli.exe"` (for a per-user install: `"%LOCALAPPDATA%\Programs\SWftp\swftp-cli.exe"`)
 - Arguments: `sync "Nightly backup"`
 - Run the task as the Windows user who saved the site's password in the app, because stored passwords belong to that user.
 - If you choose *Run whether user is logged on or not*, leave *Do not store password* unticked.
@@ -214,6 +214,9 @@ src/
   remote/            RemoteFs trait + ftp.rs, sftp.rs, s3.rs, tls.rs (certificate prompts)
   session.rs         per-tab browsing connection (actor; reconnects automatically)
   transfer.rs        queue, connection pool, overwrite/resume logic, retries
+  sync_run.rs        sync runs shared by the app and swftp-cli: planning, record, folder-pair lock
+  cli.rs             swftp-cli logic: arguments, job lookup, password rules, exit codes, logs
+  bin/swftp-cli.rs   swftp-cli.exe: runs saved sync jobs unattended
   backend.rs         log, UI prompts, rate limiter, cancellable progress copy
   graphics.rs        renderer choice: adapter ranking, glow fallback, graphics.log
   config.rs          sites, settings, trust store, keyring, FileZilla import

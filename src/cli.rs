@@ -34,7 +34,7 @@ Options for sync:
 Exit codes:
   0  Everything is done, or there was nothing to do
   1  Finished, but an item failed, a conflict was skipped, an item can't be synced,
-     or the sync record could not be read
+     the sync record could not be read, or the sync record couldn't be saved
   2  The run did not start, or was stopped
 ";
 
@@ -124,6 +124,17 @@ pub fn guard_refusal(plan: &Plan, allow_mass_delete: bool) -> Option<String> {
     Some(format!("This sync would delete {} of the {} files {place}; add --allow-mass-delete to allow it", g.deletes, g.files))
 }
 
+/// The warning when the two-way record can't be read. A dry run sets nothing aside, so it says
+/// what a real run would do.
+pub fn unreadable_record_warning(path: &str, why: &str, dry_run: bool) -> String {
+    let then = if dry_run {
+        "a real run would set it aside and be treated as a first sync"
+    } else {
+        "it is set aside and this run is treated as a first sync"
+    };
+    format!("Warning: the sync record {path} can't be read ({why}); {then}")
+}
+
 /// 0 when everything is done; 1 when an item failed, a conflict or can't-sync item was skipped,
 /// or the record was unreadable. Items "changed since preview" or skipped for other reasons
 /// are left for the next run.
@@ -206,7 +217,6 @@ pub fn answer_prompt(p: Prompt) -> String {
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -355,6 +365,19 @@ mod tests {
         assert!(dir.join("sync-y.log").exists());
         assert!(dir.join("other.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_record_warning_says_what_a_dry_run_does() {
+        let real = unreadable_record_warning("C:/r.json", "bad json", false);
+        assert_eq!(real, "Warning: the sync record C:/r.json can't be read (bad json); it is set aside and this run is treated as a first sync");
+        let dry = unreadable_record_warning("C:/r.json", "bad json", true);
+        assert_eq!(dry, "Warning: the sync record C:/r.json can't be read (bad json); a real run would set it aside and be treated as a first sync");
+    }
+
+    #[test]
+    fn usage_names_every_exit_code_reason() {
+        assert!(USAGE.contains("or the sync record couldn't be saved"), "{USAGE}");
     }
 
     #[test]

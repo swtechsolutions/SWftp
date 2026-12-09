@@ -1,7 +1,7 @@
 //! `swftp-cli`: runs a sync job saved in the app, with nobody at the screen (for example from
 //! Windows Task Scheduler). A console program: no `windows_subsystem` attribute.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use swftp::cli::{self, Command};
 use swftp::config::{self, Settings, SiteStore};
 use swftp::local;
 use swftp::remote::{self, ConnectParams};
-use swftp::sync::{Action, CantSync, SyncMode, SyncOptions, Tree};
+use swftp::sync::{Action, CantSync, SyncMode, Tree};
 use swftp::sync_run::{self, Run};
 use swftp::transfer::TransferQueue;
 
@@ -22,6 +22,8 @@ use swftp::transfer::TransferQueue;
 const SOURCE: &str = "swftp-cli";
 /// How long the connections get to close on the way out, as the app allows on exit.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a stopped run waits for completions of items cancelled mid-transfer.
+const STOP_DRAIN: Duration = Duration::from_secs(1);
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -127,52 +129,49 @@ fn open_log(job: &str) -> Result<(PathBuf, File), String> {
     Ok((path, file))
 }
 
+/// A run that doesn't start: the reason goes to stderr and to the log file (Task Scheduler
+/// keeps no console output). Returns exit code 2.
+fn refuse(file: &mut Option<File>, text: &str) -> i32 {
+    eprintln!("swftp-cli: {text}");
+    if let Some(f) = file {
+        let line = LogLine { time: chrono::Local::now(), level: LogLevel::Error, source: SOURCE.into(), text: text.to_string() };
+        let _ = writeln!(f, "{}", format_line(&line));
+    }
+    2
+}
+
 fn sync(name: &str, dry_run: bool, allow_mass_delete: bool) -> i32 {
+    // Opened first, named after the job as typed, so even a refusal is logged.
+    let mut file = match open_log(name) {
+        Ok((_, f)) => Some(f),
+        Err(e) => {
+            // A run without its log file still runs: the console and exit code still tell.
+            eprintln!("swftp-cli: warning: {e}");
+            None
+        }
+    };
     let settings = Settings::load();
     let sites = SiteStore::load();
     let (site, job) = match cli::find_job(&sites, name) {
         Ok(found) => found,
-        Err(e) => {
-            eprintln!("swftp-cli: {e}");
-            return 2;
-        }
+        Err(e) => return refuse(&mut file, &e),
     };
     let password = match cli::password_for(&site) {
         Ok(p) => p,
-        Err(e) => {
-            eprintln!("swftp-cli: {}: {e}", site.name);
-            return 2;
-        }
+        Err(e) => return refuse(&mut file, &format!("{}: {e}", site.name)),
     };
     let local_root = PathBuf::from(&job.local);
     let remote_root = job.remote.clone();
     // Held until this function returns, on every path.
     let _lock = match sync_run::lock_pair(site.id, &local_root, &remote_root) {
         Ok(Some(lock)) => lock,
-        Ok(None) => {
-            eprintln!("swftp-cli: {}", sync_run::PAIR_BUSY);
-            return 2;
-        }
-        Err(e) => {
-            eprintln!("swftp-cli: could not lock the folder pair: {e}");
-            return 2;
-        }
-    };
-    let file = match open_log(&job.name) {
-        Ok((_, f)) => Some(f),
-        Err(e) => {
-            // A run without its log file still runs: the console and exit code still tell.
-            eprintln!("swftp-cli: {e}");
-            None
-        }
+        Ok(None) => return refuse(&mut file, sync_run::PAIR_BUSY),
+        Err(e) => return refuse(&mut file, &format!("could not lock the folder pair: {e}")),
     };
 
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("swftp-cli: could not start: {e}");
-            return 2;
-        }
+        Err(e) => return refuse(&mut file, &format!("could not start: {e}")),
     };
     let be = Backend::new(rt.handle().clone(), egui::Context::default(), settings.timeout_secs);
     be.apply_settings(&settings);
@@ -184,7 +183,12 @@ fn sync(name: &str, dry_run: bool, allow_mass_delete: bool) -> i32 {
 
     let code = sync_job(&rt, &mut out, &settings, &site, &job, password, &stop, dry_run, allow_mass_delete);
     out.flush();
-    rt.shutdown_timeout(CLOSE_TIMEOUT);
+    if stop.load(Ordering::SeqCst) {
+        // Stopping has already spent its time closing the pool: don't wait again.
+        rt.shutdown_background();
+    } else {
+        rt.shutdown_timeout(CLOSE_TIMEOUT);
+    }
     code
 }
 
@@ -327,13 +331,9 @@ fn sync_job(
     };
 
     // Plan, as the app does: two-way never deletes by the "delete" option.
-    let opts = SyncOptions { delete: job.options.delete && job.options.mode != SyncMode::TwoWay, ..job.options };
-    let prepared = sync_run::prepare(site.id, &local_root, remote_root, opts, local, remote);
+    let prepared = sync_run::prepare(site.id, &local_root, remote_root, job.options.effective(), local, remote);
     if let (Some(path), Some(why)) = (&prepared.record_path, &prepared.record_problem) {
-        out.error(&format!(
-            "Warning: the sync record {} can't be read ({why}); it is set aside and this run is treated as a first sync",
-            path.display()
-        ));
+        out.error(&cli::unreadable_record_warning(&path.display().to_string(), why, dry_run));
     }
     for it in &prepared.plan.items {
         let note = if it.checked { "" } else { " (not checked)" };
@@ -383,6 +383,9 @@ fn sync_job(
     while !run.finished() {
         if stop.load(Ordering::SeqCst) {
             queue.cancel_all();
+            // Items that finished as the cancel landed still reach the record. Windows gives a
+            // closing console about 5 s: this second, the pool's close, and no wait at shutdown.
+            sync_run::drain_after_cancel(&mut run, &mut queue, settings.retries, STOP_DRAIN);
             if let Err(e) = run.save_now() {
                 out.error(&e);
             }
@@ -391,12 +394,7 @@ fn sync_job(
             return 2;
         }
         queue.pump(&out.be, settings);
-        for c in queue.poll(settings.retries) {
-            run.on_completed(&c);
-        }
-        // Cancelled items leave the queue without a completion: they mustn't keep the run going.
-        let pending: HashSet<u64> = queue.active.iter().map(|t| t.id).collect();
-        run.forget_missing(|id| pending.contains(&id));
+        sync_run::feed(&mut run, &mut queue, settings.retries);
         if let Err(e) = run.save_if_due(Instant::now()) {
             out.error(&e);
             save_error = true;

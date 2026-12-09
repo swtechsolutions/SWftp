@@ -46,6 +46,25 @@ pub(crate) fn prepare_at(record_path: Option<PathBuf>, opts: SyncOptions, local:
     Prepared { plan, local, remote, record_path, record, record_problem, in_sync }
 }
 
+impl Prepared {
+    /// Two-way: the folder pair's record is no longer what this preview read (another run synced
+    /// the pair since). Starting would then save a record built on the stale one. Read again
+    /// from disk; always false outside two-way.
+    pub fn record_changed_since_preview(&self) -> bool {
+        let Some(path) = &self.record_path else { return false };
+        record_changed(self.record.as_ref(), self.record_problem.is_some(), &crate::sync::load_record(path))
+    }
+}
+
+/// Whether the record read `now` differs from what the preview read: its value, or (when it
+/// couldn't be read) that it still can't be. Unreadable now but readable then counts as changed.
+pub fn record_changed(at_preview: Option<&Record>, unreadable_at_preview: bool, now: &anyhow::Result<Option<Record>>) -> bool {
+    match now {
+        Ok(record) => unreadable_at_preview || record.as_ref() != at_preview,
+        Err(_) => !unreadable_at_preview,
+    }
+}
+
 /// The notice when another run holds the folder pair's lock.
 pub const PAIR_BUSY: &str = "This folder pair is being synced by SWftp or another scheduled run";
 
@@ -233,6 +252,29 @@ impl Run {
     /// The completions seen.
     pub fn done(&self) -> usize {
         self.done
+    }
+}
+
+/// Feeds the queue's completions to `run`, then forgets its items no longer queued (cancelled
+/// items leave the queue without a completion and mustn't keep the run going).
+pub fn feed(run: &mut Run, queue: &mut TransferQueue, retries: u32) {
+    for c in queue.poll(retries) {
+        run.on_completed(&c);
+    }
+    let pending: std::collections::HashSet<u64> = queue.active.iter().map(|t| t.id).collect();
+    run.forget_missing(|id| pending.contains(&id));
+}
+
+/// After `cancel_all`: keeps feeding completions until nothing of the run is pending or
+/// `budget` has passed, so items that finished as the cancel landed reach the record.
+pub fn drain_after_cancel(run: &mut Run, queue: &mut TransferQueue, retries: u32, budget: std::time::Duration) {
+    let until = Instant::now() + budget;
+    loop {
+        feed(run, queue, retries);
+        if run.finished() || Instant::now() >= until {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
@@ -599,6 +641,29 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_run_keeps_what_finished_before_the_cancel_landed() {
+        let path = temp_dir().join("pair.json");
+        crate::sync::save_record(&path, &Record::default()).unwrap();
+        let local = tree(&[("a.txt", Node::File(st(5, 5))), ("b.txt", Node::File(st(2, 2)))]);
+        let prepared = prepare_at(Some(path.clone()), SyncOptions { mode: SyncMode::TwoWay, delete: false }, local, Tree::new());
+        let mut q = TransferQueue::default();
+        let (mut run, _) = Run::start(&mut q, &params(), Path::new("C:/l"), "/r", &prepared, 5);
+        // "a.txt" was running and finished just as Ctrl+C came; "b.txt" was still queued.
+        q.finish_running_for_test(id_of(&run, "a.txt"), Some(st(5, 6)));
+        q.cancel_all();
+        let started = Instant::now();
+        drain_after_cancel(&mut run, &mut q, 0, std::time::Duration::from_secs(1));
+        assert!(started.elapsed() < std::time::Duration::from_millis(500), "nothing left active: no waiting");
+        assert!(run.finished());
+        assert_eq!((run.tally.uploaded, run.done()), (1, 1));
+        assert_eq!(run.save_now(), Ok(()));
+        let on_disk = crate::sync::load_record(&path).unwrap().unwrap();
+        assert_eq!(on_disk.files["a.txt"], (st(5, 5), st(5, 6)), "the finished item is recorded");
+        assert!(!on_disk.files.contains_key("b.txt"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn a_damaged_record_is_set_aside_at_start() {
         let path = temp_dir().join("pair.json");
         std::fs::write(&path, "not json").unwrap();
@@ -609,6 +674,45 @@ mod tests {
         assert_eq!(saved, Ok(()));
         assert_eq!(std::fs::read_to_string(path.with_extension("json.bad")).unwrap(), "not json");
         assert!(crate::sync::load_record(&path).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn record_changed_compares_what_the_preview_read() {
+        let mut a = Record::default();
+        a.files.insert("a.txt".into(), (st(1, 1), st(1, 1)));
+        let mut b = a.clone();
+        b.files.insert("b.txt".into(), (st(2, 2), st(2, 2)));
+        let unreadable = || -> anyhow::Result<Option<Record>> { Err(anyhow::anyhow!("bad json")) };
+        // Unchanged: both absent, equal values, unreadable then and now.
+        assert!(!record_changed(None, false, &Ok(None)));
+        assert!(!record_changed(Some(&a), false, &Ok(Some(a.clone()))));
+        assert!(!record_changed(None, true, &unreadable()));
+        // Changed: written, rewritten, removed, newly unreadable, or replaced after being unreadable.
+        assert!(record_changed(None, false, &Ok(Some(a.clone()))));
+        assert!(record_changed(Some(&a), false, &Ok(Some(b))));
+        assert!(record_changed(Some(&a), false, &Ok(None)));
+        assert!(record_changed(Some(&a), false, &unreadable()));
+        assert!(record_changed(None, false, &unreadable()));
+        assert!(record_changed(None, true, &Ok(Some(a))));
+        assert!(record_changed(None, true, &Ok(None)));
+    }
+
+    #[test]
+    fn prepared_notices_a_record_written_since_the_preview() {
+        let path = temp_dir().join("pair.json");
+        let local = tree(&[("a.txt", Node::File(st(5, 5)))]);
+        let two_way = SyncOptions { mode: SyncMode::TwoWay, delete: false };
+        let prepared = prepare_at(Some(path.clone()), two_way, local.clone(), Tree::new());
+        assert!(!prepared.record_changed_since_preview(), "still no record");
+        // Another run synced the pair and saved its record.
+        let mut other = Record::default();
+        other.files.insert("a.txt".into(), (st(5, 5), st(5, 6)));
+        crate::sync::save_record(&path, &other).unwrap();
+        assert!(prepared.record_changed_since_preview());
+        assert!(!prepare_at(Some(path.clone()), two_way, local.clone(), Tree::new()).record_changed_since_preview());
+        // Outside two-way there is no record to go stale.
+        assert!(!prepare_at(None, SyncOptions::default(), local, Tree::new()).record_changed_since_preview());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

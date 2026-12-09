@@ -29,8 +29,7 @@ pub struct SyncRequest {
 impl SyncRequest {
     /// The options that apply: two-way never deletes on its own say-so.
     pub fn effective_options(&self) -> SyncOptions {
-        let delete = self.options.delete && self.options.mode != SyncMode::TwoWay;
-        SyncOptions { delete, ..self.options }
+        self.options.effective()
     }
 }
 

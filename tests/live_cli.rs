@@ -16,6 +16,7 @@ use swftp::sync::{SyncMode, SyncOptions};
 
 const JOB: &str = "CLI test job";
 const MIRROR: &str = "CLI mirror job";
+const TWO_WAY: &str = "CLI two-way job";
 
 fn run_cli(config: &Path, args: &[&str]) -> (i32, String) {
     let Output { status, stdout, stderr } = Command::new(env!("CARGO_BIN_EXE_swftp-cli"))
@@ -113,6 +114,7 @@ fn cli_runs_a_saved_upload_job() {
         remote: remote_base.clone(),
         options: SyncOptions { mode: SyncMode::Upload, delete: true },
     };
+    let site_id = site.id;
     let store = SiteStore { sites: vec![Site { sync_jobs: vec![job, mirror], ..site }], folders: vec![] };
     store.save().unwrap();
 
@@ -166,9 +168,56 @@ fn cli_runs_a_saved_upload_job() {
     assert_eq!(remote_names(&rt, &be, &params, &remote_base), ["a.txt", "b.txt", "c.txt"], "the guard deletes nothing");
     assert!(!config.join("sync").read_dir().is_ok_and(|d| d.flatten().any(|e| e.path().extension().is_some_and(|x| x == "json"))), "no record written");
 
-    // An unknown job doesn't start.
-    let (code, _) = run_cli(&config, &["sync", "no such job"]);
-    assert_eq!(code, 2);
+    // An unknown job doesn't start, and says why in a log file too (Task Scheduler keeps no
+    // console output).
+    let (code, out) = run_cli(&config, &["sync", "no such job"]);
+    assert_eq!(code, 2, "{out}");
+    let log = log_named(&config, "no such job").expect("a log for the refused run");
+    assert!(log.contains("no sync job named \"no such job\""), "{log}");
+
+    // A folder pair another run holds doesn't start.
+    let held = swftp::sync_run::lock_pair(site_id, &local, &remote_base).unwrap().expect("free");
+    let (code, out) = run_cli(&config, &["sync", JOB]);
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains(swftp::sync_run::PAIR_BUSY), "{out}");
+    drop(held);
+
+    // Two-way: the first run syncs and writes the pair's record, the second finds nothing to do.
+    let two_local = tmp.join("two-way");
+    std::fs::create_dir_all(&two_local).unwrap();
+    std::fs::write(two_local.join("t.txt"), "two-way file").unwrap();
+    let two_remote = format!("{remote_base}/two-way");
+    rt.block_on(async {
+        let mut c = remote::connect(&params, &be).await.unwrap();
+        c.mkdir(&two_remote).await.unwrap();
+        c.close().await;
+    });
+    let mut store = SiteStore::load();
+    store.sites[0].sync_jobs.push(SyncJob {
+        name: TWO_WAY.into(),
+        local: two_local.to_string_lossy().into_owned(),
+        remote: two_remote.clone(),
+        options: SyncOptions { mode: SyncMode::TwoWay, delete: true },
+    });
+    store.save().unwrap();
+    let (code, out) = run_cli(&config, &["sync", TWO_WAY]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("1 uploaded"), "{out}");
+    assert_eq!(remote_names(&rt, &be, &params, &two_remote), ["t.txt"]);
+    let records = std::fs::read_dir(config.join("sync")).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")).count();
+    assert_eq!(records, 1, "the two-way record is written");
+    let (code, out) = run_cli(&config, &["sync", TWO_WAY]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Already in sync"), "{out}");
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// The text of the log whose file name contains `part`.
+fn log_named(config: &Path, part: &str) -> Option<String> {
+    let entry = std::fs::read_dir(config.join("logs")).ok()?.flatten().find(|e| {
+        let n = e.file_name().to_string_lossy().into_owned();
+        n.starts_with("sync-") && n.ends_with(".log") && n.contains(part)
+    })?;
+    std::fs::read_to_string(entry.path()).ok()
 }

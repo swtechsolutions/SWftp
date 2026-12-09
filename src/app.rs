@@ -1075,6 +1075,12 @@ impl SwApp {
             self.notify("Not connected", true);
             return;
         };
+        // Another run on this pair would leave the preview stale before it opens.
+        if let Err(msg) = pair_free(site.site.id, &req.local_root, &req.remote_root) {
+            self.sync = None;
+            self.notify(msg, true);
+            return;
+        }
         let id = self.next_tree;
         self.next_tree += 1;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1174,6 +1180,12 @@ impl SwApp {
                 return false;
             }
         };
+        // Another run synced the pair since the preview: its record mustn't be overwritten.
+        if p.prepared.record_changed_since_preview() {
+            drop(lock);
+            self.notify(SYNCED_SINCE_PREVIEW, true);
+            return false;
+        }
         // Don't cover up a record that couldn't be saved.
         if let Some(count) = self.start_run(p, lock) {
             let text = match (count, p.prepared.record_path.is_some()) {
@@ -1187,12 +1199,17 @@ impl SwApp {
     }
 
     /// "Already in sync" closed: two-way records the state (nothing is queued). Skipped, and
-    /// told, while another run holds the folder pair.
+    /// told, while another run holds the folder pair or after one has synced it since the
+    /// preview (its record stays).
     fn record_in_sync(&mut self, p: &Preview) {
         if p.prepared.record_path.is_none() {
             return;
         }
         match start_lock(p.site.site.id, &p.req.local_root, &p.req.remote_root) {
+            Ok(lock) if p.prepared.record_changed_since_preview() => {
+                drop(lock);
+                self.notify(SYNCED_SINCE_PREVIEW, true);
+            }
             Ok(lock) => {
                 self.start_run(p, lock);
             }
@@ -3514,6 +3531,16 @@ fn update_bar_text(latest: &str, current: &str) -> String {
     format!("SWftp {latest} is available (you have {current}).")
 }
 
+/// Checks, before a scan, that no other run holds the folder pair (the lock is let go at once:
+/// Start takes it again). `Err` is the notice to show.
+fn pair_free(site_id: Uuid, local_root: &Path, remote_root: &str) -> Result<(), String> {
+    start_lock(site_id, local_root, remote_root).map(drop)
+}
+
+/// The notice when Start (or closing "Already in sync") finds the two-way record rewritten
+/// since the preview read it.
+const SYNCED_SINCE_PREVIEW: &str = "These folders were synced since this preview; scan again";
+
 /// Takes the folder pair's lock for a run started here; `Err` is the notice to show.
 fn start_lock(site_id: Uuid, local_root: &Path, remote_root: &str) -> Result<sync_run::PairLock, String> {
     match sync_run::lock_pair(site_id, local_root, remote_root) {
@@ -3563,6 +3590,17 @@ mod tests {
         let held = crate::sync_run::lock_pair(site, local, remote).unwrap().expect("free");
         assert_eq!(start_lock(site, local, remote).err().as_deref(), Some(sync_run::PAIR_BUSY));
         drop(held);
+        assert!(start_lock(site, local, remote).is_ok());
+        let _ = std::fs::remove_file(crate::sync::record_path(site, &local.to_string_lossy(), remote).with_extension("lock"));
+    }
+    #[test]
+    fn scan_refuses_a_locked_pair_and_leaves_it_free() {
+        let (site, local, remote) = (Uuid::new_v4(), Path::new("C:/swftp-scan-lock-test"), "/r");
+        let held = crate::sync_run::lock_pair(site, local, remote).unwrap().expect("free");
+        assert_eq!(pair_free(site, local, remote).err().as_deref(), Some(sync_run::PAIR_BUSY));
+        drop(held);
+        assert_eq!(pair_free(site, local, remote), Ok(()));
+        // The probe doesn't keep the lock: Start can still take it.
         assert!(start_lock(site, local, remote).is_ok());
         let _ = std::fs::remove_file(crate::sync::record_path(site, &local.to_string_lossy(), remote).with_extension("lock"));
     }

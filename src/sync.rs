@@ -20,6 +20,14 @@ pub struct SyncOptions {
     pub delete: bool,
 }
 
+impl SyncOptions {
+    /// The options that apply: two-way never deletes on its own say-so. The app and
+    /// `swftp-cli` both plan with these, so the deletion rules can't drift apart.
+    pub fn effective(self) -> SyncOptions {
+        SyncOptions { delete: self.delete && self.mode != SyncMode::TwoWay, ..self }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TimePrecision {
     #[default]
@@ -962,6 +970,16 @@ mod tests {
 
     fn fnode(size: u64, mtime: i64) -> Node {
         Node::File(f(size, mtime))
+    }
+
+    #[test]
+    fn effective_options_never_delete_in_two_way() {
+        let two_way = SyncOptions { mode: SyncMode::TwoWay, delete: true };
+        assert_eq!(two_way.effective(), SyncOptions { mode: SyncMode::TwoWay, delete: false });
+        for mode in [SyncMode::Upload, SyncMode::Download] {
+            assert_eq!(SyncOptions { mode, delete: true }.effective(), SyncOptions { mode, delete: true });
+            assert_eq!(SyncOptions { mode, delete: false }.effective(), SyncOptions { mode, delete: false });
+        }
     }
 
     fn tree(items: &[(&str, Node)]) -> Tree {
