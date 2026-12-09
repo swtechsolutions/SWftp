@@ -114,7 +114,34 @@ pub fn save_record(path: &Path, r: &Record) -> anyhow::Result<()> {
     Ok(())
 }
 
+impl PlanItem {
+    /// Whether this conflict's choice deletes a file: keeping the side that no longer has it.
+    pub fn choice_deletes(&self) -> bool {
+        self.action == Action::Conflict
+            && match self.choice {
+                Choice::KeepLocal => self.local.is_none(),
+                Choice::KeepServer => self.remote.is_none(),
+                Choice::Skip => false,
+            }
+    }
+}
+
 impl Plan {
+    /// Recomputes the mass-deletion guard: the planned deletes plus those the conflict choices
+    /// now make. Call it whenever a choice changes.
+    pub fn refresh_guard(&mut self) {
+        let (mut del_local, mut del_remote) = (self.counts.del_local, self.counts.del_remote);
+        for it in self.items.iter().filter(|i| i.choice_deletes()) {
+            if it.local.is_none() {
+                del_remote += 1;
+            } else {
+                del_local += 1;
+            }
+        }
+        self.guard = guard_for(&self.counts, del_local, del_remote);
+    }
+
+
     /// Turns an "assumed identical" item into a conflict (unchecked, Skip).
     pub fn make_conflict(&mut self, idx: usize) {
         if let Some(it) = self.items.get_mut(idx)
@@ -277,12 +304,27 @@ pub struct Guard {
     pub files: usize,
 }
 
+/// What the mass-deletion guard is worked out from, besides the conflict choices.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GuardCounts {
+    pub two_way: bool,
+    pub delete: bool,
+    pub upload: bool,
+    /// Files on each side.
+    pub local_files: usize,
+    pub remote_files: usize,
+    /// Planned deletes, counted in files.
+    pub del_local: usize,
+    pub del_remote: usize,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Plan {
     pub items: Vec<PlanItem>,
     /// Rels of files that need nothing done.
     pub unchanged: Vec<String>,
     pub guard: Option<Guard>,
+    pub counts: GuardCounts,
     /// Whether names were matched ignoring case.
     pub fold_case: bool,
 }
@@ -418,6 +460,47 @@ fn has_unreadable_under(t: &BTreeMap<String, Vec<Entry<'_>>>, key: &str) -> bool
     t.range(prefix.clone()..)
         .take_while(|(k, _)| k.starts_with(&prefix))
         .any(|(_, v)| v.iter().any(|(_, n)| matches!(n, Node::Unreadable)))
+}
+
+/// The guard for these deletes, or `None` when they don't need confirming.
+fn guard_for(c: &GuardCounts, del_local: usize, del_remote: usize) -> Option<Guard> {
+    let (lfiles, rfiles) = (c.local_files, c.remote_files);
+    let mass = |deletes: usize, files: usize| deletes > 10 && deletes * 2 > files;
+    if c.two_way {
+        // Per side; when both trip, the side losing more files is shown. An
+        // empty other side (emptied or unmounted folder) trips it at once.
+        let trips = |deletes: usize, files: usize, other: usize| {
+            mass(deletes, files) || (other == 0 && deletes > 0)
+        };
+        let server = trips(del_remote, rfiles, lfiles).then_some(Guard {
+            on_server: true,
+            deletes: del_remote,
+            files: rfiles,
+        });
+        let here = trips(del_local, lfiles, rfiles).then_some(Guard {
+            on_server: false,
+            deletes: del_local,
+            files: lfiles,
+        });
+        match (server, here) {
+            (Some(s), Some(h)) => Some(if h.deletes > s.deletes { h } else { s }),
+            (s, h) => s.or(h),
+        }
+    } else if c.delete {
+        let (src_files, files, deletes) = if c.upload {
+            (lfiles, rfiles, del_remote)
+        } else {
+            (rfiles, lfiles, del_local)
+        };
+        let triggered = (src_files == 0 && files > 0) || mass(deletes, files);
+        (triggered && deletes > 0).then_some(Guard {
+            on_server: c.upload,
+            deletes,
+            files,
+        })
+    } else {
+        None
+    }
 }
 
 pub fn build_plan(
@@ -669,43 +752,16 @@ pub fn build_plan(
     }
 
     let count = |t: &Tree| t.values().filter(|n| matches!(n, Node::File(_))).count();
-    let (lfiles, rfiles) = (count(local), count(remote));
-    let mass = |deletes: usize, files: usize| deletes > 10 && deletes * 2 > files;
-    plan.guard = if two_way {
-        // Per side; when both trip, the side losing more files is shown. An
-        // empty other side (emptied or unmounted folder) trips it at once.
-        let trips = |deletes: usize, files: usize, other: usize| {
-            mass(deletes, files) || (other == 0 && deletes > 0)
-        };
-        let server = trips(del_remote, rfiles, lfiles).then_some(Guard {
-            on_server: true,
-            deletes: del_remote,
-            files: rfiles,
-        });
-        let here = trips(del_local, lfiles, rfiles).then_some(Guard {
-            on_server: false,
-            deletes: del_local,
-            files: lfiles,
-        });
-        match (server, here) {
-            (Some(s), Some(h)) => Some(if h.deletes > s.deletes { h } else { s }),
-            (s, h) => s.or(h),
-        }
-    } else if opts.delete {
-        let (src_files, files, deletes) = if upload {
-            (lfiles, rfiles, del_remote)
-        } else {
-            (rfiles, lfiles, del_local)
-        };
-        let triggered = (src_files == 0 && files > 0) || mass(deletes, files);
-        (triggered && deletes > 0).then_some(Guard {
-            on_server: upload,
-            deletes,
-            files,
-        })
-    } else {
-        None
+    plan.counts = GuardCounts {
+        two_way,
+        delete: opts.delete,
+        upload,
+        local_files: count(local),
+        remote_files: count(remote),
+        del_local,
+        del_remote,
     };
+    plan.refresh_guard();
     plan
 }
 
@@ -1828,6 +1884,51 @@ mod tests {
             r.remove(&format!("f{i:02}"));
         }
         let p = two(&l, &r, Some(&old));
+        assert_eq!(p.guard, None);
+    }
+
+    #[test]
+    fn conflict_choices_that_delete_count_toward_the_guard() {
+        // Local folder emptied, every server file changed since the record: all conflicts, so
+        // nothing is planned for deletion until a choice deletes.
+        let names: Vec<String> = (0..12).map(|i| format!("f{i:02}")).collect();
+        let old = rec(&names
+            .iter()
+            .map(|n| (n.as_str(), f(1, 1), f(1, 1)))
+            .collect::<Vec<_>>());
+        let changed: Tree = names.iter().map(|n| (n.clone(), fnode(2, 5))).collect();
+        let mut p = two(&Tree::new(), &changed, Some(&old));
+        assert!(p.items.iter().all(|i| i.action == Action::Conflict));
+        assert_eq!(p.guard, None);
+        for it in &mut p.items {
+            it.choice = Choice::KeepLocal;
+        }
+        p.refresh_guard();
+        assert_eq!(
+            p.guard,
+            Some(Guard {
+                on_server: true,
+                deletes: 12,
+                files: 12
+            })
+        );
+        // Keeping the server copies deletes nothing.
+        for it in &mut p.items {
+            it.choice = Choice::KeepServer;
+        }
+        p.refresh_guard();
+        assert_eq!(p.guard, None);
+        // One deleting choice among many files stays below the threshold.
+        let mut local = files(20);
+        local.remove("f00");
+        let mut remote = files(20);
+        remote.insert("f00".into(), fnode(2, 5));
+        let old = rec(&[("f00", f(1, 1), f(1, 1))]);
+        let mut p = two(&local, &remote, Some(&old));
+        let c = p.items.iter_mut().find(|i| i.action == Action::Conflict).unwrap();
+        c.choice = Choice::KeepLocal;
+        assert!(c.choice_deletes());
+        p.refresh_guard();
         assert_eq!(p.guard, None);
     }
 

@@ -1217,19 +1217,13 @@ impl SwApp {
                     }
                 }
                 SyncAction::SetChoice(i, c) => {
-                    if let SyncState::Preview(p) = &mut state
-                        && let Some(it) = p.plan.items.get_mut(i)
-                    {
-                        it.choice = c;
-                        it.checked = c != crate::sync::Choice::Skip;
+                    if let SyncState::Preview(p) = &mut state {
+                        p.set_choice(Some(i), c);
                     }
                 }
                 SyncAction::SetAllConflicts(c) => {
                     if let SyncState::Preview(p) = &mut state {
-                        for it in p.plan.items.iter_mut().filter(|i| i.action == crate::sync::Action::Conflict) {
-                            it.choice = c;
-                            it.checked = c != crate::sync::Choice::Skip;
-                        }
+                        p.set_choice(None, c);
                     }
                 }
                 SyncAction::MakeConflict(i) => {

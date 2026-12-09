@@ -213,6 +213,22 @@ impl Preview {
         }
     }
 
+    /// Sets one conflict's choice (`Some(index)`) or every conflict's (`None`).
+    /// Recounts the deletion guard; a changed count needs confirming again.
+    pub fn set_choice(&mut self, which: Option<usize>, c: Choice) {
+        for (i, it) in self.plan.items.iter_mut().enumerate() {
+            if it.action == Action::Conflict && which.is_none_or(|w| w == i) {
+                it.choice = c;
+                it.checked = c != Choice::Skip;
+            }
+        }
+        let before = self.plan.guard.clone();
+        self.plan.refresh_guard();
+        if self.plan.guard != before {
+            self.guard_ok = false;
+        }
+    }
+
     pub fn conflicts(&self) -> usize {
         self.groups[CONFLICTS].len()
     }
@@ -488,7 +504,7 @@ fn item_row(
             actions.push(SyncAction::Check(i, checked));
         }
     });
-    let delete = matches!(it.action, Action::DeleteRemote | Action::DeleteLocal);
+    let delete = matches!(it.action, Action::DeleteRemote | Action::DeleteLocal) || it.choice_deletes();
     let icon = match it.action {
         Action::Upload => ic::ARROW_UP,
         Action::Download => ic::ARROW_DOWN,
@@ -521,11 +537,7 @@ fn item_row(
     });
     row.col(|ui| match it.action {
         Action::Conflict => {
-            let label = |c: Choice| match c {
-                Choice::KeepLocal => "Keep local",
-                Choice::KeepServer => "Keep server",
-                Choice::Skip => "Skip",
-            };
+            let label = |c: Choice| choice_label(it, c);
             let mut choice = it.choice;
             egui::ComboBox::from_id_salt(("sync-choice", i)).width(110.0).selected_text(label(choice)).show_ui(ui, |ui| {
                 for c in [Choice::KeepLocal, Choice::KeepServer, Choice::Skip] {
@@ -541,6 +553,18 @@ fn item_row(
         }
         _ => {}
     });
+}
+
+/// A conflict choice as offered for `it`: keeping the side that no longer has the file says
+/// plainly that it deletes the other copy.
+fn choice_label(it: &PlanItem, c: Choice) -> &'static str {
+    match c {
+        Choice::KeepLocal if it.local.is_none() => "Delete on server",
+        Choice::KeepServer if it.remote.is_none() => "Delete locally",
+        Choice::KeepLocal => "Keep local",
+        Choice::KeepServer => "Keep server",
+        Choice::Skip => "Skip",
+    }
 }
 
 #[cfg(test)]
@@ -569,6 +593,47 @@ mod tests {
         assert_eq!(p.sizes[2], 12, "the group total counts the folder's files");
         assert_eq!(folder_detail(2, 12), format!("folder, 2 files, {}", human_size(12)));
         assert_eq!(folder_detail(1, 5), format!("folder, 1 file, {}", human_size(5)));
+    }
+
+    #[test]
+    fn deleting_conflict_choices_lock_start_until_confirmed() {
+        use crate::sync::GuardCounts;
+        let st = FileState { size: 1, mtime: Some(1), precision: TimePrecision::Seconds };
+        let items = (0..12)
+            .map(|i| PlanItem {
+                rel: format!("f{i:02}"),
+                remote_rel: format!("f{i:02}"),
+                action: Action::Conflict,
+                is_dir: false,
+                local: None,
+                remote: Some(st),
+                checked: false,
+                choice: Choice::Skip,
+            })
+            .collect();
+        let counts = GuardCounts { two_way: true, remote_files: 12, ..Default::default() };
+        let plan = Plan { items, counts, ..Default::default() };
+        let opts = SyncOptions { mode: SyncMode::TwoWay, delete: false };
+        let req = SyncRequest { tab: 1, local_root: PathBuf::from("C:/l"), remote_root: "/r".into(), options: opts, job_name: None };
+        let site = Arc::new(ConnectParams { site: crate::config::Site::default(), password: String::new() });
+        let mut p = Preview::new(req, site, plan, Tree::new(), Tree::new(), None, None, false);
+        assert!(p.start_allowed());
+        assert_eq!(choice_label(&p.plan.items[0], Choice::KeepLocal), "Delete on server");
+        assert_eq!(choice_label(&p.plan.items[0], Choice::KeepServer), "Keep server");
+        p.set_choice(None, Choice::KeepLocal);
+        assert!(p.plan.items.iter().all(|i| i.checked));
+        assert_eq!(p.plan.guard.as_ref().map(|g| g.deletes), Some(12));
+        assert!(!p.start_allowed());
+        p.guard_ok = true;
+        assert!(p.start_allowed());
+        // The count changed, so the tick no longer covers it.
+        p.set_choice(Some(0), Choice::Skip);
+        assert!(!p.plan.items[0].checked);
+        assert_eq!(p.plan.guard.as_ref().map(|g| g.deletes), Some(11));
+        assert!(!p.start_allowed());
+        p.set_choice(None, Choice::KeepServer);
+        assert_eq!(p.plan.guard, None);
+        assert!(p.start_allowed());
     }
 
     #[test]
