@@ -46,6 +46,9 @@ pub(crate) fn prepare_at(record_path: Option<PathBuf>, opts: SyncOptions, local:
     Prepared { plan, local, remote, record_path, record, record_problem, in_sync }
 }
 
+/// The notice when another run holds the folder pair's lock.
+pub const PAIR_BUSY: &str = "This folder pair is being synced by SWftp or another scheduled run";
+
 /// Outcome counts for the summary.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Tally {

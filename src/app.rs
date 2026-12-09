@@ -476,10 +476,7 @@ impl SwApp {
     }
 
     fn apply_limits(&self) {
-        self.be.timeout.store(self.settings.timeout_secs, std::sync::atomic::Ordering::Relaxed);
-        self.be.limit_down.set_rate(self.settings.speed_limit_down * 1024);
-        self.be.limit_up.set_rate(self.settings.speed_limit_up * 1024);
-        self.be.set_proxy(crate::remote::proxy::ProxyConfig::from_settings(&self.settings));
+        self.be.apply_settings(&self.settings);
     }
 
     /// Starts an update check in the background; its result arrives in `poll_update`.
@@ -3521,7 +3518,7 @@ fn update_bar_text(latest: &str, current: &str) -> String {
 fn start_lock(site_id: Uuid, local_root: &Path, remote_root: &str) -> Result<sync_run::PairLock, String> {
     match sync_run::lock_pair(site_id, local_root, remote_root) {
         Ok(Some(lock)) => Ok(lock),
-        Ok(None) => Err("This folder pair is being synced by SWftp or another scheduled run".into()),
+        Ok(None) => Err(sync_run::PAIR_BUSY.into()),
         Err(e) => Err(format!("Could not lock the folder pair: {e}")),
     }
 }
@@ -3564,7 +3561,7 @@ mod tests {
     fn start_refuses_a_locked_pair() {
         let (site, local, remote) = (Uuid::new_v4(), Path::new("C:/swftp-lock-test"), "/r");
         let held = crate::sync_run::lock_pair(site, local, remote).unwrap().expect("free");
-        assert_eq!(start_lock(site, local, remote).err().as_deref(), Some("This folder pair is being synced by SWftp or another scheduled run"));
+        assert_eq!(start_lock(site, local, remote).err().as_deref(), Some(sync_run::PAIR_BUSY));
         drop(held);
         assert!(start_lock(site, local, remote).is_ok());
         let _ = std::fs::remove_file(crate::sync::record_path(site, &local.to_string_lossy(), remote).with_extension("lock"));
