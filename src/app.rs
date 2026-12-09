@@ -19,7 +19,8 @@ use crate::os_drop;
 use crate::model::{Entry, FtpEncryption, LogonType, Protocol, human_size, mode_to_string, rjoin, rname, rparent, string_to_mode};
 use crate::remote::{Capabilities, ConnectParams};
 use crate::session::{self, ChmodApply, SessionCmd, SessionEvent, SessionHandle};
-use crate::sync::{Op, OpKind, Record};
+use crate::sync::{Op, Record};
+use crate::sync_run::{already_in_sync, op_paths, op_side, record_completed, record_save_due};
 use crate::transfer::{self, After, Direction, Kind, NewTransfer, TransferQueue};
 use crate::ui::pane::{Mark, Pane, PaneAction, Side};
 use crate::ui::site_manager::{SiteManager, SiteManagerAction};
@@ -3562,48 +3563,6 @@ fn upload_transfers(paths: &[PathBuf], remote_dir: &str, site: &Arc<ConnectParam
     out
 }
 
-/// The local and remote paths of a sync op: `rel` joined under the local root one segment at
-/// a time, `remote_rel` under the remote root.
-fn op_paths(local_root: &Path, remote_root: &str, op: &Op) -> (PathBuf, String) {
-    let mut local = local_root.to_path_buf();
-    for part in op.rel.split('/').filter(|p| !p.is_empty()) {
-        local.push(part);
-    }
-    (local, rjoin(remote_root, &op.remote_rel))
-}
-
-/// Nothing for the preview to show: no work, and no conflicts, assumed-identical or
-/// can't-sync items for the user to see first.
-fn already_in_sync(plan: &crate::sync::Plan, local: &crate::sync::Tree, remote: &crate::sync::Tree) -> bool {
-    use crate::sync::Action;
-    crate::sync::ops(plan, local, remote).is_empty()
-        && !plan.items.iter().any(|i| matches!(i.action, Action::Conflict | Action::AssumedIdentical | Action::CantSync(_)))
-}
-
-/// The queue side and item kind of a sync op: server-side changes are uploads, local ones
-/// downloads.
-fn op_side(kind: &OpKind) -> (Direction, Kind) {
-    match *kind {
-        OpKind::Upload => (Direction::Upload, Kind::File),
-        OpKind::Download => (Direction::Download, Kind::File),
-        OpKind::MkdirRemote => (Direction::Upload, Kind::Mkdir),
-        OpKind::MkdirLocal => (Direction::Download, Kind::Mkdir),
-        OpKind::DeleteRemote { dir } => (Direction::Upload, Kind::Delete { dir }),
-        OpKind::DeleteLocal { dir } => (Direction::Download, Kind::Delete { dir }),
-    }
-}
-
-/// Updates a two-way record for one finished op. `target` is the state of the side the
-/// transfer wrote. Failed or skipped items change nothing. Returns whether it changed.
-/// How often at most a running two-way sync rewrites its record.
-const RECORD_SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// Whether a run's record should be written now: it changed, and the run has finished (nothing
-/// pending, or it is being dropped) or the last write was long enough ago.
-fn record_save_due(dirty: bool, finished: bool, last_save: Instant, now: Instant) -> bool {
-    dirty && (finished || now.duration_since(last_save) >= RECORD_SAVE_EVERY)
-}
-
 /// Settings the program changes by itself, which a Settings window opened earlier must not undo.
 fn keep_runtime_fields(draft: &mut Settings, current: &Settings) {
     draft.recent = current.recent.clone();
@@ -3621,23 +3580,10 @@ fn pair_running(runs: &HashMap<u64, SyncRun>, path: &std::path::Path) -> bool {
     runs.values().any(|r| r.record_path == path && !r.ops_by_transfer.is_empty())
 }
 
-fn record_completed(record: &mut Record, op: &Op, ok: bool, target: Option<crate::sync::FileState>) -> bool {
-    if !ok {
-        return false;
-    }
-    match op.kind {
-        OpKind::Upload => record.done(&op.rel, op.source, target),
-        OpKind::Download => record.done(&op.rel, target, op.source),
-        OpKind::MkdirRemote | OpKind::MkdirLocal => record.done_dir(&op.rel),
-        OpKind::DeleteRemote { .. } | OpKind::DeleteLocal { .. } => record.done(&op.rel, None, None),
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sync::{Expect, FileState};
+    use crate::sync::{Expect, FileState, OpKind};
 
     #[test]
     fn global_change_outcome_maps_choices() {
@@ -3650,10 +3596,6 @@ mod tests {
 
     fn op(kind: OpKind, rel: &str, remote_rel: &str, source: Option<FileState>) -> Op {
         Op { kind, rel: rel.into(), remote_rel: remote_rel.into(), size: source.map_or(0, |s| s.size), source, expect: Expect::Absent }
-    }
-
-    fn st(size: u64, mtime: i64) -> FileState {
-        FileState { size, mtime: Some(mtime), precision: crate::sync::TimePrecision::Seconds }
     }
 
     #[test]
@@ -3691,85 +3633,5 @@ mod tests {
         assert!(pair_running(&runs, std::path::Path::new("a.json")));
         assert!(!pair_running(&runs, std::path::Path::new("b.json")));
         assert!(!pair_running(&runs, std::path::Path::new("c.json")));
-    }
-    #[test]
-    fn record_saves_are_throttled_but_never_lost_at_the_end() {
-        let t0 = Instant::now();
-        let soon = t0 + std::time::Duration::from_millis(300);
-        let later = t0 + RECORD_SAVE_EVERY;
-        assert!(!record_save_due(false, true, t0, later), "nothing changed");
-        assert!(!record_save_due(true, false, t0, soon), "saved too recently");
-        assert!(record_save_due(true, false, t0, later));
-        assert!(record_save_due(true, true, t0, soon), "the run finished");
-    }
-
-    #[test]
-    fn op_paths_join_rel() {
-        let o = op(OpKind::Upload, "a/b.txt", "a/B.txt", None);
-        let (l, r) = op_paths(Path::new("C:/l"), "/r", &o);
-        assert_eq!(l, Path::new("C:/l").join("a").join("b.txt"));
-        assert_eq!(r, "/r/a/B.txt");
-        let (_, r) = op_paths(Path::new("C:/l"), "/", &o);
-        assert_eq!(r, "/a/B.txt");
-    }
-
-    #[test]
-    fn op_sides_map_kinds() {
-        assert_eq!(op_side(&OpKind::Upload), (Direction::Upload, Kind::File));
-        assert_eq!(op_side(&OpKind::Download), (Direction::Download, Kind::File));
-        assert_eq!(op_side(&OpKind::MkdirRemote), (Direction::Upload, Kind::Mkdir));
-        assert_eq!(op_side(&OpKind::MkdirLocal), (Direction::Download, Kind::Mkdir));
-        assert_eq!(op_side(&OpKind::DeleteRemote { dir: true }), (Direction::Upload, Kind::Delete { dir: true }));
-        assert_eq!(op_side(&OpKind::DeleteLocal { dir: false }), (Direction::Download, Kind::Delete { dir: false }));
-    }
-
-    #[test]
-    fn record_done_upload_and_download() {
-        let mut r = Record::default();
-        assert!(record_completed(&mut r, &op(OpKind::Upload, "a.txt", "A.txt", Some(st(1, 10))), true, Some(st(1, 11))));
-        assert_eq!(r.files["a.txt"], (st(1, 10), st(1, 11)));
-        assert!(record_completed(&mut r, &op(OpKind::Download, "b.txt", "b.txt", Some(st(2, 20))), true, Some(st(2, 21))));
-        assert_eq!(r.files["b.txt"], (st(2, 21), st(2, 20)));
-    }
-
-    #[test]
-    fn record_done_mkdir_and_delete() {
-        let mut r = Record::default();
-        r.files.insert("d/x".into(), (st(1, 1), st(1, 1)));
-        assert!(record_completed(&mut r, &op(OpKind::MkdirLocal, "e", "e", None), true, None));
-        assert!(r.dirs.contains("e"));
-        assert!(record_completed(&mut r, &op(OpKind::DeleteRemote { dir: false }, "d/x", "d/x", None), true, None));
-        assert!(r.files.is_empty());
-        r.dirs.insert("d".into());
-        assert!(record_completed(&mut r, &op(OpKind::DeleteLocal { dir: true }, "d", "d", None), true, None));
-        assert!(!r.dirs.contains("d"));
-    }
-
-    fn item(action: crate::sync::Action) -> crate::sync::PlanItem {
-        let s = Some(st(5, 5));
-        crate::sync::PlanItem { rel: "a".into(), remote_rel: "a".into(), action, is_dir: false, local: s, remote: s, checked: true, choice: Default::default() }
-    }
-
-    #[test]
-    fn in_sync_only_when_nothing_to_show() {
-        use crate::sync::{Action, CantSync, Plan, Tree};
-        let t = Tree::new();
-        let only = |a| Plan { items: vec![item(a)], ..Plan::default() };
-        let unchanged = Plan { unchanged: vec!["a".into()], ..Plan::default() };
-        assert!(already_in_sync(&unchanged, &t, &t));
-        assert!(!already_in_sync(&only(Action::AssumedIdentical), &t, &t));
-        assert!(!already_in_sync(&only(Action::CantSync(CantSync::TypeClash)), &t, &t));
-        assert!(!already_in_sync(&only(Action::Conflict), &t, &t));
-        assert!(!already_in_sync(&only(Action::Upload), &t, &t));
-    }
-
-    #[test]
-    fn record_unchanged_when_not_ok() {
-        let mut r = Record::default();
-        r.files.insert("a.txt".into(), (st(1, 1), st(1, 1)));
-        let before = r.clone();
-        assert!(!record_completed(&mut r, &op(OpKind::Upload, "a.txt", "a.txt", Some(st(5, 5))), false, None));
-        assert!(!record_completed(&mut r, &op(OpKind::DeleteLocal { dir: false }, "a.txt", "a.txt", None), false, None));
-        assert_eq!(r, before);
     }
 }

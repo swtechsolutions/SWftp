@@ -46,7 +46,8 @@ pub struct SyncInfo {
     pub expect: Expect,
 }
 
-const CHANGED: &str = "changed since preview";
+/// The reason a sync item is skipped when its target changed after the preview.
+pub(crate) const CHANGED: &str = "changed since preview";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
@@ -212,6 +213,10 @@ pub struct Completed {
     pub sync_run: Option<u64>,
     /// The target's state after a successful sync file transfer, if it could be read.
     pub target: Option<FileState>,
+    /// Why the item was skipped (`ok` is false), e.g. [`CHANGED`].
+    pub skipped: Option<String>,
+    /// Why the item failed (`ok` is false).
+    pub error: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -720,6 +725,10 @@ impl TransferQueue {
                     if let Some((local, remote)) = t.resolved.lock().take() {
                         (t.local, t.remote) = (local, remote);
                     }
+                    let skipped = match &o {
+                        Outcome::Done => None,
+                        Outcome::Skipped(s) => Some(s.clone()),
+                    };
                     t.status = match o {
                         Outcome::Done => Status::Done,
                         Outcome::Skipped(s) => Status::Skipped(s),
@@ -734,6 +743,8 @@ impl TransferQueue {
                         after: t.after,
                         sync_run: t.sync.as_ref().and_then(|s| s.run),
                         target: f.target,
+                        skipped,
+                        error: None,
                     });
                     t.speed = 0.0;
                     self.finished.push(t);
@@ -751,7 +762,7 @@ impl TransferQueue {
                         t.status = Status::Queued;
                         self.active.push(t);
                     } else {
-                        t.status = Status::Failed(msg);
+                        t.status = Status::Failed(msg.clone());
                         t.speed = 0.0;
                         out.push(Completed {
                             id: t.id,
@@ -763,6 +774,8 @@ impl TransferQueue {
                             after: t.after,
                             sync_run: t.sync.as_ref().and_then(|s| s.run),
                             target: None,
+                            skipped: None,
+                            error: Some(msg),
                         });
                         self.failed.push(t);
                     }
