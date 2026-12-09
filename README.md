@@ -64,7 +64,7 @@ Built for Windows first; everything is pure Rust (rustls + ring, russh, egui), s
 **Interface**
 - Dark, Light, System and Southwest themes, plus an interface scale setting.
 - **Right-click menu in every text field**: Cut, Copy, Paste, Delete and Select all, keeping the selection you right-clicked. It behaves like Ctrl+X / C / V / A, including undo; password fields offer no Cut or Copy.
-- **Graphics renderer** (Settings → Interface, applies after a restart): *Automatic*, *Direct3D 12*, *Vulkan*, *OpenGL*, *OpenGL (glow)* or *Software (CPU)*. Automatic uses a hardware GPU through Direct3D 12 or Vulkan. Where OpenGL is the only hardware option, as in VirtualBox, it uses OpenGL (glow). Otherwise it uses Windows' software renderer. See [Graphics in virtual machines](#graphics-in-virtual-machines).
+- **Update check**: tells you when a newer version is on the releases page, with a button that opens it. It checks at startup at most once a day (*Settings → Interface → Check for updates at startup*), or any time with *Help → Check for updates*. *Skip this version* hides the notice until the next release.- **Graphics renderer** (Settings → Interface, applies after a restart): *Automatic*, *Direct3D 12*, *Vulkan*, *OpenGL*, *OpenGL (glow)* or *Software (CPU)*. Automatic uses a hardware GPU through Direct3D 12 or Vulkan. Where OpenGL is the only hardware option, as in VirtualBox, it uses OpenGL (glow). Otherwise it uses Windows' software renderer. See [Graphics in virtual machines](#graphics-in-virtual-machines).
 
 ## Building
 
@@ -121,6 +121,8 @@ Platform specifics are already handled in code: config lives in `~/.config/swftp
 | `crash.log` | Details of crashes and unexpected errors (`crash.old.log` holds older entries) |
 
 Location: `%APPDATA%\Southwest Tech Solutions\SWftp\config` on Windows, `~/.config/swftp` on Linux. Override it with `SWFTP_CONFIG_DIR`. Settings and saved passwords from the earlier *SkyFTP* name are carried over automatically on first start. *Help → Open configuration folder* opens it.
+
+The update check reads the public releases list on `git.swtechsolutions.xyz` (no account, nothing sent but the request, through the proxy set in Settings). It stays silent when the server can't be reached.
 
 ### Graphics in virtual machines
 
