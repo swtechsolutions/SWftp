@@ -1007,6 +1007,14 @@ impl SwApp {
             self.notify("Not connected", true);
             return;
         };
+        // Two runs on one pair would each save their own record, the last one winning.
+        if req.effective_options().mode == crate::sync::SyncMode::TwoWay
+            && pair_running(&self.sync_runs, &crate::sync::record_path(site.site.id, &req.local_root.to_string_lossy(), &req.remote_root))
+        {
+            self.sync = None;
+            self.notify("A two-way sync of these folders is still running. Try again when it has finished.", true);
+            return;
+        }
         let id = self.next_tree;
         self.next_tree += 1;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -3499,6 +3507,11 @@ fn record_save_due(dirty: bool, finished: bool, last_save: Instant, now: Instant
     dirty && (finished || now.duration_since(last_save) >= RECORD_SAVE_EVERY)
 }
 
+/// Whether a two-way run on the folder pair whose record is `path` still has work queued.
+fn pair_running(runs: &HashMap<u64, SyncRun>, path: &std::path::Path) -> bool {
+    runs.values().any(|r| r.record_path == path && !r.ops_by_transfer.is_empty())
+}
+
 fn record_completed(record: &mut Record, op: &Op, ok: bool, target: Option<crate::sync::FileState>) -> bool {
     if !ok {
         return false;
@@ -3534,6 +3547,21 @@ mod tests {
         FileState { size, mtime: Some(mtime), precision: crate::sync::TimePrecision::Seconds }
     }
 
+    #[test]
+    fn a_pair_with_a_run_still_queued_is_running() {
+        let run = |path: &str, pending: bool| SyncRun {
+            record_path: PathBuf::from(path),
+            record: Record::default(),
+            ops_by_transfer: if pending { [(1, op(OpKind::MkdirRemote, "d", "d", None))].into_iter().collect() } else { HashMap::new() },
+            save_failed: false,
+            dirty: false,
+            last_save: Instant::now(),
+        };
+        let runs: HashMap<u64, SyncRun> = [(1, run("a.json", true)), (2, run("b.json", false))].into_iter().collect();
+        assert!(pair_running(&runs, std::path::Path::new("a.json")));
+        assert!(!pair_running(&runs, std::path::Path::new("b.json")));
+        assert!(!pair_running(&runs, std::path::Path::new("c.json")));
+    }
     #[test]
     fn record_saves_are_throttled_but_never_lost_at_the_end() {
         let t0 = Instant::now();
