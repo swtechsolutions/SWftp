@@ -152,7 +152,8 @@ impl Run {
     }
 
     /// Feeds one completion: counts it, and for two-way updates the record (failures and skips
-    /// change nothing). Returns false if it isn't this run's.
+    /// change nothing). Returns false if it isn't this run's; true for this run's items, including
+    /// one no longer pending (forgotten or already seen), which is then ignored.
     pub fn on_completed(&mut self, c: &Completed) -> bool {
         if c.sync_run != Some(self.run_id) {
             return false;
@@ -496,6 +497,11 @@ mod tests {
         assert_eq!(saved, Ok(()));
         assert_eq!((run.total(), q.active.len()), (5, 5));
         assert!(q.active.iter().all(|t| t.forced == Some(OverwriteAction::Overwrite) && t.sync.as_ref().is_some_and(|i| i.run == Some(7))));
+        // A downloaded file keeps the server's time; nothing else is given one.
+        for t in &q.active {
+            let want = (t.dir == Direction::Download && t.kind == Kind::File).then(|| chrono::DateTime::from_timestamp(1, 0).unwrap());
+            assert_eq!(t.remote_mtime.map(|m| m.to_utc()), want, "{}", t.remote);
+        }
         assert!(!run.finished());
 
         for rel in ["up.txt", "down.txt", "dir", "x1"] {

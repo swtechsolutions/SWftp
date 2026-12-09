@@ -19,8 +19,7 @@ use crate::os_drop;
 use crate::model::{Entry, FtpEncryption, LogonType, Protocol, human_size, mode_to_string, rjoin, rname, rparent, string_to_mode};
 use crate::remote::{Capabilities, ConnectParams};
 use crate::session::{self, ChmodApply, SessionCmd, SessionEvent, SessionHandle};
-use crate::sync::{Op, Record};
-use crate::sync_run::{already_in_sync, op_paths, op_side, record_completed, record_save_due};
+use crate::sync_run;
 use crate::transfer::{self, After, Direction, Kind, NewTransfer, TransferQueue};
 use crate::ui::pane::{Mark, Pane, PaneAction, Side};
 use crate::ui::site_manager::{SiteManager, SiteManagerAction};
@@ -225,8 +224,9 @@ pub struct SwApp {
     scans_running: usize,
     /// The folder sync window: options, scan or preview.
     sync: Option<SyncState>,
-    /// Two-way syncs still running, by run id: their record is updated as items finish.
-    sync_runs: HashMap<u64, SyncRun>,
+    /// Syncs still running, by run id, each holding its folder pair's lock until its last item
+    /// finishes. A two-way run's record is updated as items finish.
+    sync_runs: HashMap<u64, (sync_run::Run, sync_run::PairLock)>,
     next_sync_run: u64,
     /// When the automatic update check should start (cleared once it has).
     update_due_at: Option<Instant>,
@@ -238,19 +238,6 @@ pub struct SwApp {
 
 /// A finished update check: the newest released version, or why the check failed.
 type UpdateResult = Result<Option<String>, String>;
-
-/// A started two-way sync whose record follows its items as they finish.
-struct SyncRun {
-    record_path: PathBuf,
-    record: Record,
-    /// The op behind each queued transfer still pending.
-    ops_by_transfer: HashMap<u64, Op>,
-    /// The user was already told the record couldn't be saved: tell them once per run.
-    save_failed: bool,
-    /// The record changed since it was last written.
-    dirty: bool,
-    last_save: Instant,
-}
 
 /// A finished copy of files dropped onto the local pane.
 struct LocalCopyDone {
@@ -976,13 +963,10 @@ impl SwApp {
         let done = self.queue.poll(self.settings.retries);
         let now = Instant::now();
         for c in done {
-            // A two-way sync item finished: its record follows (failures change nothing). It is
+            // A sync item finished: a two-way record follows (failures change nothing). It is
             // written below, at most about once a second while the run goes on.
-            if let Some(run) = c.sync_run.and_then(|r| self.sync_runs.get_mut(&r))
-                && let Some(op) = run.ops_by_transfer.remove(&c.id)
-                && record_completed(&mut run.record, &op, c.ok, c.target)
-            {
-                run.dirty = true;
+            if let Some((run, _)) = c.sync_run.and_then(|r| self.sync_runs.get_mut(&r)) {
+                run.on_completed(&c);
             }
             if !c.ok {
                 continue;
@@ -1014,23 +998,19 @@ impl SwApp {
             }
         }
         // Items cancelled (or failed) leave the queue without updating the record, and a later
-        // manual retry mustn't either: forget them, and drop runs with nothing left pending.
+        // manual retry mustn't either: forget them, and drop runs with nothing left pending
+        // (which releases their folder pair's lock).
         if !self.sync_runs.is_empty() {
             let pending: HashSet<u64> = self.queue.active.iter().map(|t| t.id).collect();
             let mut failures = Vec::new();
-            self.sync_runs.retain(|_, run| {
-                run.ops_by_transfer.retain(|id, _| pending.contains(id));
-                let finished = run.ops_by_transfer.is_empty();
-                if record_save_due(run.dirty, finished, run.last_save, now) {
-                    run.dirty = false;
-                    run.last_save = now;
-                    if let Err(e) = crate::sync::save_record(&run.record_path, &run.record) {
-                        let msg = format!("Could not save the sync record: {e:#}");
-                        let first = !std::mem::replace(&mut run.save_failed, true);
-                        failures.push((msg, first));
-                    }
+            self.sync_runs.retain(|_, (run, _lock)| {
+                run.forget_missing(|id| pending.contains(&id));
+                // Tell the user once per run: read before the save that may set it.
+                let first = !run.save_failed();
+                if let Err(msg) = run.save_if_due(now) {
+                    failures.push((msg, first));
                 }
-                !finished
+                !run.finished()
             });
             for (msg, first) in failures {
                 self.be.log(LogLevel::Error, "SWftp", msg.clone());
@@ -1098,14 +1078,6 @@ impl SwApp {
             self.notify("Not connected", true);
             return;
         };
-        // Two runs on one pair would each save their own record, the last one winning.
-        if req.effective_options().mode == crate::sync::SyncMode::TwoWay
-            && pair_running(&self.sync_runs, &crate::sync::record_path(site.site.id, &req.local_root.to_string_lossy(), &req.remote_root))
-        {
-            self.sync = None;
-            self.notify("A two-way sync of these folders is still running. Try again when it has finished.", true);
-            return;
-        }
         let id = self.next_tree;
         self.next_tree += 1;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1166,98 +1138,68 @@ impl SwApp {
         let Some(SyncState::Scanning(s)) = self.sync.take() else { return };
         let Scan { req, site, local, remote, .. } = s;
         let (local, remote) = (local.unwrap_or_default(), remote.unwrap_or_default());
-        let opts = req.effective_options();
-        let (record_path, record, record_problem) = if opts.mode == crate::sync::SyncMode::TwoWay {
-            let path = crate::sync::record_path(site.site.id, &req.local_root.to_string_lossy(), &req.remote_root);
-            match crate::sync::load_record(&path) {
-                Ok(record) => (Some(path), record, None),
-                Err(e) => {
-                    let why = format!("{e:#}");
-                    self.be.log(LogLevel::Error, "SWftp", format!("Sync record {}: {why}", path.display()));
-                    (Some(path), None, Some(why))
-                }
-            }
-        } else {
-            (None, None, None)
-        };
-        let plan = crate::sync::build_plan(&local, &remote, record.as_ref(), opts, cfg!(windows));
-        let in_sync = already_in_sync(&plan, &local, &remote);
-        let mut preview = Preview::new(req, site, plan, local, remote, record_path, record, in_sync);
-        preview.record_problem = record_problem;
-        self.sync = Some(SyncState::Preview(Box::new(preview)));
-    }
-
-    /// Two-way: saves what matched at preview time (and the old entries of what is pending).
-    /// The last value says whether saving failed (the user has been told).
-    fn save_record_at_start(&mut self, p: &Preview) -> Option<(PathBuf, Record, bool)> {
-        let path = p.record_path.clone()?;
-        // An unreadable record is kept beside the new one, not overwritten.
-        if p.record_problem.is_some()
-            && let Err(e) = crate::sync::set_aside_record(&path)
-        {
-            self.be.log(LogLevel::Error, "SWftp", format!("Could not set the old sync record aside: {e}"));
+        let prepared = sync_run::prepare(site.site.id, &req.local_root, &req.remote_root, req.effective_options(), local, remote);
+        if let (Some(path), Some(why)) = (&prepared.record_path, &prepared.record_problem) {
+            self.be.log(LogLevel::Error, "SWftp", format!("Sync record {}: {why}", path.display()));
         }
-        let record = crate::sync::record_at_start(p.record.as_ref(), &p.plan, &p.local, &p.remote);
-        let failed = match crate::sync::save_record(&path, &record) {
-            Ok(()) => false,
-            Err(e) => {
-                let msg = format!("Could not save the sync record: {e:#}");
-                self.be.log(LogLevel::Error, "SWftp", msg.clone());
-                self.notify(msg, true);
-                true
-            }
-        };
-        Some((path, record, failed))
+        self.sync = Some(SyncState::Preview(Box::new(Preview::new(req, site, prepared))));
     }
 
-    /// Queues the preview's work.
-    fn start_sync(&mut self, p: &Preview) {
-        let run = self.next_sync_run;
+    /// Starts the preview's run: two-way saves what matched at preview time (and the old
+    /// entries of what is pending), then its work is queued. A run with work keeps `lock` until
+    /// its last item finishes; one without releases it at once. Returns the number of items
+    /// queued, or `None` when the record couldn't be saved (the user has been told).
+    fn start_run(&mut self, p: &Preview, lock: sync_run::PairLock) -> Option<usize> {
+        let id = self.next_sync_run;
         self.next_sync_run += 1;
-        let record = self.save_record_at_start(p);
-        let mut ops_by_transfer = HashMap::new();
-        let ops = crate::sync::ops(&p.plan, &p.local, &p.remote);
-        let count = ops.len();
-        for op in ops {
-            let (dir, kind) = op_side(&op.kind);
-            let (local, remote) = op_paths(&p.req.local_root, &p.req.remote_root, &op);
-            let remote_mtime = match (dir, kind) {
-                (Direction::Download, Kind::File) => {
-                    use chrono::TimeZone;
-                    op.source.as_ref().and_then(crate::sync::downloaded_mtime).and_then(|t| chrono::Local.timestamp_opt(t, 0).single())
-                }
-                _ => None,
-            };
-            let id = self.queue.add(NewTransfer {
-                dir,
-                kind,
-                local,
-                remote,
-                size: op.size,
-                site: p.site.clone(),
-                after: After::Nothing,
-                forced: Some(OverwriteAction::Overwrite),
-                remote_mtime,
-                sync: Some(transfer::SyncInfo { run: Some(run), expect: op.expect }),
-            });
-            if record.is_some() {
-                ops_by_transfer.insert(id, op);
+        let (run, saved) = sync_run::Run::start(&mut self.queue, &p.site, &p.req.local_root, &p.req.remote_root, &p.prepared, id);
+        if let Some(e) = &run.set_aside_error {
+            self.be.log(LogLevel::Error, "SWftp", e.clone());
+        }
+        if let Err(msg) = &saved {
+            self.be.log(LogLevel::Error, "SWftp", msg.clone());
+            self.notify(msg.clone(), true);
+        }
+        let count = run.total();
+        if !run.finished() {
+            self.sync_runs.insert(id, (run, lock));
+        }
+        saved.ok().map(|()| count)
+    }
+
+    /// Queues the preview's work, once the folder pair's lock is taken. `false` (told as an
+    /// error) when it can't be: the preview stays open.
+    fn start_sync(&mut self, p: &Preview) -> bool {
+        let lock = match start_lock(p.site.site.id, &p.req.local_root, &p.req.remote_root) {
+            Ok(lock) => lock,
+            Err(msg) => {
+                self.notify(msg, true);
+                return false;
             }
-        }
-        let save_failed = record.as_ref().is_some_and(|r| r.2);
-        if let Some((record_path, record, save_failed)) = record
-            && !ops_by_transfer.is_empty()
-        {
-            self.sync_runs.insert(run, SyncRun { record_path, record, ops_by_transfer, save_failed, dirty: false, last_save: Instant::now() });
-        }
+        };
         // Don't cover up a record that couldn't be saved.
-        if !save_failed {
-            let text = match (count, p.record_path.is_some()) {
+        if let Some(count) = self.start_run(p, lock) {
+            let text = match (count, p.prepared.record_path.is_some()) {
                 (0, true) => "Nothing to transfer; the sync state was recorded".to_string(),
                 (0, false) => "Nothing to transfer".to_string(),
                 (n, _) => format!("Queued {n} sync item(s)"),
             };
             self.notify(text, false);
+        }
+        true
+    }
+
+    /// "Already in sync" closed: two-way records the state (nothing is queued). Skipped, and
+    /// told, while another run holds the folder pair.
+    fn record_in_sync(&mut self, p: &Preview) {
+        if p.prepared.record_path.is_none() {
+            return;
+        }
+        match start_lock(p.site.site.id, &p.req.local_root, &p.req.remote_root) {
+            Ok(lock) => {
+                self.start_run(p, lock);
+            }
+            Err(msg) => self.notify(msg, true),
         }
     }
 
@@ -1305,15 +1247,15 @@ impl SwApp {
                 SyncAction::Cancel => keep = false,
                 SyncAction::Close => {
                     if let SyncState::Preview(p) = &state {
-                        self.save_record_at_start(p);
+                        self.record_in_sync(p);
                     }
                     keep = false;
                 }
                 SyncAction::Start => {
                     if let SyncState::Preview(p) = &state
                         && p.start_allowed()
+                        && self.start_sync(p)
                     {
-                        self.start_sync(p);
                         keep = false;
                     }
                 }
@@ -1324,7 +1266,7 @@ impl SwApp {
                 }
                 SyncAction::Check(i, v) => {
                     if let SyncState::Preview(p) = &mut state
-                        && let Some(it) = p.plan.items.get_mut(i)
+                        && let Some(it) = p.prepared.plan.items.get_mut(i)
                     {
                         it.checked = v;
                     }
@@ -1341,7 +1283,7 @@ impl SwApp {
                 }
                 SyncAction::MakeConflict(i) => {
                     if let SyncState::Preview(p) = &mut state {
-                        p.plan.make_conflict(i);
+                        p.prepared.plan.make_conflict(i);
                         p.regroup();
                     }
                 }
@@ -3519,9 +3461,9 @@ impl eframe::App for SwApp {
         // Save before cancelling, which would otherwise mark everything as cancelled.
         self.save_queue();
         // Two-way records are written at most once a second while a run goes on.
-        for run in self.sync_runs.values().filter(|r| r.dirty) {
-            if let Err(e) = crate::sync::save_record(&run.record_path, &run.record) {
-                log::warn!("Could not save the sync record: {e:#}");
+        for (run, _) in self.sync_runs.values_mut() {
+            if let Err(msg) = run.save_now() {
+                log::warn!("{msg}");
             }
         }
         self.queue.cancel_all();
@@ -3575,15 +3517,18 @@ fn update_bar_text(latest: &str, current: &str) -> String {
     format!("SWftp {latest} is available (you have {current}).")
 }
 
-/// Whether a two-way run on the folder pair whose record is `path` still has work queued.
-fn pair_running(runs: &HashMap<u64, SyncRun>, path: &std::path::Path) -> bool {
-    runs.values().any(|r| r.record_path == path && !r.ops_by_transfer.is_empty())
+/// Takes the folder pair's lock for a run started here; `Err` is the notice to show.
+fn start_lock(site_id: Uuid, local_root: &Path, remote_root: &str) -> Result<sync_run::PairLock, String> {
+    match sync_run::lock_pair(site_id, local_root, remote_root) {
+        Ok(Some(lock)) => Ok(lock),
+        Ok(None) => Err("This folder pair is being synced by SWftp or another scheduled run".into()),
+        Err(e) => Err(format!("Could not lock the folder pair: {e}")),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sync::{Expect, FileState, OpKind};
 
     #[test]
     fn global_change_outcome_maps_choices() {
@@ -3592,10 +3537,6 @@ mod tests {
         assert_eq!(global_change_outcome(ExclusionScope::AllSites, &sel), Some(None));
         assert_eq!(global_change_outcome(ExclusionScope::Selected, &sel), Some(Some(sel.clone())));
         assert_eq!(global_change_outcome(ExclusionScope::NewOnly, &sel), None);
-    }
-
-    fn op(kind: OpKind, rel: &str, remote_rel: &str, source: Option<FileState>) -> Op {
-        Op { kind, rel: rel.into(), remote_rel: remote_rel.into(), size: source.map_or(0, |s| s.size), source, expect: Expect::Absent }
     }
 
     #[test]
@@ -3620,18 +3561,12 @@ mod tests {
         assert_eq!(update_bar_text("0.5.0", "0.4.0"), "SWftp 0.5.0 is available (you have 0.4.0).");
     }
     #[test]
-    fn a_pair_with_a_run_still_queued_is_running() {
-        let run = |path: &str, pending: bool| SyncRun {
-            record_path: PathBuf::from(path),
-            record: Record::default(),
-            ops_by_transfer: if pending { [(1, op(OpKind::MkdirRemote, "d", "d", None))].into_iter().collect() } else { HashMap::new() },
-            save_failed: false,
-            dirty: false,
-            last_save: Instant::now(),
-        };
-        let runs: HashMap<u64, SyncRun> = [(1, run("a.json", true)), (2, run("b.json", false))].into_iter().collect();
-        assert!(pair_running(&runs, std::path::Path::new("a.json")));
-        assert!(!pair_running(&runs, std::path::Path::new("b.json")));
-        assert!(!pair_running(&runs, std::path::Path::new("c.json")));
+    fn start_refuses_a_locked_pair() {
+        let (site, local, remote) = (Uuid::new_v4(), Path::new("C:/swftp-lock-test"), "/r");
+        let held = crate::sync_run::lock_pair(site, local, remote).unwrap().expect("free");
+        assert_eq!(start_lock(site, local, remote).err().as_deref(), Some("This folder pair is being synced by SWftp or another scheduled run"));
+        drop(held);
+        assert!(start_lock(site, local, remote).is_ok());
+        let _ = std::fs::remove_file(crate::sync::record_path(site, &local.to_string_lossy(), remote).with_extension("lock"));
     }
 }
