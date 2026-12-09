@@ -253,13 +253,16 @@ pub fn arrows(s: &str) -> String {
 
 fn fmt_time(s: &FileState) -> String {
     use chrono::TimeZone;
-    let Some(t) = s.mtime.and_then(|t| chrono::Local.timestamp_opt(t, 0).single()) else {
+    let Some(t) = s.mtime else {
         return "no time".into();
     };
-    match s.precision {
-        TimePrecision::Day => t.format("%Y-%m-%d").to_string(),
-        _ => t.format("%Y-%m-%d %H:%M").to_string(),
-    }
+    // A day-only time is UTC midnight of the listed date: shown in local time, it would read
+    // as the day before west of UTC.
+    let shown = match s.precision {
+        TimePrecision::Day => chrono::DateTime::from_timestamp(t, 0).map(|d| d.format("%Y-%m-%d").to_string()),
+        _ => chrono::Local.timestamp_opt(t, 0).single().map(|d| d.format("%Y-%m-%d %H:%M").to_string()),
+    };
+    shown.unwrap_or_else(|| "no time".into())
 }
 
 fn fmt_state(s: Option<FileState>) -> String {
@@ -636,6 +639,13 @@ mod tests {
         assert!(p.start_allowed());
     }
 
+    #[test]
+    fn day_only_time_shows_the_listed_date() {
+        use chrono::TimeZone;
+        let t = chrono::Utc.with_ymd_and_hms(2024, 5, 1, 0, 0, 0).unwrap().timestamp();
+        let s = FileState { size: 1, mtime: Some(t), precision: TimePrecision::Day };
+        assert_eq!(fmt_time(&s), "2024-05-01");
+    }
     #[test]
     fn two_way_ignores_delete() {
         let mut req = SyncRequest {
