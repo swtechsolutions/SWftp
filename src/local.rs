@@ -167,11 +167,9 @@ struct StatInfo {
 enum EntryCheck {
     /// A real folder: scan it.
     Dir,
-    /// Deliberately left out (a link whose target is gone).
-    Skip,
-    /// A link (or junction) to a folder: not followed, and recorded as unreadable so nothing
-    /// under the same name on the other side can look deleted.
-    LinkedDir,
+    /// A link (or junction) to a folder, or a link whose target is gone: not followed, and
+    /// recorded as unreadable so nothing under the same name on the other side can look deleted.
+    Link,
     File(crate::sync::FileState),
     /// The entry exists but couldn't be examined, so its folder can't be trusted.
     Unreadable,
@@ -185,22 +183,22 @@ fn check_entry(kind: std::io::Result<(bool, bool)>, stat: impl FnOnce() -> std::
         return EntryCheck::Dir;
     }
     match stat() {
-        Ok(m) if m.is_dir => EntryCheck::LinkedDir,
+        Ok(m) if m.is_dir => EntryCheck::Link,
         Ok(m) => EntryCheck::File(crate::sync::FileState {
             size: m.size,
             mtime: m.mtime,
             precision: crate::sync::TimePrecision::Seconds,
         }),
-        // A link whose target is gone is left out, as `walk` does; a real file we can't stat
-        // must not look deleted.
-        Err(_) if is_symlink => EntryCheck::Skip,
+        // A link whose target is gone is reported, not left out: absent, the other side's copy
+        // would be deleted. A real file we can't stat must not look deleted either.
+        Err(_) if is_symlink => EntryCheck::Link,
         Err(_) => EntryCheck::Unreadable,
     }
 }
 
 /// Everything under `root` as a sync tree, keys relative to `root`. Hidden files are included;
 /// entries matching `ex` are skipped (`root` itself is never checked). Folder links (and
-/// junctions) are not followed: each is `Unreadable`. A subfolder that can't be read is `Unreadable`; `root` failing is an error.
+/// junctions) are not followed, and links whose target is gone are not skipped: each is `Unreadable`. A subfolder that can't be read is `Unreadable`; `root` failing is an error.
 pub fn scan_tree(root: &Path, ex: &Exclusions) -> std::io::Result<crate::sync::Tree> {
     use crate::sync::Node;
     let mut tree = crate::sync::Tree::new();
@@ -242,8 +240,7 @@ pub fn scan_tree(root: &Path, ex: &Exclusions) -> std::io::Result<crate::sync::T
             });
             match check {
                 EntryCheck::Dir => stack.push((p, key)),
-                EntryCheck::Skip => {}
-                EntryCheck::LinkedDir => {
+                EntryCheck::Link => {
                     tree.insert(key, Node::Unreadable);
                 }
                 EntryCheck::File(f) => {
@@ -437,14 +434,16 @@ mod copy_tests {
     }
 
     #[test]
-    fn check_entry_dangling_link_is_skipped() {
-        assert!(matches!(check_entry(Ok((false, true)), || Err(err())), EntryCheck::Skip));
+    fn check_entry_dangling_link_is_unreadable_not_absent() {
+        // Left out, the file the link stood for would look deleted and the other side's copy
+        // would be deleted with it.
+        assert!(matches!(check_entry(Ok((false, true)), || Err(err())), EntryCheck::Link));
     }
 
     #[test]
     fn check_entry_dir_link_is_unreadable_and_file_kept() {
         // Not followed, but it must not look absent: the other side's folder would be deleted.
-        assert!(matches!(check_entry(Ok((false, true)), || Ok(info(true))), EntryCheck::LinkedDir));
+        assert!(matches!(check_entry(Ok((false, true)), || Ok(info(true))), EntryCheck::Link));
         assert!(matches!(check_entry(Ok((true, false)), || Err(err())), EntryCheck::Dir));
         match check_entry(Ok((false, false)), || Ok(info(false))) {
             EntryCheck::File(f) => assert_eq!((f.size, f.mtime), (3, Some(7))),
