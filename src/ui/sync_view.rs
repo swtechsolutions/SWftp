@@ -529,7 +529,7 @@ fn item_row(
             Action::Conflict | Action::AssumedIdentical => format!("Local: {}   Server: {}", fmt_state(it.local), fmt_state(it.remote)),
             Action::CantSync(why) => match why {
                 CantSync::TypeClash => "A file on one side, a folder on the other".into(),
-                CantSync::CaseClash => "Server names differ only in case".into(),
+                CantSync::CaseClash => "Names here or on the server differ only in case".into(),
                 CantSync::Unreadable => "Can't be read (folder or link)".into(),
             },
             _ if it.is_dir => folder.map_or_else(|| "folder".into(), |(n, size)| folder_detail(n, size)),

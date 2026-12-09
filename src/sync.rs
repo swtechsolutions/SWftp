@@ -588,18 +588,25 @@ pub fn build_plan(
         let l = lidx.get(fk);
         let r = ridx.get(fk);
 
-        if fold_case
-            && let Some(rs) = r
-            && rs.len() > 1
-        {
-            for (k, n) in rs {
+        // Names that differ only in case, on either side: matched ignoring case, they can't
+        // be told apart, so none of them is synced.
+        if fold_case && (l.is_some_and(|v| v.len() > 1) || r.is_some_and(|v| v.len() > 1)) {
+            let mut by_name: BTreeMap<&str, (Option<&Node>, Option<&Node>)> = BTreeMap::new();
+            for (k, n) in l.into_iter().flatten() {
+                by_name.entry(k.as_str()).or_default().0 = Some(*n);
+            }
+            for (k, n) in r.into_iter().flatten() {
+                by_name.entry(k.as_str()).or_default().1 = Some(*n);
+            }
+            for (k, (ln, rn)) in by_name {
                 let mut it = item(
                     k,
                     k,
                     Action::CantSync(CantSync::CaseClash),
-                    is_dir_node(Some(n)),
+                    is_dir_node(ln.or(rn)),
                 );
-                it.remote = file_of(Some(n));
+                it.local = file_of(ln);
+                it.remote = file_of(rn);
                 plan.items.push(it);
             }
             blocked.insert(fk.clone());
@@ -1210,6 +1217,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn local_case_twins_cant_sync() {
+        // A case-sensitive local folder (WSL, setCaseSensitiveInfo) matched ignoring case.
+        let l = tree(&[("a.txt", fnode(1, 1)), ("A.txt", fnode(2, 1))]);
+        let r = tree(&[("a.txt", fnode(3, 9))]);
+        for mode in [SyncMode::Upload, SyncMode::Download, SyncMode::TwoWay] {
+            let p = build_plan(&l, &r, None, opts(mode, true), true);
+            assert_eq!(
+                acts(&p),
+                vec![
+                    ("A.txt".into(), Action::CantSync(CantSync::CaseClash)),
+                    ("a.txt".into(), Action::CantSync(CantSync::CaseClash)),
+                ],
+                "{mode:?}"
+            );
+            let a = p.items.iter().find(|i| i.rel == "a.txt").unwrap();
+            assert_eq!((a.local.map(|s| s.size), a.remote.map(|s| s.size)), (Some(1), Some(3)));
+        }
+    }
     #[test]
     fn unreadable_blocks_deletes() {
         let l = tree(&[("secret", Node::Unreadable)]);
