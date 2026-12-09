@@ -154,6 +154,12 @@ impl Backend {
         self.log.lock().clear();
     }
 
+    /// Takes every line logged so far, leaving the log empty (`swftp-cli` copies each line to
+    /// its log file; reading by index would stall once the log is full and drops old lines).
+    pub fn take_log(&self) -> Vec<LogLine> {
+        self.log.lock().drain(..).collect()
+    }
+
     pub fn take_prompt(&self) -> Option<Prompt> {
         self.prompts.lock().pop_front()
     }
