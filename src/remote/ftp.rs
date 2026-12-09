@@ -342,17 +342,20 @@ impl FtpFs {
             Some(false) => bail!(NO_HIDDEN_LISTING),
             None => {
                 let plain = self.s.list(None).await?;
-                let with_a = self.s.list(Some("-a")).await.ok();
-                if !list_a_trusted(&plain, with_a.as_deref()) {
-                    self.list_a = Some(false);
-                    bail!(NO_HIDDEN_LISTING);
+                let (verdict, with_a) = judge_list_a(&plain, self.s.list(Some("-a")).await)?;
+                match verdict {
+                    ListA::Untrusted => {
+                        self.list_a = Some(false);
+                        bail!(NO_HIDDEN_LISTING);
+                    }
+                    ListA::Trusted => {
+                        self.list_a = Some(true);
+                        self.be.log(LogLevel::Status, &self.label, "No MLSD: using LIST -a to include hidden files");
+                    }
+                    // An empty folder proves nothing: check again at the next folder.
+                    ListA::Unproven => {}
                 }
-                // An empty folder proves nothing: check again at the next folder.
-                if !listed_names(&plain).is_empty() {
-                    self.list_a = Some(true);
-                    self.be.log(LogLevel::Status, &self.label, "No MLSD: using LIST -a to include hidden files");
-                }
-                Ok((with_a.unwrap_or_default(), false))
+                Ok((with_a, false))
             }
         }
     }
@@ -581,6 +584,33 @@ fn list_a_trusted(plain: &[String], with_a: Option<&[String]>) -> bool {
     listed_names(plain).is_subset(&listed_names(with_a))
 }
 
+/// What a first `LIST -a` showed about the server.
+#[derive(Debug, PartialEq)]
+enum ListA {
+    Trusted,
+    Untrusted,
+    /// The folder was empty either way: ask again at the next one.
+    Unproven,
+}
+
+/// Judges `LIST -a` against plain `LIST` of the same folder, returning the `-a` lines.
+fn judge_list_a(plain: &[String], with_a: std::result::Result<Vec<String>, FtpError>) -> Result<(ListA, Vec<String>)> {
+    let with_a = match with_a {
+        Ok(v) => Some(v),
+        // The server answered "-a" with a refusal: final for this connection. A data
+        // connection failure (425/426) or a network error says nothing about "-a".
+        Err(FtpError::UnexpectedResponse(r)) if !matches!(r.status.code(), 425 | 426) => None,
+        Err(e) => return Err(anyhow!(e).context("Could not list the folder")),
+    };
+    let verdict = if !list_a_trusted(plain, with_a.as_deref()) {
+        ListA::Untrusted
+    } else if listed_names(plain).is_empty() {
+        ListA::Unproven
+    } else {
+        ListA::Trusted
+    };
+    Ok((verdict, with_a.unwrap_or_default()))
+}
 /// Why a sync scan refuses a server without MLSD whose `LIST -a` can't be trusted.
 const NO_HIDDEN_LISTING: &str = "This FTP server can't list hidden files (no MLSD or LIST -a), so it can't be synced safely.";
 
@@ -610,6 +640,23 @@ mod tests {
         assert!(list_a_trusted(&lines(&[]), Some(&[])));
     }
 
+    #[test]
+    fn list_a_failure_is_only_final_when_the_server_answered() {
+        let plain = lines(&["a.txt"]);
+        let reply = |code: u32| Err(FtpError::UnexpectedResponse(suppaftp::types::Response { status: Status::from(code), body: vec![] }));
+        // The server refused "-a": remembered for the connection.
+        assert_eq!(judge_list_a(&plain, reply(550)).unwrap().0, ListA::Untrusted);
+        assert_eq!(judge_list_a(&plain, reply(501)).unwrap().0, ListA::Untrusted);
+        // A data connection or network hiccup proves nothing: the scan fails, the next one asks again.
+        assert!(judge_list_a(&plain, reply(425)).is_err());
+        assert!(judge_list_a(&plain, reply(426)).is_err());
+        assert!(judge_list_a(&plain, Err(FtpError::ConnectionError(std::io::Error::other("reset")))).is_err());
+        // Listings as before.
+        let a = lines(&[".", "..", ".htaccess", "a.txt"]);
+        assert_eq!(judge_list_a(&plain, Ok(a.clone())).unwrap(), (ListA::Trusted, a));
+        assert_eq!(judge_list_a(&plain, Ok(lines(&[]))).unwrap().0, ListA::Untrusted);
+        assert_eq!(judge_list_a(&lines(&[]), Ok(lines(&[]))).unwrap().0, ListA::Unproven);
+    }
     #[test]
     fn sync_listing_with_an_unparsable_line_is_incomplete() {
         let mut l = lines(&["a.txt"]);
