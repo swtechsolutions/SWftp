@@ -60,12 +60,47 @@ Built for Windows first; everything is pure Rust (rustls + ring, russh, egui), s
 - Timestamps preserved in both directions (where the server allows).
 - The queue survives restarts: queued and failed transfers are saved and come back paused at the next start (interrupted transfers resume). Passwords are never written to the queue file; if one isn't stored, it is asked for when the queue resumes.
 - Message log with command/response/error colouring.
+- **Command line**: `swftp-cli.exe` runs saved sync jobs without the app, for example from Task Scheduler. See [Command line](#command-line).
 
 **Interface**
 - Dark, Light, System and Southwest themes, plus an interface scale setting.
 - **Right-click menu in every text field**: Cut, Copy, Paste, Delete and Select all, keeping the selection you right-clicked. It behaves like Ctrl+X / C / V / A, including undo; password fields offer no Cut or Copy.
 - **Update check**: tells you when a newer version is on the releases page, with a button that opens it. It checks at startup at most once a day (*Settings → Interface → Check for updates at startup*), or any time with *Help → Check for updates*. *Skip this version* hides the notice until the next release.
 - **Graphics renderer** (Settings → Interface, applies after a restart): *Automatic*, *Direct3D 12*, *Vulkan*, *OpenGL*, *OpenGL (glow)* or *Software (CPU)*. Automatic uses a hardware GPU through Direct3D 12 or Vulkan. Where OpenGL is the only hardware option, as in VirtualBox, it uses OpenGL (glow). Otherwise it uses Windows' software renderer. See [Graphics in virtual machines](#graphics-in-virtual-machines).
+
+## Command line
+
+`swftp-cli.exe` runs the sync jobs you saved in the app, with no window, so a scheduled task can run them unattended. The installer puts it next to `swftp.exe`. It is not added to your PATH, so use its full path (or `cd` to the install folder).
+
+```
+swftp-cli list                      List the saved sync jobs
+swftp-cli sync <job> [options]      Run a sync job
+swftp-cli --help                    Show help
+```
+
+- `<job>` is the job's name. If more than one site has a job with that name, write `"<site>/<job>"`. Names ignore case.
+- `--dry-run` shows what would happen and changes nothing.
+- `--allow-mass-delete` lets a sync run even when the mass-deletion check would stop it.
+
+**Exit codes**
+- `0`: everything is done, or there was nothing to do.
+- `1`: the sync finished, but something needs a look: an item failed, a conflict was skipped, an item can't be synced, the sync record could not be read, or the record could not be saved.
+- `2`: the run did not start, or was stopped. This covers bad arguments, an unknown job, the mass-deletion check, a folder pair that is already syncing, a password or server-trust problem, a connection or scan failure, and Ctrl+C. A dry run also exits 2 when the mass-deletion check would stop the real run.
+
+**Logs**: each run writes one file to the `logs` folder inside the configuration folder (see Configuration below). Logs older than 30 days are deleted.
+
+**Unattended rules**
+- Conflicts are skipped and listed in the summary.
+- The mass-deletion check stops the run unless you pass `--allow-mass-delete`.
+- Sites set to *Ask for password* can't run, because nobody is there to type it.
+- A server whose identity (host key or certificate) hasn't been accepted yet is refused. Connect to it once in the app first.
+- Only one sync runs per folder pair at a time, whether it was started by the app or by the tool.
+
+**Task Scheduler example**
+- Program: `"C:\Program Files\SWftp\swftp-cli.exe"`
+- Arguments: `sync "Nightly backup"`
+- Run the task as the Windows user who saved the site's password in the app, because stored passwords belong to that user.
+- If you choose *Run whether user is logged on or not*, leave *Do not store password* unticked.
 
 ## Building
 
@@ -86,7 +121,7 @@ winget install JRSoftware.InnoSetup        # once
 powershell -ExecutionPolicy Bypass -File installer\build.ps1
 ```
 
-This builds the release exe, the debug exe (`target\debug\swftp.exe`, which runs with a console window that shows panic messages) and `dist\SWftp-<version>-setup.exe` (the version comes from `Cargo.toml`). The installer adds a Start menu entry, an optional desktop shortcut and an uninstaller in *Apps & features*, and closes and restarts a running SWftp when upgrading. It installs for all users by default, or just for the current user without admin rights.
+This builds the release exes (`swftp.exe` and `swftp-cli.exe`), the debug exe (`target\debug\swftp.exe`, which runs with a console window that shows panic messages) and `dist\SWftp-<version>-setup.exe` (the version comes from `Cargo.toml`). The installer adds a Start menu entry, an optional desktop shortcut and an uninstaller in *Apps & features*, and closes and restarts a running SWftp when upgrading. It installs for all users by default, or just for the current user without admin rights.
 
 Unattended installs for deployment:
 
