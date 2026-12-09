@@ -199,11 +199,18 @@ fn check_entry(kind: std::io::Result<(bool, bool)>, stat: impl FnOnce() -> std::
 /// Everything under `root` as a sync tree, keys relative to `root`. Hidden files are included;
 /// entries matching `ex` are skipped (`root` itself is never checked). Folder links (and
 /// junctions) are not followed, and links whose target is gone are not skipped: each is `Unreadable`. A subfolder that can't be read is `Unreadable`; `root` failing is an error.
-pub fn scan_tree(root: &Path, ex: &Exclusions) -> std::io::Result<crate::sync::Tree> {
+pub fn scan_tree(
+    root: &Path,
+    ex: &Exclusions,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<crate::sync::Tree> {
     use crate::sync::Node;
     let mut tree = crate::sync::Tree::new();
     let mut stack = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, rel)) = stack.pop() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
+        }
         let rd = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(e) if rel.is_empty() => return Err(e),
@@ -388,6 +395,7 @@ pub fn reveal(path: &Path) {
 mod copy_tests {
     use super::*;
     use crate::exclude::Exclusions;
+    use std::sync::atomic::AtomicBool;
 
     fn rels(items: &[LocalItem]) -> Vec<String> {
         let mut r: Vec<String> = items.iter().map(|i| i.rel.clone()).collect();
@@ -402,7 +410,7 @@ mod copy_tests {
         for f in [".htaccess", "a/b.txt", "skip.tmp"] {
             std::fs::write(tmp.join(f), b"xy").unwrap();
         }
-        let t = scan_tree(&tmp, &Exclusions::new(&["*.tmp".into()])).unwrap();
+        let t = scan_tree(&tmp, &Exclusions::new(&["*.tmp".into()]), &AtomicBool::new(false)).unwrap();
         let keys: Vec<&str> = t.keys().map(|s| s.as_str()).collect();
         assert_eq!(keys, vec![".htaccess", "a", "a/b.txt"]);
         assert_eq!(t["a"], crate::sync::Node::Dir);
@@ -467,7 +475,7 @@ mod copy_tests {
             eprintln!("can't create a junction here; skipped");
             return;
         }
-        let t = scan_tree(&tmp, &Exclusions::default()).unwrap();
+        let t = scan_tree(&tmp, &Exclusions::default(), &AtomicBool::new(false)).unwrap();
         assert_eq!(t["j"], crate::sync::Node::Unreadable, "{t:?}");
         assert!(t.contains_key("real/f.txt") && !t.contains_key("j/f.txt"), "{t:?}");
         let _ = std::fs::remove_dir(tmp.join("j"));
@@ -486,9 +494,17 @@ mod copy_tests {
     }
 
     #[test]
+    fn scan_tree_stops_when_cancelled() {
+        let tmp = scratch("scan-cancel");
+        std::fs::create_dir_all(tmp.join("sub")).unwrap();
+        std::fs::write(tmp.join("sub/a"), "x").unwrap();
+        let e = scan_tree(&tmp, &Exclusions::default(), &AtomicBool::new(true)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::Interrupted);
+    }
+    #[test]
     fn scan_tree_root_missing_is_err() {
         let tmp = scratch("scan-missing");
-        assert!(scan_tree(&tmp.join("nope"), &Exclusions::default()).is_err());
+        assert!(scan_tree(&tmp.join("nope"), &Exclusions::default(), &AtomicBool::new(false)).is_err());
     }
 
     #[test]

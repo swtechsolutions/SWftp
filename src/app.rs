@@ -1020,9 +1020,9 @@ impl SwApp {
         let cancel = Arc::new(AtomicBool::new(false));
         session.send(SessionCmd::SyncScan { id, root: req.remote_root.clone(), exclusions: ex.clone(), cancel: cancel.clone() });
         let (tx, local_rx) = std::sync::mpsc::channel();
-        let (root, ctx) = (req.local_root.clone(), self.be.ctx.clone());
+        let (root, ctx, stop) = (req.local_root.clone(), self.be.ctx.clone(), cancel.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(local::scan_tree(&root, &ex).map_err(|e| e.to_string()));
+            let _ = tx.send(local::scan_tree(&root, &ex, &stop).map_err(|e| e.to_string()));
             ctx.request_repaint();
         });
         self.sync = Some(SyncState::Scanning(Scan {
