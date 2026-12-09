@@ -550,6 +550,14 @@ pub struct Settings {
     /// Only used when the OS keyring is unavailable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_password_fallback: Option<String>,
+    /// Look for a newer release at startup (at most once a day).
+    pub check_updates: bool,
+    /// When the last automatic update check ran, in Unix seconds (0 = never).
+    pub last_update_check: i64,
+    /// A release the user chose to skip: automatic checks don't show it.
+    pub skipped_version: String,
+    /// The newer release the last successful check found (empty if none): shown at startup.
+    pub update_seen: String,
 }
 
 impl Default for Settings {
@@ -593,6 +601,10 @@ impl Default for Settings {
             proxy_user: String::new(),
             proxy_password: String::new(),
             proxy_password_fallback: None,
+            check_updates: true,
+            last_update_check: 0,
+            skipped_version: String::new(),
+            update_seen: String::new(),
         }
     }
 }

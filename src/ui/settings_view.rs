@@ -257,6 +257,9 @@ fn interface_page(ui: &mut egui::Ui, s: &mut Settings) {
         ui.label("");
         ui.checkbox(&mut s.delete_to_trash, "Delete local files to the recycle bin");
         ui.end_row();
+        ui.label("");
+        ui.checkbox(&mut s.check_updates, "Check for updates at startup");
+        ui.end_row();
     });
     ui.add_space(6.0);
     ui.heading("File editing");

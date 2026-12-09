@@ -227,7 +227,16 @@ pub struct SwApp {
     /// Two-way syncs still running, by run id: their record is updated as items finish.
     sync_runs: HashMap<u64, SyncRun>,
     next_sync_run: u64,
+    /// When the automatic update check should start (cleared once it has).
+    update_due_at: Option<Instant>,
+    /// The update check running: its result, and whether the user asked for it.
+    update_rx: Option<(std::sync::mpsc::Receiver<UpdateResult>, bool)>,
+    /// The newer version the update bar shows (`None` hides the bar).
+    update_available: Option<String>,
 }
+
+/// A finished update check: the newest released version, or why the check failed.
+type UpdateResult = Result<Option<String>, String>;
 
 /// A started two-way sync whose record follows its items as they finish.
 struct SyncRun {
@@ -323,7 +332,17 @@ impl SwApp {
             sync: None,
             sync_runs: HashMap::new(),
             next_sync_run: 1,
+            update_due_at: None,
+            update_rx: None,
+            update_available: None,
         };
+        if app.settings.check_updates {
+            // An update found earlier shows again until it is installed or skipped.
+            app.update_available = crate::update::startup_bar(&app.settings.update_seen, crate::update::current_version(), &app.settings.skipped_version);
+            if crate::update::check_due(app.settings.last_update_check, chrono::Utc::now().timestamp()) {
+                app.update_due_at = Some(Instant::now() + std::time::Duration::from_secs(5));
+            }
+        }
         app.apply_limits();
         app.new_tab(local_start);
         app.be.log(LogLevel::Status, "SWftp", format!("SWftp {} ready", env!("CARGO_PKG_VERSION")));
@@ -473,6 +492,77 @@ impl SwApp {
         self.be.limit_down.set_rate(self.settings.speed_limit_down * 1024);
         self.be.limit_up.set_rate(self.settings.speed_limit_up * 1024);
         self.be.set_proxy(crate::remote::proxy::ProxyConfig::from_settings(&self.settings));
+    }
+
+    /// Starts an update check in the background; its result arrives in `poll_update`.
+    fn start_update_check(&mut self, manual: bool) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let proxy = crate::remote::proxy::ProxyConfig::from_settings(&self.settings);
+        let ctx = self.be.ctx.clone();
+        self.be.rt.spawn(async move {
+            let result = crate::update::fetch_newest(proxy).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        // A manual check replaces one still running.
+        self.update_rx = Some((rx, manual));
+    }
+
+    /// Starts the automatic check when due, and acts on a finished check.
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        if let Some(at) = self.update_due_at {
+            if Instant::now() >= at {
+                self.update_due_at = None;
+                if self.update_rx.is_none() {
+                    self.start_update_check(false);
+                }
+            } else {
+                ctx.request_repaint_after(at - Instant::now());
+            }
+        }
+        let Some((rx, manual)) = &self.update_rx else { return };
+        let manual = *manual;
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("the check stopped unexpectedly".into()),
+        };
+        self.update_rx = None;
+        let current = crate::update::current_version();
+        if let Err(e) = &result {
+            self.be.log(LogLevel::Error, "SWftp", format!("Update check failed: {e}"));
+        }
+        // A failed check isn't recorded, so the next start tries again.
+        let s = &mut self.settings;
+        crate::update::after_check(&mut s.last_update_check, &mut s.update_seen, &result, current, chrono::Utc::now().timestamp());
+        if result.is_ok() {
+            self.save_settings();
+        }
+        match crate::update::outcome(result, current, &self.settings.skipped_version, manual) {
+            crate::update::Outcome::Show(v) => self.update_available = Some(v),
+            crate::update::Outcome::UpToDate => self.notify(format!("You're up to date ({current})"), false),
+            crate::update::Outcome::Failed(e) => self.notify(format!("Couldn't check for updates: {e}"), true),
+            crate::update::Outcome::Nothing => {}
+        }
+    }
+
+    /// The bar under the toolbar announcing a newer version.
+    fn update_bar(&mut self, ui: &mut egui::Ui) {
+        let Some(v) = self.update_available.clone() else { return };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{}  {}", ic::ARROW_CIRCLE_UP, update_bar_text(&v, crate::update::current_version()))).color(crate::ui::theme::OK));
+            if ui.button("Download page").clicked() {
+                let _ = open::that_detached(crate::update::RELEASES_PAGE);
+            }
+            if ui.button("Skip this version").clicked() {
+                self.settings.skipped_version = v.clone();
+                self.save_settings();
+                self.update_available = None;
+            }
+            if ui.button(ic::X).on_hover_text("Hide until next start").clicked() {
+                self.update_available = None;
+            }
+        });
     }
 
     fn save_settings(&mut self) {
@@ -2032,6 +2122,10 @@ impl SwApp {
                     let _ = open::that_detached(crate::config::config_dir());
                     ui.close();
                 }
+                if ui.button(format!("{}  Check for updates", ic::ARROW_CIRCLE_UP)).clicked() {
+                    self.start_update_check(true);
+                    ui.close();
+                }
             });
         });
     }
@@ -3300,8 +3394,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
             settings_view::Outcome::Open => self.settings_draft = Some(draft),
             settings_view::Outcome::Cancel => {}
             settings_view::Outcome::Save => {
-                // keep runtime-managed fields
-                draft.recent = self.settings.recent.clone();
+                keep_runtime_fields(&mut draft, &self.settings);
                 let old_exclusions = self.settings.exclusions.clone();
                 if draft.proxy_password != self.settings.proxy_password {
                     draft.store_proxy_password();
@@ -3392,6 +3485,10 @@ impl eframe::App for SwApp {
         let ctx = ui.ctx().clone();
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::top("toolbar").frame(egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(egui::Margin::symmetric(8, 6))).show(ui, |ui| self.toolbar(ui));
+        self.poll_update(&ctx);
+        if self.update_available.is_some() {
+            egui::Panel::top("update").frame(egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| self.update_bar(ui));
+        }
         egui::Panel::top("tabs").frame(egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 4, bottom: 0 }).fill(ctx.global_style().visuals.panel_fill)).show(ui, |ui| self.tab_strip(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         if self.settings.show_queue {
@@ -3507,6 +3604,18 @@ fn record_save_due(dirty: bool, finished: bool, last_save: Instant, now: Instant
     dirty && (finished || now.duration_since(last_save) >= RECORD_SAVE_EVERY)
 }
 
+/// Settings the program changes by itself, which a Settings window opened earlier must not undo.
+fn keep_runtime_fields(draft: &mut Settings, current: &Settings) {
+    draft.recent = current.recent.clone();
+    draft.last_update_check = current.last_update_check;
+    draft.skipped_version = current.skipped_version.clone();
+    draft.update_seen = current.update_seen.clone();
+}
+
+fn update_bar_text(latest: &str, current: &str) -> String {
+    format!("SWftp {latest} is available (you have {current}).")
+}
+
 /// Whether a two-way run on the folder pair whose record is `path` still has work queued.
 fn pair_running(runs: &HashMap<u64, SyncRun>, path: &std::path::Path) -> bool {
     runs.values().any(|r| r.record_path == path && !r.ops_by_transfer.is_empty())
@@ -3547,6 +3656,27 @@ mod tests {
         FileState { size, mtime: Some(mtime), precision: crate::sync::TimePrecision::Seconds }
     }
 
+    #[test]
+    fn saving_settings_keeps_what_changed_while_the_window_was_open() {
+        let mut current = Settings::default();
+        let mut draft = current.clone();
+        draft.check_updates = false;
+        // While Settings was open: an automatic check ran and the user skipped a version.
+        current.last_update_check = 1_000;
+        current.skipped_version = "0.5.0".into();
+        current.update_seen = "0.6.0".into();
+        current.recent.push(RecentConnection { protocol: Protocol::Ftp, host: "h".into(), port: 21, user: "u".into() });
+        keep_runtime_fields(&mut draft, &current);
+        assert_eq!(draft.last_update_check, 1_000);
+        assert_eq!(draft.skipped_version, "0.5.0");
+        assert_eq!(draft.update_seen, "0.6.0");
+        assert_eq!(draft.recent.len(), 1);
+        assert!(!draft.check_updates, "the user's own change stays");
+    }
+    #[test]
+    fn update_bar_text_names_both_versions() {
+        assert_eq!(update_bar_text("0.5.0", "0.4.0"), "SWftp 0.5.0 is available (you have 0.4.0).");
+    }
     #[test]
     fn a_pair_with_a_run_still_queued_is_running() {
         let run = |path: &str, pending: bool| SyncRun {
