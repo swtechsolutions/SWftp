@@ -15,6 +15,7 @@ use swftp::remote::{self, ConnectParams};
 use swftp::sync::{SyncMode, SyncOptions};
 
 const JOB: &str = "CLI test job";
+const MIRROR: &str = "CLI mirror job";
 
 fn run_cli(config: &Path, args: &[&str]) -> (i32, String) {
     let Output { status, stdout, stderr } = Command::new(env!("CARGO_BIN_EXE_swftp-cli"))
@@ -103,7 +104,16 @@ fn cli_runs_a_saved_upload_job() {
         remote: remote_base.clone(),
         options: SyncOptions { mode: SyncMode::Upload, delete: false },
     };
-    let store = SiteStore { sites: vec![Site { sync_jobs: vec![job], ..site }], folders: vec![] };
+    // A mirror from an empty folder would delete everything on the server: the guard trips.
+    let empty = tmp.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let mirror = SyncJob {
+        name: MIRROR.into(),
+        local: empty.to_string_lossy().into_owned(),
+        remote: remote_base.clone(),
+        options: SyncOptions { mode: SyncMode::Upload, delete: true },
+    };
+    let store = SiteStore { sites: vec![Site { sync_jobs: vec![job, mirror], ..site }], folders: vec![] };
     store.save().unwrap();
 
     // list
@@ -143,6 +153,18 @@ fn cli_runs_a_saved_upload_job() {
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("1 uploaded"), "{out}");
     assert_eq!(remote_names(&rt, &be, &params, &remote_base), ["a.txt", "b.txt", "c.txt"]);
+
+    // A dry run that trips the guard still shows the plan, then refuses; nothing changes.
+    let (code, out) = run_cli(&config, &["sync", MIRROR, "--dry-run"]);
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("Delete on the server: a.txt"), "the planned deletes are listed:
+{out}");
+    assert!(out.contains("add --allow-mass-delete"), "{out}");
+    let (code, out) = run_cli(&config, &["sync", MIRROR]);
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("add --allow-mass-delete"), "{out}");
+    assert_eq!(remote_names(&rt, &be, &params, &remote_base), ["a.txt", "b.txt", "c.txt"], "the guard deletes nothing");
+    assert!(!config.join("sync").read_dir().is_ok_and(|d| d.flatten().any(|e| e.path().extension().is_some_and(|x| x == "json"))), "no record written");
 
     // An unknown job doesn't start.
     let (code, _) = run_cli(&config, &["sync", "no such job"]);

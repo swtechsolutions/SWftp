@@ -339,24 +339,16 @@ fn sync_job(
         let note = if it.checked { "" } else { " (not checked)" };
         out.log(LogLevel::Status, &format!("Plan: {}{note}: {}", action_label(it.action), it.rel));
     }
-    if let Some(msg) = cli::guard_refusal(&prepared.plan, allow_mass_delete) {
+    let refusal = cli::guard_refusal(&prepared.plan, allow_mass_delete);
+    if dry_run {
+        // The plan is shown even when the guard would stop the run.
+        print_dry_run(out, &prepared);
+    }
+    if let Some(msg) = refusal {
         out.error(&msg);
         return 2;
     }
-
     if dry_run {
-        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for it in &prepared.plan.items {
-            let note = if it.checked { "" } else { " (not checked)" };
-            println!("{}{note}: {}", action_label(it.action), it.rel);
-            *counts.entry(action_label(it.action)).or_default() += 1;
-        }
-        let text = if prepared.in_sync || counts.is_empty() {
-            "Already in sync".to_string()
-        } else {
-            counts.iter().map(|(label, n)| format!("{label}: {n}")).collect::<Vec<_>>().join(", ")
-        };
-        out.say(&format!("Dry run, nothing changed. {text}"));
         return 0;
     }
 
@@ -431,6 +423,22 @@ fn sync_job(
     let code = cli::exit_code(&run.tally, conflicts.len(), cant_sync.len(), prepared.record_problem.is_some());
     // A run whose record couldn't be saved needs a look.
     if save_error { code.max(1) } else { code }
+}
+
+/// Prints each plan item (action and path) and the counts per action. Writes nothing.
+fn print_dry_run(out: &mut Out, prepared: &sync_run::Prepared) {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for it in &prepared.plan.items {
+        let note = if it.checked { "" } else { " (not checked)" };
+        println!("{}{note}: {}", action_label(it.action), it.rel);
+        *counts.entry(action_label(it.action)).or_default() += 1;
+    }
+    let text = if prepared.in_sync || counts.is_empty() {
+        "Already in sync".to_string()
+    } else {
+        counts.iter().map(|(label, n)| format!("{label}: {n}")).collect::<Vec<_>>().join(", ")
+    };
+    out.say(&format!("Dry run, nothing changed. {text}"));
 }
 
 /// Closes the queue's idle connections, waiting at most [`CLOSE_TIMEOUT`].
