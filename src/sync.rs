@@ -838,26 +838,15 @@ fn depth(rel: &str) -> usize {
 }
 
 /// Everything under `folder` in `tree`, as `(key, node, tail)`.
-fn under<'a>(
-    tree: &'a Tree,
-    folder: &str,
-    fold: bool,
-) -> impl Iterator<Item = (&'a str, &'a Node, &'a str)> {
-    let norm = move |s: &str| {
-        if fold {
-            s.to_lowercase()
-        } else {
-            s.to_string()
-        }
-    };
-    let prefix = format!("{}/", norm(folder));
-    let segs = depth(folder) + 1;
-    tree.iter().filter_map(move |(k, n)| {
-        let tail = k.splitn(segs + 1, '/').nth(segs)?;
-        norm(k)
-            .starts_with(&prefix)
-            .then_some((k.as_str(), n, tail))
-    })
+/// Everything under `folder` in `tree`, with each key's tail below it. `folder` is the tree's
+/// own spelling, and every key under it starts with exactly that spelling (keys are built
+/// from their parent's), so the sorted range after `folder/` holds them all.
+fn under<'a>(tree: &'a Tree, folder: &str) -> impl Iterator<Item = (&'a str, &'a Node, &'a str)> {
+    let prefix = format!("{folder}/");
+    let start = prefix.len();
+    tree.range(prefix.clone()..)
+        .take_while(move |(k, _)| k.starts_with(&prefix))
+        .map(move |(k, n)| (k.as_str(), n, &k[start..]))
 }
 
 /// Turns a plan into the ordered operations to run: mkdirs shallow first,
@@ -912,7 +901,7 @@ pub fn ops(plan: &Plan, local: &Tree, remote: &Tree) -> Vec<Op> {
                     (local, &it.rel, &it.remote_rel)
                 };
                 // The other side's spelling of a child is its folder plus the tail.
-                for (key, node, tail) in under(tree, own, plan.fold_case) {
+                for (key, node, tail) in under(tree, own) {
                     let (rel, remote_rel) = match on_remote {
                         true => (format!("{other}/{tail}"), key.to_string()),
                         false => (key.to_string(), format!("{other}/{tail}")),
@@ -1230,6 +1219,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ops_with_many_folder_deletes_stays_fast() {
+        // Upload mirror with delete against a server with 1500 extra folders of 10 files each.
+        let mut remote = Tree::new();
+        for d in 0..1500 {
+            remote.insert(format!("Old{d:04}"), Node::Dir);
+            for f in 0..10 {
+                remote.insert(format!("Old{d:04}/F{f}.txt"), fnode(1, 1));
+            }
+        }
+        let p = build_plan(&Tree::new(), &remote, None, opts(SyncMode::Upload, true), true);
+        let t = std::time::Instant::now();
+        let o = ops(&p, &Tree::new(), &remote);
+        let took = t.elapsed();
+        assert_eq!(o.len(), 1500 * 11);
+        assert!(took < std::time::Duration::from_millis(300), "ops took {took:?}");
+    }
     #[test]
     fn local_case_twins_cant_sync() {
         // A case-sensitive local folder (WSL, setCaseSensitiveInfo) matched ignoring case.
