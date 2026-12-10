@@ -74,7 +74,7 @@ pub struct Tally {
     pub uploaded: usize,
     pub downloaded: usize,
     pub folders_made: usize,
-    /// Every delete op, so a folder delete counts each file it removes as well.
+    /// Files deleted; deleted folders are counted in `folders_deleted`.
     pub deleted: usize,
     pub folders_deleted: usize,
     pub changed_since_preview: usize,
