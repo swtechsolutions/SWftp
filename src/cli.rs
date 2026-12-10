@@ -66,14 +66,21 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
     }
 }
 
+/// Runs the tool, turning a crash into exit code 2 (the default would be 101) so a
+/// scheduled task sees "the run did not happen". Unwinding drops the folder pair's lock.
+pub fn run_guarded(f: impl FnOnce() -> i32 + std::panic::UnwindSafe) -> i32 {
+    std::panic::catch_unwind(f).unwrap_or(2)
+}
+
 /// Finds a job by "<job>" or "<site>/<job>", ignoring case.
 pub fn find_job(sites: &SiteStore, name: &str) -> Result<(Site, SyncJob), String> {
     let want = name.trim().to_lowercase();
     let mut found: Vec<(&Site, &SyncJob)> = Vec::new();
     for site in &sites.sites {
         for job in &site.sync_jobs {
-            let qualified = format!("{}/{}", site.name, job.name).to_lowercase();
-            if job.name.to_lowercase() == want || qualified == want {
+            let job_name = job.name.trim().to_lowercase();
+            let qualified = format!("{}/{job_name}", site.name.trim().to_lowercase());
+            if job_name == want || qualified == want {
                 found.push((site, job));
             }
         }
@@ -149,6 +156,7 @@ pub fn summary(tally: &Tally, conflicts: &[String], cant_sync: &[String]) -> Str
         (tally.downloaded, "downloaded"),
         (tally.folders_made, if tally.folders_made == 1 { "folder created" } else { "folders created" }),
         (tally.deleted, "deleted"),
+        (tally.folders_deleted, if tally.folders_deleted == 1 { "folder deleted" } else { "folders deleted" }),
         (tally.changed_since_preview, "changed since preview"),
         (tally.other_skipped.len(), "skipped"),
         (tally.failed.len(), "failed"),
@@ -268,6 +276,19 @@ mod tests {
     }
 
     #[test]
+    fn find_job_ignores_spaces_around_saved_names() {
+        let store = SiteStore { sites: vec![site(" Web ", &[" Nightly "])], folders: vec![] };
+        assert_eq!(find_job(&store, "nightly").unwrap().1.name, " Nightly ");
+        assert_eq!(find_job(&store, "web/nightly").unwrap().0.name, " Web ");
+    }
+
+    #[test]
+    fn a_panic_exits_with_code_2() {
+        assert_eq!(run_guarded(|| 1), 1);
+        assert_eq!(run_guarded(|| panic!("test panic")), 2);
+    }
+
+    #[test]
     fn list_lines_show_each_job() {
         let mut s = site("Web", &["Nightly"]);
         s.sync_jobs[0].options.mode = SyncMode::TwoWay;
@@ -326,18 +347,21 @@ mod tests {
             downloaded: 2,
             folders_made: 1,
             deleted: 4,
+            folders_deleted: 2,
             changed_since_preview: 5,
             other_skipped: vec![("skip.txt".into(), "too odd".into())],
             failed: vec![("bad.txt".into(), "denied".into())],
         };
         let s = summary(&t, &["conf.txt".into()], &["cant.txt".into()]);
         for part in [
-            "3 uploaded", "2 downloaded", "1 folder created", "4 deleted", "5 changed since preview", "1 failed", "1 conflict skipped",
+            "3 uploaded", "2 downloaded", "1 folder created", "4 deleted", "2 folders deleted", "5 changed since preview", "1 failed", "1 conflict skipped",
             "1 can't sync", "1 skipped", "bad.txt", "denied", "conf.txt", "cant.txt", "skip.txt", "too odd",
         ] {
             assert!(s.contains(part), "missing {part:?} in:\n{s}");
         }
         assert!(!summary(&Tally::default(), &[], &[]).contains("uploaded"));
+        assert!(summary(&Tally { folders_deleted: 1, ..Tally::default() }, &[], &[]).starts_with("1 folder deleted"));
+        assert!(summary(&Tally { folders_deleted: 2, ..Tally::default() }, &[], &[]).starts_with("2 folders deleted"));
     }
 
     #[test]

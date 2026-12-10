@@ -76,6 +76,7 @@ pub struct Tally {
     pub folders_made: usize,
     /// Every delete op, so a folder delete counts each file it removes as well.
     pub deleted: usize,
+    pub folders_deleted: usize,
     pub changed_since_preview: usize,
     /// Skips for any other reason: `(rel path, reason)`.
     pub other_skipped: Vec<(String, String)>,
@@ -188,7 +189,8 @@ impl Run {
                 OpKind::Upload => t.uploaded += 1,
                 OpKind::Download => t.downloaded += 1,
                 OpKind::MkdirRemote | OpKind::MkdirLocal => t.folders_made += 1,
-                OpKind::DeleteRemote { .. } | OpKind::DeleteLocal { .. } => t.deleted += 1,
+                OpKind::DeleteRemote { dir: true } | OpKind::DeleteLocal { dir: true } => t.folders_deleted += 1,
+                OpKind::DeleteRemote { dir: false } | OpKind::DeleteLocal { dir: false } => t.deleted += 1,
             }
         } else if let Some(why) = &c.skipped {
             if why == transfer::CHANGED {
@@ -300,7 +302,7 @@ pub fn lock_pair(site_id: uuid::Uuid, local_root: &Path, remote_root: &str) -> s
     lock_file(&path)
 }
 
-fn lock_file(path: &Path) -> std::io::Result<Option<PairLock>> {
+pub(crate) fn lock_file(path: &Path) -> std::io::Result<Option<PairLock>> {
     let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(PairLock { _file: file })),
@@ -574,6 +576,22 @@ mod tests {
         skipped.skipped = Some("folder not empty".into());
         assert!(run.on_completed(&skipped));
         assert_eq!(run.tally, Tally { other_skipped: vec![("d".into(), "folder not empty".into())], ..Tally::default() });
+    }
+
+    #[test]
+    fn deleted_folders_are_counted_apart_from_files() {
+        let s = Some(st(1, 1));
+        let plan = Plan {
+            items: vec![plan_item("d", Action::DeleteRemote, true, None, Some(st(0, 0))), plan_item("d/f.txt", Action::DeleteRemote, false, None, s)],
+            ..Plan::default()
+        };
+        let prepared = Prepared { plan, local: Tree::new(), remote: Tree::new(), record_path: None, record: None, record_problem: None, in_sync: false };
+        let mut q = TransferQueue::default();
+        let (mut run, _) = Run::start(&mut q, &params(), Path::new("C:/l"), "/r", &prepared, 1);
+        for rel in ["d", "d/f.txt"] {
+            assert!(run.on_completed(&done(id_of(&run, rel), 1, true, None)));
+        }
+        assert_eq!(run.tally, Tally { deleted: 1, folders_deleted: 1, ..Tally::default() });
     }
 
     #[test]

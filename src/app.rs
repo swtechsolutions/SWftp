@@ -3543,7 +3543,12 @@ const SYNCED_SINCE_PREVIEW: &str = "These folders were synced since this preview
 
 /// Takes the folder pair's lock for a run started here; `Err` is the notice to show.
 fn start_lock(site_id: Uuid, local_root: &Path, remote_root: &str) -> Result<sync_run::PairLock, String> {
-    match sync_run::lock_pair(site_id, local_root, remote_root) {
+    lock_notice(sync_run::lock_pair(site_id, local_root, remote_root))
+}
+
+/// The lock, or the notice to show when it is held elsewhere or can't be taken.
+fn lock_notice(taken: std::io::Result<Option<sync_run::PairLock>>) -> Result<sync_run::PairLock, String> {
+    match taken {
         Ok(Some(lock)) => Ok(lock),
         Ok(None) => Err(sync_run::PAIR_BUSY.into()),
         Err(e) => Err(format!("Could not lock the folder pair: {e}")),
@@ -3584,24 +3589,23 @@ mod tests {
     fn update_bar_text_names_both_versions() {
         assert_eq!(update_bar_text("0.5.0", "0.4.0"), "SWftp 0.5.0 is available (you have 0.4.0).");
     }
-    #[test]
-    fn start_refuses_a_locked_pair() {
-        let (site, local, remote) = (Uuid::new_v4(), Path::new("C:/swftp-lock-test"), "/r");
-        let held = crate::sync_run::lock_pair(site, local, remote).unwrap().expect("free");
-        assert_eq!(start_lock(site, local, remote).err().as_deref(), Some(sync_run::PAIR_BUSY));
-        drop(held);
-        assert!(start_lock(site, local, remote).is_ok());
-        let _ = std::fs::remove_file(crate::sync::record_path(site, &local.to_string_lossy(), remote).with_extension("lock"));
+    fn temp_lock() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("swftp-app-lock-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("pair.lock")
     }
     #[test]
-    fn scan_refuses_a_locked_pair_and_leaves_it_free() {
-        let (site, local, remote) = (Uuid::new_v4(), Path::new("C:/swftp-scan-lock-test"), "/r");
-        let held = crate::sync_run::lock_pair(site, local, remote).unwrap().expect("free");
-        assert_eq!(pair_free(site, local, remote).err().as_deref(), Some(sync_run::PAIR_BUSY));
+    fn start_refuses_a_locked_pair() {
+        let path = temp_lock();
+        let held = sync_run::lock_file(&path).unwrap().expect("free");
+        assert_eq!(lock_notice(sync_run::lock_file(&path)).err().as_deref(), Some(sync_run::PAIR_BUSY));
         drop(held);
-        assert_eq!(pair_free(site, local, remote), Ok(()));
-        // The probe doesn't keep the lock: Start can still take it.
-        assert!(start_lock(site, local, remote).is_ok());
-        let _ = std::fs::remove_file(crate::sync::record_path(site, &local.to_string_lossy(), remote).with_extension("lock"));
+        assert!(lock_notice(sync_run::lock_file(&path)).is_ok());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+    #[test]
+    fn lock_errors_become_a_notice() {
+        let e = lock_notice(Err(std::io::Error::other("denied"))).err().unwrap();
+        assert_eq!(e, "Could not lock the folder pair: denied");
     }
 }

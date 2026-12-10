@@ -70,7 +70,7 @@ Built for Windows first; everything is pure Rust (rustls + ring, russh, egui), s
 
 ## Command line
 
-`swftp-cli.exe` runs the sync jobs you saved in the app, with no window, so a scheduled task can run them unattended. The installer puts it next to `swftp.exe`. It is not added to your PATH, so use its full path (or `cd` to the install folder).
+`swftp-cli.exe` runs the sync jobs you saved in the app without opening the app, so a scheduled task can run them unattended. The installer puts it next to `swftp.exe`. It is not added to your PATH, so use its full path (or `cd` to the install folder).
 
 ```
 swftp-cli list                      List the saved sync jobs
@@ -100,7 +100,7 @@ swftp-cli --help                    Show help
 - Program: `"C:\Program Files\SWftp\swftp-cli.exe"` (for a per-user install: `"%LOCALAPPDATA%\Programs\SWftp\swftp-cli.exe"`)
 - Arguments: `sync "Nightly backup"`
 - Run the task as the Windows user who saved the site's password in the app, because stored passwords belong to that user.
-- If you choose *Run whether user is logged on or not*, leave *Do not store password* unticked.
+- Choose *Run whether user is logged on or not* so the job runs out of sight, and leave *Do not store password* unticked. With *Run only when user is logged on*, a console window is shown while the job runs.
 
 ## Building
 
