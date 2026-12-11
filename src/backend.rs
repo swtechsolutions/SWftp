@@ -108,6 +108,14 @@ impl Backend {
         }
     }
 
+    /// Applies the timeout, speed limits and proxy from the settings.
+    pub fn apply_settings(&self, s: &crate::config::Settings) {
+        self.timeout.store(s.timeout_secs, Ordering::Relaxed);
+        self.limit_down.set_rate(s.speed_limit_down * 1024);
+        self.limit_up.set_rate(s.speed_limit_up * 1024);
+        self.set_proxy(crate::remote::proxy::ProxyConfig::from_settings(s));
+    }
+
     pub fn set_proxy(&self, proxy: Option<crate::remote::proxy::ProxyConfig>) {
         *self.proxy.lock() = proxy;
     }
@@ -144,6 +152,12 @@ impl Backend {
 
     pub fn clear_log(&self) {
         self.log.lock().clear();
+    }
+
+    /// Takes every line logged so far, leaving the log empty (`swftp-cli` copies each line to
+    /// its log file; reading by index would stall once the log is full and drops old lines).
+    pub fn take_log(&self) -> Vec<LogLine> {
+        self.log.lock().drain(..).collect()
     }
 
     pub fn take_prompt(&self) -> Option<Prompt> {

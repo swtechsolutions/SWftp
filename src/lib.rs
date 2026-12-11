@@ -7,6 +7,7 @@
 pub mod about;
 pub mod app;
 pub mod backend;
+pub mod cli;
 pub mod config;
 pub mod exclude;
 pub mod graphics;
@@ -17,6 +18,7 @@ pub mod os_drop;
 pub mod remote;
 pub mod session;
 pub mod sync;
+pub mod sync_run;
 pub mod transfer;
 pub mod update;
 pub mod ui;

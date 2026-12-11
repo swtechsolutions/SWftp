@@ -13,7 +13,8 @@ use egui_phosphor::regular as ic;
 use super::theme;
 use crate::model::human_size;
 use crate::remote::ConnectParams;
-use crate::sync::{Action, CantSync, Choice, FileState, Plan, PlanItem, Record, SyncMode, SyncOptions, TimePrecision, Tree};
+use crate::sync::{Action, CantSync, Choice, FileState, PlanItem, SyncMode, SyncOptions, TimePrecision, Tree};
+use crate::sync_run::Prepared;
 
 /// A folder pair to sync and how.
 #[derive(Debug, Clone)]
@@ -28,8 +29,7 @@ pub struct SyncRequest {
 impl SyncRequest {
     /// The options that apply: two-way never deletes on its own say-so.
     pub fn effective_options(&self) -> SyncOptions {
-        let delete = self.options.delete && self.options.mode != SyncMode::TwoWay;
-        SyncOptions { delete, ..self.options }
+        self.options.effective()
     }
 }
 
@@ -59,16 +59,9 @@ pub struct Scan {
 pub struct Preview {
     pub req: SyncRequest,
     pub site: Arc<ConnectParams>,
-    pub plan: Plan,
-    pub local: Tree,
-    pub remote: Tree,
-    /// Two-way only: where the record lives and what it held before this run.
-    pub record_path: Option<PathBuf>,
-    pub record: Option<Record>,
-    /// Nothing to do at all: no ops, conflicts or can't-sync items.
-    pub in_sync: bool,
-    /// Two-way only: why the record exists but couldn't be read. The run is then a first sync.
-    pub record_problem: Option<String>,
+    /// The plan, both scans and (two-way) the record; `in_sync` means nothing to do or show,
+    /// and a `record_problem` makes the run a first sync.
+    pub prepared: Prepared,
     /// "I understand this deletes N files" is ticked.
     pub guard_ok: bool,
     /// The job name being typed after "Save as job".
@@ -164,29 +157,13 @@ fn item_size(it: &PlanItem) -> u64 {
 }
 
 impl Preview {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        req: SyncRequest,
-        site: Arc<ConnectParams>,
-        plan: Plan,
-        local: Tree,
-        remote: Tree,
-        record_path: Option<PathBuf>,
-        record: Option<Record>,
-        in_sync: bool,
-    ) -> Self {
+    pub fn new(req: SyncRequest, site: Arc<ConnectParams>, prepared: Prepared) -> Self {
         let mut collapsed = [false; GROUPS];
         collapsed[ASSUMED] = true;
         let mut p = Self {
             req,
             site,
-            plan,
-            local,
-            remote,
-            record_path,
-            record,
-            in_sync,
-            record_problem: None,
+            prepared,
             guard_ok: false,
             job_name: None,
             collapsed,
@@ -203,10 +180,10 @@ impl Preview {
         self.groups = Default::default();
         self.sizes = [0; GROUPS];
         self.folder_deletes.clear();
-        for (i, it) in self.plan.items.iter().enumerate() {
+        for (i, it) in self.prepared.plan.items.iter().enumerate() {
             let g = group_of(it.action);
             self.groups[g].push(i);
-            match delete_totals(it, &self.local, &self.remote) {
+            match delete_totals(it, &self.prepared.local, &self.prepared.remote) {
                 Some(t) => {
                     self.sizes[g] += t.1;
                     self.folder_deletes.insert(i, t);
@@ -219,15 +196,15 @@ impl Preview {
     /// Sets one conflict's choice (`Some(index)`) or every conflict's (`None`).
     /// Recounts the deletion guard; a changed count needs confirming again.
     pub fn set_choice(&mut self, which: Option<usize>, c: Choice) {
-        for (i, it) in self.plan.items.iter_mut().enumerate() {
+        for (i, it) in self.prepared.plan.items.iter_mut().enumerate() {
             if it.action == Action::Conflict && which.is_none_or(|w| w == i) {
                 it.choice = c;
                 it.checked = c != Choice::Skip;
             }
         }
-        let before = self.plan.guard.clone();
-        self.plan.refresh_guard();
-        if self.plan.guard != before {
+        let before = self.prepared.plan.guard.clone();
+        self.prepared.plan.refresh_guard();
+        if self.prepared.plan.guard != before {
             self.guard_ok = false;
         }
     }
@@ -237,7 +214,7 @@ impl Preview {
     }
 
     pub fn start_allowed(&self) -> bool {
-        self.plan.guard.is_none() || self.guard_ok
+        self.prepared.plan.guard.is_none() || self.guard_ok
     }
 }
 
@@ -309,7 +286,7 @@ pub fn show(ctx: &egui::Context, state: &mut SyncState) -> Vec<SyncAction> {
     });
     if !open {
         // Closing "Already in sync" by its title bar still records the state, like Close.
-        let in_sync = matches!(state, SyncState::Preview(p) if p.in_sync);
+        let in_sync = matches!(state, SyncState::Preview(p) if p.prepared.in_sync);
         actions.push(if in_sync { SyncAction::Close } else { SyncAction::Cancel });
     }
     actions
@@ -380,7 +357,7 @@ enum Row {
 fn preview_ui(ui: &mut egui::Ui, p: &mut Preview, actions: &mut Vec<SyncAction>) {
     paths_header(ui, &p.req, true);
     ui.separator();
-    if let Some(why) = &p.record_problem {
+    if let Some(why) = &p.prepared.record_problem {
         ui.colored_label(
             theme::WARN,
             format!(
@@ -390,7 +367,7 @@ fn preview_ui(ui: &mut egui::Ui, p: &mut Preview, actions: &mut Vec<SyncAction>)
         );
         ui.separator();
     }
-    if p.in_sync {
+    if p.prepared.in_sync {
         ui.add_space(12.0);
         ui.label(RichText::new(format!("{}  Already in sync", ic::CHECK_CIRCLE)).size(16.0).color(theme::OK));
         ui.add_space(12.0);
@@ -409,11 +386,11 @@ fn preview_ui(ui: &mut egui::Ui, p: &mut Preview, actions: &mut Vec<SyncAction>)
             }
         });
     }
-    let guard_h = if p.plan.guard.is_some() { 52.0 } else { 0.0 };
+    let guard_h = if p.prepared.plan.guard.is_some() { 52.0 } else { 0.0 };
     let table_h = (ui.available_height() - 40.0 - guard_h).max(120.0);
     table(ui, p, table_h, actions);
     ui.separator();
-    if let Some(g) = &p.plan.guard {
+    if let Some(g) = &p.prepared.plan.guard {
         let side = if g.on_server { "on the server" } else { "in the local folder" };
         ui.colored_label(
             theme::ERR,
@@ -497,7 +474,7 @@ fn table(ui: &mut egui::Ui, p: &mut Preview, height: f32, actions: &mut Vec<Sync
                     });
                     row.col(|_| {});
                 }
-                Row::Item(i) => item_row(&mut row, &p.plan.items[i], i, p.folder_deletes.get(&i).copied(), weak, actions),
+                Row::Item(i) => item_row(&mut row, &p.prepared.plan.items[i], i, p.folder_deletes.get(&i).copied(), weak, actions),
             });
         });
     if let Some(g) = toggle {
@@ -586,6 +563,11 @@ fn choice_label(it: &PlanItem, c: Choice) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::Plan;
+
+    fn prepared(plan: Plan, local: Tree, remote: Tree) -> Prepared {
+        Prepared { plan, local, remote, record_path: None, record: None, record_problem: None, in_sync: false }
+    }
 
     #[test]
     fn folder_delete_counts_the_files_under_it() {
@@ -603,8 +585,8 @@ mod tests {
         let plan = crate::sync::build_plan(&local, &remote, None, opts, false);
         let req = SyncRequest { tab: 1, local_root: PathBuf::from("C:/l"), remote_root: "/r".into(), options: opts, job_name: None };
         let site = Arc::new(ConnectParams { site: crate::config::Site::default(), password: String::new() });
-        let p = Preview::new(req, site, plan, local, remote, None, None, false);
-        let i = p.plan.items.iter().position(|it| it.rel == "d").expect("d is deleted");
+        let p = Preview::new(req, site, prepared(plan, local, remote));
+        let i = p.prepared.plan.items.iter().position(|it| it.rel == "d").expect("d is deleted");
         assert_eq!(p.folder_deletes.get(&i), Some(&(2, 12)));
         assert_eq!(p.sizes[2], 12, "the group total counts the folder's files");
         assert_eq!(folder_detail(2, 12), format!("folder, 2 files, {}", human_size(12)));
@@ -632,23 +614,23 @@ mod tests {
         let opts = SyncOptions { mode: SyncMode::TwoWay, delete: false };
         let req = SyncRequest { tab: 1, local_root: PathBuf::from("C:/l"), remote_root: "/r".into(), options: opts, job_name: None };
         let site = Arc::new(ConnectParams { site: crate::config::Site::default(), password: String::new() });
-        let mut p = Preview::new(req, site, plan, Tree::new(), Tree::new(), None, None, false);
+        let mut p = Preview::new(req, site, prepared(plan, Tree::new(), Tree::new()));
         assert!(p.start_allowed());
-        assert_eq!(choice_label(&p.plan.items[0], Choice::KeepLocal), "Delete on server");
-        assert_eq!(choice_label(&p.plan.items[0], Choice::KeepServer), "Keep server");
+        assert_eq!(choice_label(&p.prepared.plan.items[0], Choice::KeepLocal), "Delete on server");
+        assert_eq!(choice_label(&p.prepared.plan.items[0], Choice::KeepServer), "Keep server");
         p.set_choice(None, Choice::KeepLocal);
-        assert!(p.plan.items.iter().all(|i| i.checked));
-        assert_eq!(p.plan.guard.as_ref().map(|g| g.deletes), Some(12));
+        assert!(p.prepared.plan.items.iter().all(|i| i.checked));
+        assert_eq!(p.prepared.plan.guard.as_ref().map(|g| g.deletes), Some(12));
         assert!(!p.start_allowed());
         p.guard_ok = true;
         assert!(p.start_allowed());
         // The count changed, so the tick no longer covers it.
         p.set_choice(Some(0), Choice::Skip);
-        assert!(!p.plan.items[0].checked);
-        assert_eq!(p.plan.guard.as_ref().map(|g| g.deletes), Some(11));
+        assert!(!p.prepared.plan.items[0].checked);
+        assert_eq!(p.prepared.plan.guard.as_ref().map(|g| g.deletes), Some(11));
         assert!(!p.start_allowed());
         p.set_choice(None, Choice::KeepServer);
-        assert_eq!(p.plan.guard, None);
+        assert_eq!(p.prepared.plan.guard, None);
         assert!(p.start_allowed());
     }
 
