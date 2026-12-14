@@ -2820,7 +2820,6 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                         ui.weak(crate::about::TAGLINE);
                         ui.add_space(6.0);
                         ui.label(format!("{}  {}", ic::MAP_PIN, crate::about::LOCATION));
-                        ui.hyperlink_to(format!("{}  {}", ic::PHONE, crate::about::PHONE), crate::about::PHONE_URI);
                         ui.hyperlink_to(format!("{}  {}", ic::GLOBE, crate::about::WEBSITE_LABEL), crate::about::WEBSITE);
                         ui.add_space(6.0);
                         ui.weak(crate::about::SERVICES);
