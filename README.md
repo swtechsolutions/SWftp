@@ -126,7 +126,7 @@ This builds the release exes (`swftp.exe` and `swftp-cli.exe`), the debug exe (`
 Unattended installs for deployment:
 
 ```
-SWftp-0.5.0-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS        (or /CURRENTUSER)
+SWftp-0.5.1-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS        (or /CURRENTUSER)
 "C:\Program Files\SWftp\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES               (uninstall)
 ```
 
