@@ -138,6 +138,16 @@ Uninstalling keeps settings, saved sites and stored passwords, as FileZilla does
 
 ### Linux
 
+**Debian / Ubuntu:** download `swftp_<version>-1_amd64.deb` from the [releases page](https://github.com/swtechsolutions/SWftp/releases) and install it with apt, which also installs what it needs:
+
+```bash
+sudo apt install ./swftp_*.deb
+```
+
+It works on Ubuntu 22.04 and later, Debian 12 and later, and distributions based on them. It adds SWftp to the applications menu and puts `swftp` and `swftp-cli` on the path. To remove it: `sudo apt remove swftp`. To build the package yourself, run `bash packaging/linux/build-deb.sh` after installing the build dependencies below.
+
+**Building from source:**
+
 ```bash
 # Debian/Ubuntu build dependencies (windowing, keyboard, Wayland/X11, D-Bus for the keyring)
 sudo apt install build-essential pkg-config libxkbcommon-dev libwayland-dev libxcursor-dev libxrandr-dev libxi-dev libx11-dev libdbus-1-dev
