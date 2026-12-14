@@ -147,6 +147,17 @@ pub(crate) fn save_json<T: Serialize + ?Sized>(name: &str, value: &T) -> Result<
     save_json_at(&dir.join(name), value)
 }
 
+/// Saves bytes already made (compact JSON) to a file in the config folder.
+pub(crate) fn save_bytes(name: &str, bytes: &[u8]) -> Result<()> {
+    let dir = config_dir();
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join(name);
+    if UNSAVABLE.lock().is_ok_and(|u| u.iter().any(|p| p == &path)) {
+        anyhow::bail!("{} could not be read when SWftp started, so it is not saved over", path.display());
+    }
+    write_atomic(&path, bytes).with_context(|| format!("saving {}", path.display()))
+}
+
 pub(crate) fn save_json_at<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
     if UNSAVABLE.lock().is_ok_and(|u| u.iter().any(|p| p == path)) {
         anyhow::bail!("{} could not be read when SWftp started, so it is not saved over", path.display());

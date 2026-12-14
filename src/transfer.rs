@@ -171,8 +171,16 @@ pub enum SavedState {
     Cancelled,
 }
 
-/// A queued or failed transfer as written to disk. Never contains a password: the site is
-/// stored without its fallback password and secrets are looked up again on restore.
+/// The queue as written to disk: each site once, and the items that use it by id. Never
+/// contains a password: sites are stored without their fallback password and secrets are
+/// looked up again on restore.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SavedQueue {
+    pub sites: Vec<Site>,
+    pub items: Vec<SavedTransfer>,
+}
+
+/// A queued or failed transfer as written to disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedTransfer {
     pub dir: Direction,
@@ -180,7 +188,8 @@ pub struct SavedTransfer {
     pub local: PathBuf,
     pub remote: String,
     pub size: u64,
-    pub site: Site,
+    /// The id of its site in [`SavedQueue::sites`].
+    pub site: Uuid,
     #[serde(default)]
     pub remote_mtime: Option<DateTime<Local>>,
     #[serde(default)]
@@ -190,15 +199,119 @@ pub struct SavedTransfer {
     pub sync: Option<SyncInfo>,
 }
 
+/// An item as earlier versions wrote it: a list of these, each with its whole site.
+#[derive(Deserialize)]
+struct OldSavedTransfer {
+    dir: Direction,
+    kind: Kind,
+    local: PathBuf,
+    remote: String,
+    size: u64,
+    site: Site,
+    #[serde(default)]
+    remote_mtime: Option<DateTime<Local>>,
+    #[serde(default)]
+    forced: Option<OverwriteAction>,
+    state: SavedState,
+    #[serde(default)]
+    sync: Option<SyncInfo>,
+}
+
+/// The queue file in either form.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum QueueFileIn {
+    Now(SavedQueue),
+    Old(Vec<OldSavedTransfer>),
+}
+
+impl Default for QueueFileIn {
+    fn default() -> Self {
+        QueueFileIn::Now(SavedQueue::default())
+    }
+}
+
+impl From<QueueFileIn> for SavedQueue {
+    fn from(f: QueueFileIn) -> Self {
+        let old = match f {
+            QueueFileIn::Now(q) => return q,
+            QueueFileIn::Old(old) => old,
+        };
+        let mut q = SavedQueue::default();
+        for t in old {
+            if !q.sites.iter().any(|s| s.id == t.site.id) {
+                q.sites.push(t.site.clone());
+            }
+            q.items.push(SavedTransfer {
+                dir: t.dir,
+                kind: t.kind,
+                local: t.local,
+                remote: t.remote,
+                size: t.size,
+                site: t.site.id,
+                remote_mtime: t.remote_mtime,
+                forced: t.forced,
+                state: t.state,
+                sync: t.sync,
+            });
+        }
+        q
+    }
+}
+
 const QUEUE_FILE: &str = "queue.json";
 
 /// Transfers saved by the previous session (empty if none).
-pub fn load_saved() -> Vec<SavedTransfer> {
-    crate::config::load_json(QUEUE_FILE)
+pub fn load_saved() -> SavedQueue {
+    crate::config::load_json::<QueueFileIn>(QUEUE_FILE).into()
 }
 
-pub fn save_saved(items: &[SavedTransfer]) -> Result<()> {
-    crate::config::save_json(QUEUE_FILE, &items)
+/// The queue file's contents: compact, as nobody edits it by hand and it can be large.
+fn queue_file_bytes(q: &SavedQueue) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(q)?)
+}
+
+/// Keeps saves that finish out of order from going back in time: each save takes a ticket
+/// when its snapshot is made, and one older than the last written is dropped.
+#[derive(Default)]
+struct OrderedWriter {
+    next: AtomicU64,
+    last: Mutex<u64>,
+}
+
+impl OrderedWriter {
+    fn ticket(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn write(&self, ticket: u64, f: impl FnOnce() -> Result<()>) -> Result<()> {
+        let mut last = self.last.lock();
+        if ticket < *last {
+            return Ok(());
+        }
+        f()?;
+        *last = ticket;
+        Ok(())
+    }
+}
+
+static QUEUE_WRITER: std::sync::LazyLock<OrderedWriter> = std::sync::LazyLock::new(OrderedWriter::default);
+
+/// Saves the queue now (on quit).
+pub fn save_saved(q: &SavedQueue) -> Result<()> {
+    let ticket = QUEUE_WRITER.ticket();
+    QUEUE_WRITER.write(ticket, || crate::config::save_bytes(QUEUE_FILE, &queue_file_bytes(q)?))
+}
+
+/// Saves the queue on another thread, so a large queue doesn't stall the window. A failure
+/// is logged.
+pub fn save_saved_in_background(q: SavedQueue, be: Backend) {
+    let ticket = QUEUE_WRITER.ticket();
+    std::thread::spawn(move || {
+        if let Err(e) = QUEUE_WRITER.write(ticket, || crate::config::save_bytes(QUEUE_FILE, &queue_file_bytes(&q)?)) {
+            be.log(LogLevel::Error, "SWftp", format!("Saving the transfer queue failed: {e:#}"));
+        }
+    });
 }
 
 pub struct Completed {
@@ -367,10 +480,16 @@ impl TransferQueue {
     /// Queued, running and failed transfers in a form that can be saved to disk.
     /// "View/Edit" downloads are temporary and left out; running transfers come back as
     /// queued and resume where they stopped.
-    pub fn snapshot(&self) -> Vec<SavedTransfer> {
-        let saved = |t: &Transfer, state: SavedState| {
-            let mut site = t.site.site.clone();
-            site.fallback_password = None;
+    pub fn snapshot(&self) -> SavedQueue {
+        let mut sites: Vec<Site> = Vec::new();
+        let mut saved = |t: &Transfer, state: SavedState| {
+            let site = t.site.site.id;
+            // Few sites, many items: a list beats a map here.
+            if !sites.iter().any(|s| s.id == site) {
+                let mut s = t.site.site.clone();
+                s.fallback_password = None;
+                sites.push(s);
+            }
             let (mut forced, mut local, mut remote) = (t.forced, t.local.clone(), t.remote.clone());
             // A running transfer that has written data resumes its target after a restart.
             if t.status == Status::Running && t.progress.load(Ordering::Relaxed) > 0 {
@@ -393,17 +512,18 @@ impl TransferQueue {
                 sync: t.sync.as_ref().map(|s| SyncInfo { run: None, expect: s.expect }),
             }
         };
-        let active = self.active.iter().filter(|t| t.after == After::Nothing).map(|t| saved(t, SavedState::Queued));
-        let failed = self.failed.iter().filter(|t| t.after == After::Nothing).map(|t| {
-            saved(
-                t,
-                match &t.status {
-                    Status::Failed(m) => SavedState::Failed(m.clone()),
-                    _ => SavedState::Cancelled,
-                },
-            )
-        });
-        active.chain(failed).collect()
+        let mut items = Vec::new();
+        for t in self.active.iter().filter(|t| t.after == After::Nothing) {
+            items.push(saved(t, SavedState::Queued));
+        }
+        for t in self.failed.iter().filter(|t| t.after == After::Nothing) {
+            let state = match &t.status {
+                Status::Failed(m) => SavedState::Failed(m.clone()),
+                _ => SavedState::Cancelled,
+            };
+            items.push(saved(t, state));
+        }
+        SavedQueue { sites, items }
     }
 
     /// Cheap fingerprint of what [`snapshot`](Self::snapshot) would save, used to decide
@@ -422,9 +542,13 @@ impl TransferQueue {
 
     /// Re-add transfers saved by a previous session. `params` supplies the connection
     /// details (with the password resolved) for each saved site.
-    pub fn restore(&mut self, items: Vec<SavedTransfer>, mut params: impl FnMut(&Site) -> Arc<ConnectParams>) {
-        for s in items {
-            let site = params(&s.site);
+    pub fn restore(&mut self, saved: SavedQueue, mut params: impl FnMut(&Site) -> Arc<ConnectParams>) {
+        for s in saved.items {
+            let Some(site) = saved.sites.iter().find(|x| x.id == s.site) else {
+                log::warn!("A saved transfer of {} names a site the queue file doesn't have; left out", s.remote);
+                continue;
+            };
+            let site = params(site);
             self.add(NewTransfer {
                 dir: s.dir,
                 kind: s.kind,
@@ -1563,6 +1687,65 @@ mod tests {
     }
 
     #[test]
+    fn the_saved_queue_holds_each_site_once() {
+        let (a, b) = (params("A"), params("B"));
+        let mut q = TransferQueue::default();
+        for i in 0..3 {
+            item(&mut q, &a, &format!("/a{i}"), After::Nothing);
+            item(&mut q, &b, &format!("/b{i}"), After::Nothing);
+        }
+        let saved = q.snapshot();
+        assert_eq!(saved.items.len(), 6);
+        assert_eq!(saved.sites.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["A", "B"]);
+        assert!(saved.items.iter().all(|t| saved.sites.iter().any(|s| s.id == t.site)));
+        let bytes = queue_file_bytes(&saved).unwrap();
+        assert!(!bytes.contains(&b'\n'), "written compact");
+        assert!(!String::from_utf8(bytes).unwrap().contains("hunter2"));
+    }
+
+    #[test]
+    fn a_queue_file_from_an_earlier_version_still_loads() {
+        let a = params("A");
+        let mut q = TransferQueue::default();
+        item(&mut q, &a, "/one", After::Nothing);
+        item(&mut q, &a, "/two", After::Nothing);
+        // Earlier versions wrote a list with the whole site inside every item.
+        let new = serde_json::to_value(q.snapshot()).unwrap();
+        let site = new["sites"][0].clone();
+        let mut old = new["items"].clone();
+        for t in old.as_array_mut().unwrap() {
+            t["site"] = site.clone();
+        }
+        let loaded: SavedQueue = serde_json::from_value::<QueueFileIn>(old).unwrap().into();
+        assert_eq!(loaded.sites.len(), 1);
+        let mut r = TransferQueue::default();
+        r.restore(loaded, |s| {
+            assert_eq!(s.name, "A");
+            a.clone()
+        });
+        assert_eq!(r.active.iter().map(|t| t.remote.as_str()).collect::<Vec<_>>(), ["/one", "/two"]);
+    }
+
+    #[test]
+    fn an_older_save_never_overwrites_a_newer_one() {
+        let w = OrderedWriter::default();
+        let (first, second) = (w.ticket(), w.ticket());
+        let written = std::sync::Mutex::new(Vec::new());
+        w.write(second, || {
+            written.lock().unwrap().push("second");
+            Ok(())
+        })
+        .unwrap();
+        // The first save's thread ran late: it is dropped.
+        w.write(first, || {
+            written.lock().unwrap().push("first");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(*written.lock().unwrap(), ["second"]);
+    }
+
+    #[test]
     fn saved_sync_info_roundtrips_without_run() {
         let a = params("A");
         let mut q = TransferQueue::default();
@@ -1575,9 +1758,9 @@ mod tests {
 
         // A queue file written before sync existed still loads.
         let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
-        old[0].as_object_mut().unwrap().remove("sync");
-        let old: Vec<SavedTransfer> = serde_json::from_value(old).unwrap();
-        assert_eq!(old[0].sync, None);
+        old["items"][0].as_object_mut().unwrap().remove("sync");
+        let old: SavedQueue = serde_json::from_value(old).unwrap();
+        assert_eq!(old.items[0].sync, None);
     }
 
     /// Retrying a sync item whose own earlier attempt already wrote to its target must not
@@ -1767,8 +1950,8 @@ mod tests {
         let saved = q.snapshot();
         let json = serde_json::to_string(&saved).unwrap();
         assert!(!json.contains("hunter2"), "password leaked into queue file");
-        assert_eq!(saved.len(), 3, "View/Edit downloads are not persisted");
-        let two = saved.iter().find(|s| s.remote == "/two").unwrap();
+        assert_eq!(saved.items.len(), 3, "View/Edit downloads are not persisted");
+        let two = saved.items.iter().find(|s| s.remote == "/two").unwrap();
         assert_eq!(two.state, SavedState::Queued);
         assert_eq!(two.forced, Some(OverwriteAction::Resume), "interrupted transfers resume");
 
@@ -1776,7 +1959,7 @@ mod tests {
         q.active[0].status = Status::Running;
         assert_eq!(q.persist_fingerprint(), fp);
 
-        let loaded: Vec<SavedTransfer> = serde_json::from_str(&json).unwrap();
+        let loaded: SavedQueue = serde_json::from_str(&json).unwrap();
         let mut r = TransferQueue::default();
         let b = params("B");
         r.restore(loaded, |_| b.clone());

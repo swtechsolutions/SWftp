@@ -411,7 +411,7 @@ impl SwApp {
     /// FileZilla) so nothing connects until the user chooses "Process queue".
     fn restore_queue(&mut self) {
         let saved = transfer::load_saved();
-        if saved.is_empty() {
+        if saved.items.is_empty() {
             return;
         }
         let mut cache: HashMap<Uuid, Arc<ConnectParams>> = HashMap::new();
@@ -468,9 +468,7 @@ impl SwApp {
     fn save_queue(&mut self) {
         self.queue_saved_fp = self.queue.persist_fingerprint();
         self.queue_saved_at = Instant::now();
-        if let Err(e) = transfer::save_saved(&self.queue.snapshot()) {
-            self.be.log(LogLevel::Error, "SWftp", format!("Saving the transfer queue failed: {e:#}"));
-        }
+        transfer::save_saved_in_background(self.queue.snapshot(), self.be.clone());
     }
 
     /// Restored transfers can't run until their password is known: if the queue is about
@@ -3502,8 +3500,11 @@ impl eframe::App for SwApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_settings();
-        // Save before cancelling, which would otherwise mark everything as cancelled.
-        self.save_queue();
+        // Save before cancelling, which would otherwise mark everything as cancelled. Now,
+        // not in the background: the app is about to end.
+        if let Err(e) = transfer::save_saved(&self.queue.snapshot()) {
+            log::warn!("Saving the transfer queue failed: {e:#}");
+        }
         // Two-way records are written at most once a second while a run goes on.
         for (run, _) in self.sync_runs.values_mut() {
             if let Err(msg) = run.save_now() {
@@ -3513,7 +3514,7 @@ impl eframe::App for SwApp {
         // Kept: what the saved queue still needs (an edited file's upload, run after the
         // restart), and edits not sent yet (saved but not noticed, being asked about, or
         // declined), so quitting never throws away the user's changes.
-        let mut keep: Vec<PathBuf> = self.queue.snapshot().into_iter().map(|t| t.local).collect();
+        let mut keep: Vec<PathBuf> = self.queue.snapshot().items.into_iter().map(|t| t.local).collect();
         for e in &self.edits {
             if edit_unsent(std::fs::metadata(&e.local).and_then(|m| m.modified()).ok(), e.sent) {
                 keep.push(e.local.clone());
