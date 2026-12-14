@@ -6,7 +6,7 @@ description = "A modern FTP / FTPS / SFTP / S3 client"
 authors = ["Southwest Tech Solutions"]
 homepage = "https://swtechsolutions.ca"
 license = "GPL-3.0-or-later"
-repository = "https://git.swtechsolutions.xyz/swtech/SWftp"
+repository = "https://github.com/swtechsolutions/SWftp"
 
 [dependencies]
 # GUI

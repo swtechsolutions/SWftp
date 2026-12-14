@@ -2126,6 +2126,10 @@ impl SwApp {
                     let _ = open::that_detached(crate::config::config_dir());
                     ui.close();
                 }
+                if ui.button(format!("{}  Report a problem (GitHub)", ic::INFO)).clicked() {
+                    let _ = open::that_detached(crate::about::ISSUES_URL);
+                    ui.close();
+                }
                 if ui.button(format!("{}  Check for updates", ic::ARROW_CIRCLE_UP)).clicked() {
                     self.start_update_check(true);
                     ui.close();
@@ -2829,6 +2833,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                         ui.weak("SWftp is free software: you can redistribute it and/or modify it under the terms");
                         ui.weak("of that license. It comes with ABSOLUTELY NO WARRANTY.");
                         ui.hyperlink_to(format!("{}  Source code: {}", ic::CODE, crate::about::SOURCE_LABEL), crate::about::SOURCE_URL);
+                        ui.hyperlink_to(format!("{}  Report a problem or suggest a feature on GitHub", ic::INFO), crate::about::ISSUES_URL);
                         ui.add_space(4.0);
                         ui.weak("Built with Rust, egui, suppaftp, russh and rust-s3.");
                         ui.weak(format!("Configuration: {}", crate::config::config_dir().display()));
