@@ -79,3 +79,5 @@ SWftp is licensed under the [GNU General Public License v3.0 or later](LICENSE).
 ## Releases
 
 Releases are made by the maintainers and published on the [releases page](https://github.com/swtechsolutions/SWftp/releases). SWftp checks there for new versions.
+
+GitHub builds every download (the Windows installer, the `.deb` and the `.rpm`) when a version tag is pushed, and test-installs the Linux packages before they go on the release. To build them yourself without a release, use **Actions → Build packages → Run workflow** on your fork or branch.

@@ -146,6 +146,15 @@ sudo apt install ./swftp_*.deb
 
 It works on Ubuntu 22.04 and later, Debian 12 and later, and distributions based on them. It adds SWftp to the applications menu and puts `swftp` and `swftp-cli` on the path. To remove it: `sudo apt remove swftp`. To build the package yourself, run `bash packaging/linux/build-deb.sh` after installing the build dependencies below.
 
+**Fedora / RHEL / openSUSE:** download `swftp-<version>-1.x86_64.rpm` from the [releases page](https://github.com/swtechsolutions/SWftp/releases) and install it, which also installs what it needs:
+
+```bash
+sudo dnf install ./swftp-*.rpm                                   # Fedora, RHEL, Rocky, AlmaLinux
+sudo zypper install --allow-unsigned-rpm ./swftp-*.rpm           # openSUSE Tumbleweed
+```
+
+It works on Fedora, RHEL 9 and later (and Rocky, AlmaLinux), and openSUSE Tumbleweed. To remove it: `sudo dnf remove swftp` or `sudo zypper remove swftp`. To build it yourself: `bash packaging/linux/build-rpm.sh`.
+
 **Building from source:**
 
 ```bash
