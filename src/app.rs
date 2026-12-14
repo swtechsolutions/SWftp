@@ -175,6 +175,22 @@ impl EditedFile {
     }
 }
 
+/// How often edited files are checked for changes.
+const EDIT_CHECK_EVERY: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// How soon the window must draw again with no input: often while things are moving, at the
+/// edit check's pace while an edited file is watched, and otherwise not until something
+/// happens (an idle window then uses no CPU).
+fn redraw_every(busy: bool, watching_edits: bool) -> Option<std::time::Duration> {
+    if busy {
+        Some(std::time::Duration::from_millis(250))
+    } else if watching_edits {
+        Some(EDIT_CHECK_EVERY)
+    } else {
+        None
+    }
+}
+
 /// "Stop watching" on edit `idx`.
 fn stop_watching(edits: &mut [EditedFile], idx: usize) {
     if let Some(e) = edits.get_mut(idx) {
@@ -1055,7 +1071,7 @@ impl SwApp {
             }
         }
         // watch edited files
-        if self.last_edit_check.elapsed().as_millis() > 1500 {
+        if self.last_edit_check.elapsed() > EDIT_CHECK_EVERY {
             self.last_edit_check = Instant::now();
             if self.dialog.is_none() {
                 for (i, e) in self.edits.iter_mut().enumerate() {
@@ -3458,8 +3474,8 @@ impl eframe::App for SwApp {
         self.autosave_queue(ctx);
         // keep repainting while things are moving
         let busy = !self.queue.active.is_empty() || self.tabs.iter().any(|t| t.busy || t.state == ConnState::Connecting || t.refresh_remote_at.is_some() || t.refresh_local_at.is_some());
-        if busy || !self.edits.is_empty() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        if let Some(every) = redraw_every(busy, self.edits.iter().any(|e| e.wants_check())) {
+            ctx.request_repaint_after(every);
         }
         if self.notice.as_ref().is_some_and(|n| n.2.elapsed().as_secs() < 9) {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
@@ -3618,6 +3634,14 @@ fn lock_notice(taken: std::io::Result<Option<sync_run::PairLock>>) -> Result<syn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_idle_window_redraws_only_as_often_as_it_must() {
+        use std::time::Duration;
+        assert_eq!(redraw_every(true, true), Some(Duration::from_millis(250)), "things are moving");
+        assert_eq!(redraw_every(false, true), Some(EDIT_CHECK_EVERY), "an edited file is watched");
+        assert_eq!(redraw_every(false, false), None, "nothing to wait for");
+    }
 
     #[test]
     fn global_change_outcome_maps_choices() {
