@@ -118,6 +118,8 @@ fn run_with(renderer: swftp::config::Renderer, started: std::rc::Rc<std::cell::C
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("SWftp")
+            // Linux desktops match the window to swftp.desktop (and its icon) by this id.
+            .with_app_id("swftp")
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([900.0, 560.0])
             .with_drag_and_drop(true)

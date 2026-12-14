@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=SWftp
+GenericName=File Transfer Client
+Comment=Transfer files with FTP, FTPS, SFTP and Amazon S3
+Exec=swftp
+Icon=swftp
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=ftp;ftps;sftp;s3;transfer;upload;download;sync;
+StartupWMClass=swftp
