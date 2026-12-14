@@ -163,6 +163,24 @@ struct EditedFile {
     /// The time the file had when last sent (queued for upload), or when downloaded.
     sent: Option<SystemTime>,
     prompting: bool,
+    /// False after "Stop watching": no more questions, but the file is still known, so
+    /// quitting keeps it if it holds changes not sent.
+    watching: bool,
+}
+
+impl EditedFile {
+    /// Whether to look for changes and ask about them.
+    fn wants_check(&self) -> bool {
+        self.watching && !self.prompting
+    }
+}
+
+/// "Stop watching" on edit `idx`.
+fn stop_watching(edits: &mut [EditedFile], idx: usize) {
+    if let Some(e) = edits.get_mut(idx) {
+        e.watching = false;
+        e.prompting = false;
+    }
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -993,7 +1011,7 @@ impl SwApp {
                     if c.after == After::Edit {
                         self.open_local_file(&c.local);
                         let mtime = std::fs::metadata(&c.local).and_then(|m| m.modified()).ok();
-                        self.edits.push(EditedFile { local: c.local.clone(), remote: c.remote.clone(), site: c.site.clone(), mtime, sent: mtime, prompting: false });
+                        self.edits.push(EditedFile { local: c.local.clone(), remote: c.remote.clone(), site: c.site.clone(), mtime, sent: mtime, prompting: false, watching: true });
                         continue;
                     }
                     let parent = c.local.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
@@ -1043,7 +1061,7 @@ impl SwApp {
             self.last_edit_check = Instant::now();
             if self.dialog.is_none() {
                 for (i, e) in self.edits.iter_mut().enumerate() {
-                    if e.prompting {
+                    if !e.wants_check() {
                         continue;
                     }
                     let m = std::fs::metadata(&e.local).and_then(|m| m.modified()).ok();
@@ -2923,11 +2941,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                         e.prompting = false;
                     }
                 }
-                None => {
-                    if idx < self.edits.len() {
-                        self.edits.remove(idx);
-                    }
-                }
+                None => stop_watching(&mut self.edits, idx),
             },
             _ => {}
         }
@@ -3645,6 +3659,18 @@ mod tests {
         assert!(!edit_unsent(t(1), t(1)), "as downloaded, or as last queued for upload");
         assert!(edit_unsent(t(2), t(1)), "saved since");
         assert!(!edit_unsent(None, t(1)), "gone already");
+    }
+    #[test]
+    fn stop_watching_ends_the_questions_but_keeps_the_edit() {
+        let t = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1));
+        let site = Arc::new(ConnectParams { site: Site::default(), password: String::new() });
+        let mut edits = vec![EditedFile { local: "C:/t/a/x.txt".into(), remote: "/x.txt".into(), site, mtime: t, sent: t, prompting: true, watching: true }];
+        assert!(!edits[0].wants_check(), "already being asked about");
+        stop_watching(&mut edits, 0);
+        assert_eq!(edits.len(), 1, "still known, so quitting keeps unsent changes");
+        assert!(!edits[0].wants_check(), "and never asked about again");
+        edits[0].prompting = false;
+        assert!(!edits[0].wants_check());
     }
     #[test]
     fn update_bar_text_names_both_versions() {
