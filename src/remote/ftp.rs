@@ -52,6 +52,8 @@ pub struct FtpFs {
     mlsd: bool,
     /// Whether `LIST -a` shows hidden files on this server; `None` until a sync scan checked.
     list_a: Option<bool>,
+    /// False once `LIST name` failed to list a single file: not tried again.
+    list_one: bool,
     /// Current transfer type is ASCII (otherwise binary).
     ascii: bool,
     be: Backend,
@@ -276,7 +278,7 @@ impl FtpFs {
             Err(_) => false,
         };
 
-        Ok(Self { s, mlsd, list_a: None, ascii: false, be: be.clone(), label, timeout: be.timeout(), dead: false })
+        Ok(Self { s, mlsd, list_a: None, list_one: true, ascii: false, be: be.clone(), label, timeout: be.timeout(), dead: false })
     }
 
     /// The limit for a whole listing (a huge folder on a slow line) and for the replies that
@@ -439,6 +441,18 @@ impl FtpFs {
     }
 }
 
+/// Whether `LIST name` would list just this file on any server: no leading dash (an
+/// option), no spaces (split into several arguments) and no wildcards.
+fn listable_alone(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('-') && !name.contains(|c: char| c.is_whitespace() || matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '~'))
+}
+
+/// Whether `LIST name` not showing the file means the server can't list single files. A dot
+/// file may just be hidden from LIST (vsftpd's default), which says nothing about others.
+fn miss_means_unsupported(name: &str) -> bool {
+    !name.starts_with('.')
+}
+
 fn jiff_to_local(dt: impl std::fmt::Display) -> Option<DateTime<Local>> {
     // jiff civil DateTime displays as 2024-01-02T03:04:05[.fff]
     let s = dt.to_string();
@@ -475,6 +489,29 @@ impl RemoteFs for FtpFs {
         }
         self.be.log(LogLevel::Status, &self.label, format!("Directory listing of {path} successful ({} entries)", out.len()));
         Ok((out, complete))
+    }
+
+    async fn list_one(&mut self, path: &str) -> Result<Option<Entry>> {
+        // With MLSD, times are exact and stat answers; LIST arguments that a server could
+        // take as options or wildcards are not risked.
+        let name = crate::model::rname(path);
+        if self.mlsd || !self.list_one || !listable_alone(name) {
+            return Ok(None);
+        }
+        let listed = match ftp!(self, self.s.cwd(&crate::model::rparent(path))) {
+            Ok(()) => ftp!(self, self.s.list(Some(name)), self.long()),
+            Err(e) => Err(e),
+        };
+        let found = match listed {
+            Ok(lines) => lines.iter().filter_map(|l| strict_list_line(l).ok()).find(|f| f.name() == name && !f.is_directory()),
+            Err(e) if self.dead => return Err(e.into()),
+            Err(_) => None,
+        };
+        if found.is_none() && miss_means_unsupported(name) {
+            self.list_one = false;
+            self.be.log(LogLevel::Status, &self.label, "The server can't list a single file; listing its folder instead");
+        }
+        Ok(found.map(|f| Self::convert(&f)))
     }
 
     async fn stat(&mut self, path: &str) -> Result<Option<Entry>> {
@@ -664,6 +701,22 @@ const NO_HIDDEN_LISTING: &str = "This FTP server can't list hidden files (no MLS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hidden_file_missing_from_its_own_listing_proves_nothing() {
+        // Many servers leave dot files out of LIST: that says nothing about other names.
+        assert!(!miss_means_unsupported(".htaccess"));
+        assert!(miss_means_unsupported("report.txt"));
+    }
+
+    #[test]
+    fn only_plain_names_are_listed_alone() {
+        assert!(listable_alone("report.txt"));
+        assert!(listable_alone(".hidden"));
+        for name in ["-rf", "my file.txt", "a*b", "what?", "[x]", "~home", ""] {
+            assert!(!listable_alone(name), "{name}");
+        }
+    }
 
     /// The fields `ftp!` uses, without a server.
     struct Limits {

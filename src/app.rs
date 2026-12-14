@@ -175,6 +175,22 @@ impl EditedFile {
     }
 }
 
+/// How often edited files are checked for changes.
+const EDIT_CHECK_EVERY: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// How soon the window must draw again with no input: often while things are moving, at the
+/// edit check's pace while an edited file is watched, and otherwise not until something
+/// happens (an idle window then uses no CPU).
+fn redraw_every(busy: bool, watching_edits: bool) -> Option<std::time::Duration> {
+    if busy {
+        Some(std::time::Duration::from_millis(250))
+    } else if watching_edits {
+        Some(EDIT_CHECK_EVERY)
+    } else {
+        None
+    }
+}
+
 /// "Stop watching" on edit `idx`.
 fn stop_watching(edits: &mut [EditedFile], idx: usize) {
     if let Some(e) = edits.get_mut(idx) {
@@ -411,7 +427,7 @@ impl SwApp {
     /// FileZilla) so nothing connects until the user chooses "Process queue".
     fn restore_queue(&mut self) {
         let saved = transfer::load_saved();
-        if saved.is_empty() {
+        if saved.items.is_empty() {
             return;
         }
         let mut cache: HashMap<Uuid, Arc<ConnectParams>> = HashMap::new();
@@ -462,15 +478,17 @@ impl SwApp {
             ctx.request_repaint_after(wait - self.queue_saved_at.elapsed());
             return;
         }
+        if transfer::queue_save_running() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            return;
+        }
         self.save_queue();
     }
 
     fn save_queue(&mut self) {
         self.queue_saved_fp = self.queue.persist_fingerprint();
         self.queue_saved_at = Instant::now();
-        if let Err(e) = transfer::save_saved(&self.queue.snapshot()) {
-            self.be.log(LogLevel::Error, "SWftp", format!("Saving the transfer queue failed: {e:#}"));
-        }
+        transfer::save_saved_in_background(self.queue.snapshot(), self.be.clone());
     }
 
     /// Restored transfers can't run until their password is known: if the queue is about
@@ -1057,7 +1075,7 @@ impl SwApp {
             }
         }
         // watch edited files
-        if self.last_edit_check.elapsed().as_millis() > 1500 {
+        if self.last_edit_check.elapsed() > EDIT_CHECK_EVERY {
             self.last_edit_check = Instant::now();
             if self.dialog.is_none() {
                 for (i, e) in self.edits.iter_mut().enumerate() {
@@ -3460,8 +3478,8 @@ impl eframe::App for SwApp {
         self.autosave_queue(ctx);
         // keep repainting while things are moving
         let busy = !self.queue.active.is_empty() || self.tabs.iter().any(|t| t.busy || t.state == ConnState::Connecting || t.refresh_remote_at.is_some() || t.refresh_local_at.is_some());
-        if busy || !self.edits.is_empty() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        if let Some(every) = redraw_every(busy, self.edits.iter().any(|e| e.wants_check())) {
+            ctx.request_repaint_after(every);
         }
         if self.notice.as_ref().is_some_and(|n| n.2.elapsed().as_secs() < 9) {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
@@ -3502,8 +3520,11 @@ impl eframe::App for SwApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_settings();
-        // Save before cancelling, which would otherwise mark everything as cancelled.
-        self.save_queue();
+        // Save before cancelling, which would otherwise mark everything as cancelled. Now,
+        // not in the background: the app is about to end.
+        if let Err(e) = transfer::save_saved(&self.queue.snapshot()) {
+            log::warn!("Saving the transfer queue failed: {e:#}");
+        }
         // Two-way records are written at most once a second while a run goes on.
         for (run, _) in self.sync_runs.values_mut() {
             if let Err(msg) = run.save_now() {
@@ -3513,7 +3534,7 @@ impl eframe::App for SwApp {
         // Kept: what the saved queue still needs (an edited file's upload, run after the
         // restart), and edits not sent yet (saved but not noticed, being asked about, or
         // declined), so quitting never throws away the user's changes.
-        let mut keep: Vec<PathBuf> = self.queue.snapshot().into_iter().map(|t| t.local).collect();
+        let mut keep: Vec<PathBuf> = self.queue.snapshot().items.into_iter().map(|t| t.local).collect();
         for e in &self.edits {
             if edit_unsent(std::fs::metadata(&e.local).and_then(|m| m.modified()).ok(), e.sent) {
                 keep.push(e.local.clone());
@@ -3617,6 +3638,14 @@ fn lock_notice(taken: std::io::Result<Option<sync_run::PairLock>>) -> Result<syn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_idle_window_redraws_only_as_often_as_it_must() {
+        use std::time::Duration;
+        assert_eq!(redraw_every(true, true), Some(Duration::from_millis(250)), "things are moving");
+        assert_eq!(redraw_every(false, true), Some(EDIT_CHECK_EVERY), "an edited file is watched");
+        assert_eq!(redraw_every(false, false), None, "nothing to wait for");
+    }
 
     #[test]
     fn global_change_outcome_maps_choices() {

@@ -171,8 +171,16 @@ pub enum SavedState {
     Cancelled,
 }
 
-/// A queued or failed transfer as written to disk. Never contains a password: the site is
-/// stored without its fallback password and secrets are looked up again on restore.
+/// The queue as written to disk: each site once, and the items that use it by id. Never
+/// contains a password: sites are stored without their fallback password and secrets are
+/// looked up again on restore.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SavedQueue {
+    pub sites: Vec<Site>,
+    pub items: Vec<SavedTransfer>,
+}
+
+/// A queued or failed transfer as written to disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedTransfer {
     pub dir: Direction,
@@ -180,7 +188,8 @@ pub struct SavedTransfer {
     pub local: PathBuf,
     pub remote: String,
     pub size: u64,
-    pub site: Site,
+    /// The id of its site in [`SavedQueue::sites`].
+    pub site: Uuid,
     #[serde(default)]
     pub remote_mtime: Option<DateTime<Local>>,
     #[serde(default)]
@@ -190,15 +199,117 @@ pub struct SavedTransfer {
     pub sync: Option<SyncInfo>,
 }
 
+/// An item as earlier versions wrote it: a list of these, each with its whole site.
+#[derive(Deserialize)]
+struct OldSavedTransfer {
+    dir: Direction,
+    kind: Kind,
+    local: PathBuf,
+    remote: String,
+    size: u64,
+    site: Site,
+    #[serde(default)]
+    remote_mtime: Option<DateTime<Local>>,
+    #[serde(default)]
+    forced: Option<OverwriteAction>,
+    state: SavedState,
+    #[serde(default)]
+    sync: Option<SyncInfo>,
+}
+
+/// The queue file in either form: a list is the old one.
+enum QueueFileIn {
+    Now(SavedQueue),
+    Old(Vec<OldSavedTransfer>),
+}
+
+impl<'de> Deserialize<'de> for QueueFileIn {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error;
+        // Chosen by shape, so a damaged file reports what is actually wrong in it.
+        let v = serde_json::Value::deserialize(d)?;
+        if v.is_array() {
+            serde_json::from_value(v).map(QueueFileIn::Old).map_err(D::Error::custom)
+        } else {
+            serde_json::from_value(v).map(QueueFileIn::Now).map_err(D::Error::custom)
+        }
+    }
+}
+
+impl Default for QueueFileIn {
+    fn default() -> Self {
+        QueueFileIn::Now(SavedQueue::default())
+    }
+}
+
+impl From<QueueFileIn> for SavedQueue {
+    fn from(f: QueueFileIn) -> Self {
+        let old = match f {
+            QueueFileIn::Now(q) => return q,
+            QueueFileIn::Old(old) => old,
+        };
+        let mut q = SavedQueue::default();
+        for t in old {
+            if !q.sites.iter().any(|s| s.id == t.site.id) {
+                q.sites.push(t.site.clone());
+            }
+            q.items.push(SavedTransfer {
+                dir: t.dir,
+                kind: t.kind,
+                local: t.local,
+                remote: t.remote,
+                size: t.size,
+                site: t.site.id,
+                remote_mtime: t.remote_mtime,
+                forced: t.forced,
+                state: t.state,
+                sync: t.sync,
+            });
+        }
+        q
+    }
+}
+
 const QUEUE_FILE: &str = "queue.json";
 
 /// Transfers saved by the previous session (empty if none).
-pub fn load_saved() -> Vec<SavedTransfer> {
-    crate::config::load_json(QUEUE_FILE)
+pub fn load_saved() -> SavedQueue {
+    crate::config::load_json::<QueueFileIn>(QUEUE_FILE).into()
 }
 
-pub fn save_saved(items: &[SavedTransfer]) -> Result<()> {
-    crate::config::save_json(QUEUE_FILE, &items)
+/// The queue file's contents: compact, as nobody edits it by hand and it can be large.
+fn queue_file_bytes(q: &SavedQueue) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(q)?)
+}
+
+static QUEUE_WRITER: std::sync::LazyLock<crate::config::OrderedWriter> = std::sync::LazyLock::new(Default::default);
+
+/// Saves the queue now (on quit).
+pub fn save_saved(q: &SavedQueue) -> Result<()> {
+    let ticket = QUEUE_WRITER.ticket();
+    QUEUE_WRITER.write(ticket, || crate::config::save_bytes(QUEUE_FILE, &queue_file_bytes(q)?))
+}
+
+/// A background queue save is running.
+static QUEUE_SAVING: AtomicBool = AtomicBool::new(false);
+
+/// Whether a background queue save is running: then don't start another (on a slow disk they
+/// would pile up); the caller tries again later.
+pub fn queue_save_running() -> bool {
+    QUEUE_SAVING.load(Ordering::Acquire)
+}
+
+/// Saves the queue on another thread, so a large queue doesn't stall the window. A failure
+/// is logged.
+pub fn save_saved_in_background(q: SavedQueue, be: Backend) {
+    let ticket = QUEUE_WRITER.ticket();
+    QUEUE_SAVING.store(true, Ordering::Release);
+    std::thread::spawn(move || {
+        if let Err(e) = QUEUE_WRITER.write(ticket, || crate::config::save_bytes(QUEUE_FILE, &queue_file_bytes(&q)?)) {
+            be.log(LogLevel::Error, "SWftp", format!("Saving the transfer queue failed: {e:#}"));
+        }
+        QUEUE_SAVING.store(false, Ordering::Release);
+    });
 }
 
 pub struct Completed {
@@ -367,10 +478,16 @@ impl TransferQueue {
     /// Queued, running and failed transfers in a form that can be saved to disk.
     /// "View/Edit" downloads are temporary and left out; running transfers come back as
     /// queued and resume where they stopped.
-    pub fn snapshot(&self) -> Vec<SavedTransfer> {
-        let saved = |t: &Transfer, state: SavedState| {
-            let mut site = t.site.site.clone();
-            site.fallback_password = None;
+    pub fn snapshot(&self) -> SavedQueue {
+        let mut sites: Vec<Site> = Vec::new();
+        let mut saved = |t: &Transfer, state: SavedState| {
+            let site = t.site.site.id;
+            // Few sites, many items: a list beats a map here.
+            if !sites.iter().any(|s| s.id == site) {
+                let mut s = t.site.site.clone();
+                s.fallback_password = None;
+                sites.push(s);
+            }
             let (mut forced, mut local, mut remote) = (t.forced, t.local.clone(), t.remote.clone());
             // A running transfer that has written data resumes its target after a restart.
             if t.status == Status::Running && t.progress.load(Ordering::Relaxed) > 0 {
@@ -393,17 +510,18 @@ impl TransferQueue {
                 sync: t.sync.as_ref().map(|s| SyncInfo { run: None, expect: s.expect }),
             }
         };
-        let active = self.active.iter().filter(|t| t.after == After::Nothing).map(|t| saved(t, SavedState::Queued));
-        let failed = self.failed.iter().filter(|t| t.after == After::Nothing).map(|t| {
-            saved(
-                t,
-                match &t.status {
-                    Status::Failed(m) => SavedState::Failed(m.clone()),
-                    _ => SavedState::Cancelled,
-                },
-            )
-        });
-        active.chain(failed).collect()
+        let mut items = Vec::new();
+        for t in self.active.iter().filter(|t| t.after == After::Nothing) {
+            items.push(saved(t, SavedState::Queued));
+        }
+        for t in self.failed.iter().filter(|t| t.after == After::Nothing) {
+            let state = match &t.status {
+                Status::Failed(m) => SavedState::Failed(m.clone()),
+                _ => SavedState::Cancelled,
+            };
+            items.push(saved(t, state));
+        }
+        SavedQueue { sites, items }
     }
 
     /// Cheap fingerprint of what [`snapshot`](Self::snapshot) would save, used to decide
@@ -422,9 +540,13 @@ impl TransferQueue {
 
     /// Re-add transfers saved by a previous session. `params` supplies the connection
     /// details (with the password resolved) for each saved site.
-    pub fn restore(&mut self, items: Vec<SavedTransfer>, mut params: impl FnMut(&Site) -> Arc<ConnectParams>) {
-        for s in items {
-            let site = params(&s.site);
+    pub fn restore(&mut self, saved: SavedQueue, mut params: impl FnMut(&Site) -> Arc<ConnectParams>) {
+        for s in saved.items {
+            let Some(site) = saved.sites.iter().find(|x| x.id == s.site) else {
+                log::warn!("A saved transfer of {} names a site the queue file doesn't have; left out", s.remote);
+                continue;
+            };
+            let site = params(site);
             self.add(NewTransfer {
                 dir: s.dir,
                 kind: s.kind,
@@ -490,9 +612,15 @@ impl TransferQueue {
         // an "apply to all" answer must not carry over to the next download.
         *self.overwrite_all.lock() = [None, None];
         self.pool.made_dirs.lock().clear();
-        let ids: Vec<u64> = self.active.iter().map(|t| t.id).collect();
-        for id in ids {
-            self.cancel(id);
+        // One pass: running items are told to stop, queued ones move to the failed list.
+        for mut t in std::mem::take(&mut self.active) {
+            t.cancel.store(true, Ordering::Relaxed);
+            if t.status == Status::Queued {
+                t.status = Status::Cancelled;
+                self.failed.push(t);
+            } else {
+                self.active.push(t);
+            }
         }
     }
 
@@ -727,73 +855,91 @@ impl TransferQueue {
     }
 
     /// Process finished jobs and update speed estimates. Returns completed transfers.
-    pub fn poll(&mut self, retries: u32) -> Vec<Completed> {
-        let mut out = Vec::new();
-        while let Ok(f) = self.rx.try_recv() {
-            let Some(pos) = self.active.iter().position(|t| t.id == f.id) else { continue };
-            let mut t = self.active.remove(pos);
-            match f.result {
-                Ok(o) => {
-                    self.total_bytes_done += t.progress.load(Ordering::Relaxed);
-                    if let Some((local, remote)) = t.resolved.lock().take() {
-                        (t.local, t.remote) = (local, remote);
-                    }
-                    let skipped = match &o {
-                        Outcome::Done => None,
-                        Outcome::Skipped(s) => Some(s.clone()),
-                    };
-                    t.status = match o {
-                        Outcome::Done => Status::Done,
-                        Outcome::Skipped(s) => Status::Skipped(s),
-                    };
+    /// Records how one item ended. Returns it when it should be tried again.
+    fn settle(&mut self, mut t: Transfer, f: Finished, retries: u32, out: &mut Vec<Completed>) -> Option<Transfer> {
+        match f.result {
+            Ok(o) => {
+                self.total_bytes_done += t.progress.load(Ordering::Relaxed);
+                if let Some((local, remote)) = t.resolved.lock().take() {
+                    (t.local, t.remote) = (local, remote);
+                }
+                let skipped = match &o {
+                    Outcome::Done => None,
+                    Outcome::Skipped(s) => Some(s.clone()),
+                };
+                t.status = match o {
+                    Outcome::Done => Status::Done,
+                    Outcome::Skipped(s) => Status::Skipped(s),
+                };
+                out.push(Completed {
+                    id: t.id,
+                    dir: t.dir,
+                    ok: t.status == Status::Done,
+                    local: t.local.clone(),
+                    remote: t.remote.clone(),
+                    site: t.site.clone(),
+                    after: t.after,
+                    sync_run: t.sync.as_ref().and_then(|s| s.run),
+                    target: f.target,
+                    skipped,
+                    error: None,
+                });
+                t.speed = 0.0;
+                self.finished.push(t);
+                if self.finished.len() > 2000 {
+                    self.finished.drain(..500);
+                }
+            }
+            Err((msg, cancelled)) => {
+                t.prepare_resume();
+                if cancelled {
+                    t.status = Status::Cancelled;
+                    self.failed.push(t);
+                } else if t.attempts <= retries {
+                    // retry later, resuming where we stopped
+                    t.status = Status::Queued;
+                    return Some(t);
+                } else {
+                    t.status = Status::Failed(msg.clone());
+                    t.speed = 0.0;
                     out.push(Completed {
                         id: t.id,
                         dir: t.dir,
-                        ok: t.status == Status::Done,
+                        ok: false,
                         local: t.local.clone(),
                         remote: t.remote.clone(),
                         site: t.site.clone(),
                         after: t.after,
                         sync_run: t.sync.as_ref().and_then(|s| s.run),
-                        target: f.target,
-                        skipped,
-                        error: None,
+                        target: None,
+                        skipped: None,
+                        error: Some(msg),
                     });
-                    t.speed = 0.0;
-                    self.finished.push(t);
-                    if self.finished.len() > 2000 {
-                        self.finished.drain(..500);
-                    }
-                }
-                Err((msg, cancelled)) => {
-                    t.prepare_resume();
-                    if cancelled {
-                        t.status = Status::Cancelled;
-                        self.failed.push(t);
-                    } else if t.attempts <= retries {
-                        // retry later, resuming where we stopped
-                        t.status = Status::Queued;
-                        self.active.push(t);
-                    } else {
-                        t.status = Status::Failed(msg.clone());
-                        t.speed = 0.0;
-                        out.push(Completed {
-                            id: t.id,
-                            dir: t.dir,
-                            ok: false,
-                            local: t.local.clone(),
-                            remote: t.remote.clone(),
-                            site: t.site.clone(),
-                            after: t.after,
-                            sync_run: t.sync.as_ref().and_then(|s| s.run),
-                            target: None,
-                            skipped: None,
-                            error: Some(msg),
-                        });
-                        self.failed.push(t);
-                    }
+                    self.failed.push(t);
                 }
             }
+        }
+        None
+    }
+
+    pub fn poll(&mut self, retries: u32) -> Vec<Completed> {
+        let mut out = Vec::new();
+        // Gather what finished, then settle it in one pass over the queue: removing each item
+        // on its own shifted the whole queue every time.
+        let mut arrived: HashMap<u64, Finished> = HashMap::new();
+        while let Ok(f) = self.rx.try_recv() {
+            arrived.entry(f.id).or_insert(f);
+        }
+        if !arrived.is_empty() {
+            let mut again = Vec::new();
+            for t in std::mem::take(&mut self.active) {
+                match arrived.remove(&t.id) {
+                    None => self.active.push(t),
+                    Some(f) => again.extend(self.settle(t, f, retries, &mut out)),
+                }
+            }
+            // Retries go to the back, as before.
+            self.active.extend(again);
         }
         // speed: exponentially weighted moving average
         let now = Instant::now();
@@ -944,13 +1090,13 @@ fn remote_file_state(e: &crate::model::Entry, precision: TimePrecision) -> FileS
 /// Whether the remote target is still what the preview saw. `stat` answers most cases. When
 /// it disagrees, the parent's listing decides, as the scan used listings: `stat` doesn't
 /// see folders on S3 or most FTP servers, and FTP's SIZE/MDTM can differ from its LIST.
-async fn remote_matches(conn: &mut Conn, path: &str, expect: &Expect) -> Result<bool> {
+async fn remote_matches(conn: &mut (impl crate::remote::RemoteFs + ?Sized), path: &str, expect: &Expect) -> Result<bool> {
     Ok(matches(expect, &remote_target(conn, path, expect).await?))
 }
 
 /// What is at `path` now, as far as checking `expect` needs: `stat` answers when it agrees;
 /// otherwise the parent's listing (as the scan saw it) decides.
-async fn remote_target(conn: &mut Conn, path: &str, expect: &Expect) -> Result<Target> {
+async fn remote_target(conn: &mut (impl crate::remote::RemoteFs + ?Sized), path: &str, expect: &Expect) -> Result<Target> {
     let now = match conn.stat(path).await? {
         None => Target::Absent,
         Some(e) if e.is_dir() => Target::Dir,
@@ -958,6 +1104,14 @@ async fn remote_target(conn: &mut Conn, path: &str, expect: &Expect) -> Result<T
     };
     if matches(expect, &now) || *expect == Expect::Absent {
         return Ok(now); // for Absent, stat found something
+    }
+    // A file is there, its time just read another way: its own listing line, when the
+    // server can give one, is what the scan saw, without listing the whole folder.
+    if matches!(now, Target::File(_))
+        && let Ok(Some(e)) = conn.list_one(path).await
+        && !e.is_dir()
+    {
+        return Ok(Target::File(remote_file_state(&e, conn.mtime_precision())));
     }
     // A parent that can't be listed (e.g. gone) holds nothing the preview expected.
     let Ok((entries, complete)) = conn.list_for_sync(&rparent(path)).await else { return Ok(Target::Other) };
@@ -974,13 +1128,19 @@ async fn remote_target(conn: &mut Conn, path: &str, expect: &Expect) -> Result<T
 /// The state of a just-written remote file, as a sync record keeps it: as the next scan will
 /// see it. Without exact listing times (FTP without MLSD) that is the parent's listing, since
 /// `stat` (MDTM) can differ from LIST by the server's time zone; `stat` answers otherwise.
-async fn remote_state_after(conn: &mut Conn, path: &str) -> Option<FileState> {
+async fn remote_state_after(conn: &mut (impl crate::remote::RemoteFs + ?Sized), path: &str) -> Option<FileState> {
     let precision = conn.mtime_precision();
-    if precision != TimePrecision::Seconds
-        && let Ok((entries, _)) = conn.list_for_sync(&rparent(path)).await
-    {
-        let name = crate::model::rname(path);
-        return entries.iter().find(|e| e.name == name && !e.is_dir()).map(|e| remote_file_state(e, precision));
+    if precision != TimePrecision::Seconds {
+        // The file alone when the server can list it: the folder may hold thousands.
+        if let Ok(Some(e)) = conn.list_one(path).await
+            && !e.is_dir()
+        {
+            return Some(remote_file_state(&e, precision));
+        }
+        if let Ok((entries, _)) = conn.list_for_sync(&rparent(path)).await {
+            let name = crate::model::rname(path);
+            return entries.iter().find(|e| e.name == name && !e.is_dir()).map(|e| remote_file_state(e, precision));
+        }
     }
     match conn.stat(path).await {
         Ok(Some(e)) if !e.is_dir() => Some(remote_file_state(&e, precision)),
@@ -991,7 +1151,7 @@ async fn remote_state_after(conn: &mut Conn, path: &str) -> Option<FileState> {
 /// Delete a remote file, or a remote folder only if it is empty.
 async fn remote_delete(conn: &mut Conn, path: &str, dir: bool, expect: Option<&Expect>) -> Result<Outcome> {
     if let Some(e) = expect {
-        match remote_target(conn, path, e).await? {
+        match remote_target(conn.as_mut(), path, e).await? {
             now if matches(e, &now) => {}
             // On S3 a folder without a marker is gone once its files are: nothing left to do.
             Target::Absent if dir && *e == Expect::Dir => return Ok(Outcome::Done),
@@ -1199,7 +1359,7 @@ async fn run_with_conn(
                 return remote_mkdir(conn, pool, site_id, &job.remote, job.expect.as_ref(), job.sync).await;
             }
             if let Some(e) = &job.expect
-                && !remote_matches(conn, &job.remote, e).await?
+                && !remote_matches(conn.as_mut(), &job.remote, e).await?
             {
                 return Ok(changed());
             }
@@ -1269,7 +1429,7 @@ async fn run_with_conn(
                 let _ = conn.set_mtime(&remote_path, m).await;
             }
             if job.sync {
-                *target = remote_state_after(conn, &remote_path).await;
+                *target = remote_state_after(conn.as_mut(), &remote_path).await;
             }
             Ok(Outcome::Done)
         }
@@ -1327,6 +1487,10 @@ mod tests {
         stat_shift: i64,
         /// Stands for an FTP connection that stopped answering.
         dead: bool,
+        /// Can list a single file (FTP's `LIST name`).
+        single: bool,
+        /// Folder listings made.
+        lists: usize,
     }
 
     impl MemFs {
@@ -1344,6 +1508,7 @@ mod tests {
             Ok("/".into())
         }
         async fn list(&mut self, path: &str) -> Result<Vec<crate::model::Entry>> {
+            self.lists += 1;
             let prefix = format!("{}/", path.trim_end_matches('/'));
             let mut out = Vec::new();
             let mut dirs = BTreeSet::new();
@@ -1403,6 +1568,12 @@ mod tests {
         fn usable(&self) -> bool {
             !self.dead
         }
+        async fn list_one(&mut self, path: &str) -> Result<Option<crate::model::Entry>> {
+            if !self.single {
+                return Ok(None);
+            }
+            Ok(self.files.get(path).map(|&(size, m)| Self::entry(crate::model::rname(path), size, m)))
+        }
         async fn close(&mut self) {}
     }
 
@@ -1449,6 +1620,22 @@ mod tests {
         assert_eq!(r.ok(), Some(changed()));
     }
 
+    /// Checking a target against its preview on a LIST-only server: MDTM's exact time rarely
+    /// equals the listed one, so the file's own listing settles it, not its whole folder.
+    #[test]
+    fn a_listed_target_is_checked_without_listing_its_folder() {
+        use chrono::TimeZone;
+        let t = Local.with_ymd_and_hms(2024, 5, 1, 12, 30, 0).unwrap();
+        let was = FileState { size: 3, mtime: Some(t.timestamp()), precision: TimePrecision::Minutes };
+        let mut fs = MemFs { minutes: true, stat_shift: 3 * 3600, single: true, ..Default::default() };
+        fs.files.insert("/b/f".into(), (3, Some(t)));
+        assert!(block_on(remote_matches(&mut fs, "/b/f", &Expect::File(was))).unwrap());
+        assert_eq!(fs.lists, 0, "the folder was listed");
+        // Changed since the preview: still seen.
+        fs.files.insert("/b/f".into(), (4, Some(t)));
+        assert!(!block_on(remote_matches(&mut fs, "/b/f", &Expect::File(was))).unwrap());
+    }
+
     #[test]
     fn day_only_remote_time_still_matches_its_preview() {
         use chrono::TimeZone;
@@ -1458,7 +1645,7 @@ mod tests {
         let mut fs = MemFs { minutes: true, ..Default::default() };
         fs.files.insert("/b/f".into(), (3, Some(t.with_timezone(&Local))));
         let mut conn: Conn = Box::new(fs);
-        assert!(block_on(remote_matches(&mut conn, "/b/f", &Expect::File(was))).unwrap());
+        assert!(block_on(remote_matches(conn.as_mut(), "/b/f", &Expect::File(was))).unwrap());
     }
 
     #[test]
@@ -1470,13 +1657,21 @@ mod tests {
         // sees every uploaded file as changed on the server.
         let mut fs = MemFs { minutes: true, stat_shift: 3 * 3600, ..Default::default() };
         fs.files.insert("/b/f".into(), (3, Some(t)));
+        fs.files.insert("/b/other".into(), (9, Some(t)));
         let mut conn: Conn = Box::new(fs);
-        assert_eq!(block_on(remote_state_after(&mut conn, "/b/f")), Some(listed));
+        assert_eq!(block_on(remote_state_after(conn.as_mut(), "/b/f")), Some(listed));
+        // A server that can list the one file: same state, without listing the folder (with
+        // thousands of files, a folder listing after every upload took hours).
+        let mut fs = MemFs { minutes: true, stat_shift: 3 * 3600, single: true, ..Default::default() };
+        fs.files.insert("/b/f".into(), (3, Some(t)));
+        fs.files.insert("/b/other".into(), (9, Some(t)));
+        assert_eq!(block_on(remote_state_after(&mut fs, "/b/f")), Some(listed));
+        assert_eq!(fs.lists, 0, "the folder was listed");
         // Exact times (MLSD, SFTP, S3): stat answers.
         let mut fs = MemFs { stat_shift: 7, ..Default::default() };
         fs.files.insert("/b/f".into(), (3, Some(t)));
         let mut conn: Conn = Box::new(fs);
-        let got = block_on(remote_state_after(&mut conn, "/b/f")).unwrap();
+        let got = block_on(remote_state_after(conn.as_mut(), "/b/f")).unwrap();
         assert_eq!(got.mtime, Some(t.timestamp() + 7));
     }
     fn params(name: &str) -> Arc<ConnectParams> {
@@ -1514,6 +1709,97 @@ mod tests {
         })
     }
 
+    /// Cancelling or finishing tens of thousands of items must not shift the whole queue once
+    /// per item: that froze the window for tens of seconds.
+    #[test]
+    fn a_huge_queue_cancels_and_finishes_in_one_pass() {
+        const N: usize = 40_000;
+        let a = params("A");
+        let mut q = TransferQueue::default();
+        let ids: Vec<u64> = (0..N).map(|i| item(&mut q, &a, &format!("/f{i}"), After::Nothing)).collect();
+        // The first half finish, in no particular order.
+        for id in ids[..N / 2].iter().rev() {
+            q.tx.send(Finished { id: *id, result: Ok(Outcome::Done), target: None }).unwrap();
+        }
+        let started = Instant::now();
+        let done = q.poll(0);
+        assert_eq!(done.len(), N / 2);
+        assert_eq!(q.active.len(), N / 2);
+        assert_eq!(q.active[0].id, ids[N / 2], "the rest keep their order");
+        q.cancel_all();
+        assert!(q.active.is_empty());
+        let cancelled: Vec<u64> = q.failed.iter().filter(|t| t.status == Status::Cancelled).map(|t| t.id).collect();
+        assert_eq!(cancelled, ids[N / 2..], "cancelled in queue order");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn the_saved_queue_holds_each_site_once() {
+        let (a, b) = (params("A"), params("B"));
+        let mut q = TransferQueue::default();
+        for i in 0..3 {
+            item(&mut q, &a, &format!("/a{i}"), After::Nothing);
+            item(&mut q, &b, &format!("/b{i}"), After::Nothing);
+        }
+        let saved = q.snapshot();
+        assert_eq!(saved.items.len(), 6);
+        assert_eq!(saved.sites.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["A", "B"]);
+        assert!(saved.items.iter().all(|t| saved.sites.iter().any(|s| s.id == t.site)));
+        let bytes = queue_file_bytes(&saved).unwrap();
+        assert!(!bytes.contains(&b'\n'), "written compact");
+        assert!(!String::from_utf8(bytes).unwrap().contains("hunter2"));
+    }
+
+    #[test]
+    fn a_queue_file_from_an_earlier_version_still_loads() {
+        let a = params("A");
+        let mut q = TransferQueue::default();
+        item(&mut q, &a, "/one", After::Nothing);
+        item(&mut q, &a, "/two", After::Nothing);
+        // Earlier versions wrote a list with the whole site inside every item.
+        let new = serde_json::to_value(q.snapshot()).unwrap();
+        let site = new["sites"][0].clone();
+        let mut old = new["items"].clone();
+        for t in old.as_array_mut().unwrap() {
+            t["site"] = site.clone();
+        }
+        let loaded: SavedQueue = serde_json::from_value::<QueueFileIn>(old).unwrap().into();
+        assert_eq!(loaded.sites.len(), 1);
+        let mut r = TransferQueue::default();
+        r.restore(loaded, |s| {
+            assert_eq!(s.name, "A");
+            a.clone()
+        });
+        assert_eq!(r.active.iter().map(|t| t.remote.as_str()).collect::<Vec<_>>(), ["/one", "/two"]);
+    }
+
+    #[test]
+    fn a_damaged_queue_file_says_what_is_wrong() {
+        let e = serde_json::from_str::<QueueFileIn>(r#"{"sites": [], "items": [{"dir": "Upload"}]}"#).err().unwrap();
+        assert!(e.to_string().contains("missing field"), "{e}");
+        let e = serde_json::from_str::<QueueFileIn>(r#"[{"dir": "Upload"}]"#).err().unwrap();
+        assert!(e.to_string().contains("missing field"), "{e}");
+    }
+
+    #[test]
+    fn an_older_save_never_overwrites_a_newer_one() {
+        let w = crate::config::OrderedWriter::default();
+        let (first, second) = (w.ticket(), w.ticket());
+        let written = std::sync::Mutex::new(Vec::new());
+        w.write(second, || {
+            written.lock().unwrap().push("second");
+            Ok(())
+        })
+        .unwrap();
+        // The first save's thread ran late: it is dropped.
+        w.write(first, || {
+            written.lock().unwrap().push("first");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(*written.lock().unwrap(), ["second"]);
+    }
+
     #[test]
     fn saved_sync_info_roundtrips_without_run() {
         let a = params("A");
@@ -1527,9 +1813,9 @@ mod tests {
 
         // A queue file written before sync existed still loads.
         let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
-        old[0].as_object_mut().unwrap().remove("sync");
-        let old: Vec<SavedTransfer> = serde_json::from_value(old).unwrap();
-        assert_eq!(old[0].sync, None);
+        old["items"][0].as_object_mut().unwrap().remove("sync");
+        let old: SavedQueue = serde_json::from_value(old).unwrap();
+        assert_eq!(old.items[0].sync, None);
     }
 
     /// Retrying a sync item whose own earlier attempt already wrote to its target must not
@@ -1719,8 +2005,8 @@ mod tests {
         let saved = q.snapshot();
         let json = serde_json::to_string(&saved).unwrap();
         assert!(!json.contains("hunter2"), "password leaked into queue file");
-        assert_eq!(saved.len(), 3, "View/Edit downloads are not persisted");
-        let two = saved.iter().find(|s| s.remote == "/two").unwrap();
+        assert_eq!(saved.items.len(), 3, "View/Edit downloads are not persisted");
+        let two = saved.items.iter().find(|s| s.remote == "/two").unwrap();
         assert_eq!(two.state, SavedState::Queued);
         assert_eq!(two.forced, Some(OverwriteAction::Resume), "interrupted transfers resume");
 
@@ -1728,7 +2014,7 @@ mod tests {
         q.active[0].status = Status::Running;
         assert_eq!(q.persist_fingerprint(), fp);
 
-        let loaded: Vec<SavedTransfer> = serde_json::from_str(&json).unwrap();
+        let loaded: SavedQueue = serde_json::from_str(&json).unwrap();
         let mut r = TransferQueue::default();
         let b = params("B");
         r.restore(loaded, |_| b.clone());

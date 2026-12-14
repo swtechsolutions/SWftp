@@ -50,6 +50,11 @@ pub trait RemoteFs: Send {
     async fn list_for_sync(&mut self, path: &str) -> Result<(Vec<Entry>, bool)> {
         Ok((self.list(path).await?, true))
     }
+    /// One file's entry exactly as a sync listing of its folder shows it, when the server can
+    /// list a single file. `Ok(None)` means it can't (or not this name): list the folder.
+    async fn list_one(&mut self, _path: &str) -> Result<Option<Entry>> {
+        Ok(None)
+    }
     /// Returns `None` if the path does not exist.
     async fn stat(&mut self, path: &str) -> Result<Option<Entry>>;
     async fn mkdir(&mut self, path: &str) -> Result<()>;
