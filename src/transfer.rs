@@ -490,9 +490,15 @@ impl TransferQueue {
         // an "apply to all" answer must not carry over to the next download.
         *self.overwrite_all.lock() = [None, None];
         self.pool.made_dirs.lock().clear();
-        let ids: Vec<u64> = self.active.iter().map(|t| t.id).collect();
-        for id in ids {
-            self.cancel(id);
+        // One pass: running items are told to stop, queued ones move to the failed list.
+        for mut t in std::mem::take(&mut self.active) {
+            t.cancel.store(true, Ordering::Relaxed);
+            if t.status == Status::Queued {
+                t.status = Status::Cancelled;
+                self.failed.push(t);
+            } else {
+                self.active.push(t);
+            }
         }
     }
 
@@ -727,73 +733,91 @@ impl TransferQueue {
     }
 
     /// Process finished jobs and update speed estimates. Returns completed transfers.
-    pub fn poll(&mut self, retries: u32) -> Vec<Completed> {
-        let mut out = Vec::new();
-        while let Ok(f) = self.rx.try_recv() {
-            let Some(pos) = self.active.iter().position(|t| t.id == f.id) else { continue };
-            let mut t = self.active.remove(pos);
-            match f.result {
-                Ok(o) => {
-                    self.total_bytes_done += t.progress.load(Ordering::Relaxed);
-                    if let Some((local, remote)) = t.resolved.lock().take() {
-                        (t.local, t.remote) = (local, remote);
-                    }
-                    let skipped = match &o {
-                        Outcome::Done => None,
-                        Outcome::Skipped(s) => Some(s.clone()),
-                    };
-                    t.status = match o {
-                        Outcome::Done => Status::Done,
-                        Outcome::Skipped(s) => Status::Skipped(s),
-                    };
+    /// Records how one item ended. Returns it when it should be tried again.
+    fn settle(&mut self, mut t: Transfer, f: Finished, retries: u32, out: &mut Vec<Completed>) -> Option<Transfer> {
+        match f.result {
+            Ok(o) => {
+                self.total_bytes_done += t.progress.load(Ordering::Relaxed);
+                if let Some((local, remote)) = t.resolved.lock().take() {
+                    (t.local, t.remote) = (local, remote);
+                }
+                let skipped = match &o {
+                    Outcome::Done => None,
+                    Outcome::Skipped(s) => Some(s.clone()),
+                };
+                t.status = match o {
+                    Outcome::Done => Status::Done,
+                    Outcome::Skipped(s) => Status::Skipped(s),
+                };
+                out.push(Completed {
+                    id: t.id,
+                    dir: t.dir,
+                    ok: t.status == Status::Done,
+                    local: t.local.clone(),
+                    remote: t.remote.clone(),
+                    site: t.site.clone(),
+                    after: t.after,
+                    sync_run: t.sync.as_ref().and_then(|s| s.run),
+                    target: f.target,
+                    skipped,
+                    error: None,
+                });
+                t.speed = 0.0;
+                self.finished.push(t);
+                if self.finished.len() > 2000 {
+                    self.finished.drain(..500);
+                }
+            }
+            Err((msg, cancelled)) => {
+                t.prepare_resume();
+                if cancelled {
+                    t.status = Status::Cancelled;
+                    self.failed.push(t);
+                } else if t.attempts <= retries {
+                    // retry later, resuming where we stopped
+                    t.status = Status::Queued;
+                    return Some(t);
+                } else {
+                    t.status = Status::Failed(msg.clone());
+                    t.speed = 0.0;
                     out.push(Completed {
                         id: t.id,
                         dir: t.dir,
-                        ok: t.status == Status::Done,
+                        ok: false,
                         local: t.local.clone(),
                         remote: t.remote.clone(),
                         site: t.site.clone(),
                         after: t.after,
                         sync_run: t.sync.as_ref().and_then(|s| s.run),
-                        target: f.target,
-                        skipped,
-                        error: None,
+                        target: None,
+                        skipped: None,
+                        error: Some(msg),
                     });
-                    t.speed = 0.0;
-                    self.finished.push(t);
-                    if self.finished.len() > 2000 {
-                        self.finished.drain(..500);
-                    }
-                }
-                Err((msg, cancelled)) => {
-                    t.prepare_resume();
-                    if cancelled {
-                        t.status = Status::Cancelled;
-                        self.failed.push(t);
-                    } else if t.attempts <= retries {
-                        // retry later, resuming where we stopped
-                        t.status = Status::Queued;
-                        self.active.push(t);
-                    } else {
-                        t.status = Status::Failed(msg.clone());
-                        t.speed = 0.0;
-                        out.push(Completed {
-                            id: t.id,
-                            dir: t.dir,
-                            ok: false,
-                            local: t.local.clone(),
-                            remote: t.remote.clone(),
-                            site: t.site.clone(),
-                            after: t.after,
-                            sync_run: t.sync.as_ref().and_then(|s| s.run),
-                            target: None,
-                            skipped: None,
-                            error: Some(msg),
-                        });
-                        self.failed.push(t);
-                    }
+                    self.failed.push(t);
                 }
             }
+        }
+        None
+    }
+
+    pub fn poll(&mut self, retries: u32) -> Vec<Completed> {
+        let mut out = Vec::new();
+        // Gather what finished, then settle it in one pass over the queue: removing each item
+        // on its own shifted the whole queue every time.
+        let mut arrived: HashMap<u64, Finished> = HashMap::new();
+        while let Ok(f) = self.rx.try_recv() {
+            arrived.entry(f.id).or_insert(f);
+        }
+        if !arrived.is_empty() {
+            let mut again = Vec::new();
+            for t in std::mem::take(&mut self.active) {
+                match arrived.remove(&t.id) {
+                    None => self.active.push(t),
+                    Some(f) => again.extend(self.settle(t, f, retries, &mut out)),
+                }
+            }
+            // Retries go to the back, as before.
+            self.active.extend(again);
         }
         // speed: exponentially weighted moving average
         let now = Instant::now();
@@ -1512,6 +1536,30 @@ mod tests {
             remote_mtime: None,
             sync: Some(SyncInfo { run: Some(7), expect }),
         })
+    }
+
+    /// Cancelling or finishing tens of thousands of items must not shift the whole queue once
+    /// per item: that froze the window for tens of seconds.
+    #[test]
+    fn a_huge_queue_cancels_and_finishes_in_one_pass() {
+        const N: usize = 40_000;
+        let a = params("A");
+        let mut q = TransferQueue::default();
+        let ids: Vec<u64> = (0..N).map(|i| item(&mut q, &a, &format!("/f{i}"), After::Nothing)).collect();
+        // The first half finish, in no particular order.
+        for id in ids[..N / 2].iter().rev() {
+            q.tx.send(Finished { id: *id, result: Ok(Outcome::Done), target: None }).unwrap();
+        }
+        let started = Instant::now();
+        let done = q.poll(0);
+        assert_eq!(done.len(), N / 2);
+        assert_eq!(q.active.len(), N / 2);
+        assert_eq!(q.active[0].id, ids[N / 2], "the rest keep their order");
+        q.cancel_all();
+        assert!(q.active.is_empty());
+        let cancelled: Vec<u64> = q.failed.iter().filter(|t| t.status == Status::Cancelled).map(|t| t.id).collect();
+        assert_eq!(cancelled, ids[N / 2..], "cancelled in queue order");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "took {:?}", started.elapsed());
     }
 
     #[test]
