@@ -23,18 +23,23 @@ type Stream = AsyncRustlsFtpStream;
 /// Runs one FTP command within the connection's timeout (`$c.timeout`). A command with no
 /// answer in time marks the connection dead (`$c.dead`): its late reply would be read as the
 /// next command's answer, so nothing more is sent on it.
+/// `ftp!(c, call, limit)` allows `limit` instead (see `FtpFs::long`).
 macro_rules! ftp {
-    ($c:expr, $call:expr) => {{
+    ($c:expr, $call:expr) => {
+        ftp!($c, $call, $c.timeout)
+    };
+    ($c:expr, $call:expr, $limit:expr) => {{
         if $c.dead {
             Err(FtpError::ConnectionError(std::io::Error::new(std::io::ErrorKind::NotConnected, "the server stopped answering earlier")))
         } else {
-            match tokio::time::timeout($c.timeout, $call).await {
+            let limit: Duration = $limit;
+            match tokio::time::timeout(limit, $call).await {
                 Ok(r) => r,
                 Err(_) => {
                     $c.dead = true;
                     Err(FtpError::ConnectionError(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
-                        format!("the server didn't answer within {} s", $c.timeout.as_secs().max(1)),
+                        format!("the server didn't answer within {} s", limit.as_secs().max(1)),
                     )))
                 }
             }
@@ -53,7 +58,8 @@ pub struct FtpFs {
     label: String,
     /// How long a command may wait for its answer; data may stall for twice this.
     timeout: Duration,
-    /// A command timed out or the data stopped: the connection is not used again.
+    /// A command got no answer in time (or ABOR didn't): its reply may still come, so the
+    /// connection is not used again.
     dead: bool,
 }
 
@@ -273,6 +279,13 @@ impl FtpFs {
         Ok(Self { s, mlsd, list_a: None, ascii: false, be: be.clone(), label, timeout: be.timeout(), dead: false })
     }
 
+    /// The limit for a whole listing (a huge folder on a slow line) and for the replies that
+    /// start and end a transfer (a server may take long to open a file, or to store one
+    /// before it answers 226).
+    fn long(&self) -> Duration {
+        (self.timeout * 10).max(Duration::from_secs(300))
+    }
+
     /// Switch between ASCII (TYPE A) and binary (TYPE I) when needed.
     async fn set_ascii(&mut self, ascii: bool) -> Result<()> {
         if self.ascii != ascii {
@@ -342,15 +355,17 @@ impl FtpFs {
     async fn list_lines(&mut self, path: &str) -> Result<(Vec<String>, bool)> {
         ftp!(self, self.s.cwd(path)).with_context(|| format!("Could not change directory to {path}"))?;
         if self.mlsd {
-            match ftp!(self, self.s.mlsd(None)) {
+            match ftp!(self, self.s.mlsd(None), self.long()) {
                 Ok(lines) => return Ok((lines, true)),
+                // No answer at all is not a reason to give up MLSD: report it as it is.
+                Err(e) if self.dead => return Err(e.into()),
                 Err(e) => {
                     self.be.log(LogLevel::Status, &self.label, format!("MLSD failed ({e}), using LIST"));
                     self.mlsd = false;
                 }
             }
         }
-        Ok((ftp!(self, self.s.list(None))?, false))
+        Ok((ftp!(self, self.s.list(None), self.long())?, false))
     }
 
     /// Like [`Self::list_lines`], but a plain LIST (which hides dot files) is never used: without
@@ -358,8 +373,10 @@ impl FtpFs {
     async fn list_lines_for_sync(&mut self, path: &str) -> Result<(Vec<String>, bool)> {
         ftp!(self, self.s.cwd(path)).with_context(|| format!("Could not change directory to {path}"))?;
         if self.mlsd {
-            match ftp!(self, self.s.mlsd(None)) {
+            match ftp!(self, self.s.mlsd(None), self.long()) {
                 Ok(lines) => return Ok((lines, true)),
+                // No answer at all is not a reason to give up MLSD: report it as it is.
+                Err(e) if self.dead => return Err(e.into()),
                 Err(e) => {
                     self.be.log(LogLevel::Status, &self.label, format!("MLSD failed ({e}), using LIST"));
                     self.mlsd = false;
@@ -367,11 +384,11 @@ impl FtpFs {
             }
         }
         match self.list_a {
-            Some(true) => Ok((ftp!(self, self.s.list(Some("-a")))?, false)),
+            Some(true) => Ok((ftp!(self, self.s.list(Some("-a")), self.long())?, false)),
             Some(false) => bail!(NO_HIDDEN_LISTING),
             None => {
-                let plain = ftp!(self, self.s.list(None))?;
-                let (verdict, with_a) = judge_list_a(&plain, ftp!(self, self.s.list(Some("-a"))))?;
+                let plain = ftp!(self, self.s.list(None), self.long())?;
+                let (verdict, with_a) = judge_list_a(&plain, ftp!(self, self.s.list(Some("-a")), self.long()))?;
                 match verdict {
                     ListA::Untrusted => {
                         self.list_a = Some(false);
@@ -467,6 +484,9 @@ impl RemoteFs for FtpFs {
         match ftp!(self, self.s.size(path)) {
             Ok(size) => {
                 let modified = ftp!(self, self.s.mdtm(path)).ok().and_then(jiff_to_local);
+                if self.dead {
+                    bail!("The server stopped answering while checking {path}");
+                }
                 Ok(Some(Entry {
                     name: crate::model::rname(path).to_string(),
                     kind: EntryKind::File,
@@ -476,6 +496,8 @@ impl RemoteFs for FtpFs {
                     owner: None,
                 }))
             }
+            // A refused SIZE means no such file; no answer means nothing is known.
+            Err(e) if self.dead => Err(anyhow!("The server stopped answering while checking {path}: {e}")),
             Err(_) => Ok(None),
         }
     }
@@ -521,11 +543,11 @@ impl RemoteFs for FtpFs {
         self.be.log(LogLevel::Command, &self.label, format!("RETR {remote}"));
         // Opened at the first byte: a RETR the server refuses leaves the local file as it was.
         let mut file = crate::backend::LazyFile::new(local, offset);
-        let mut stream = ftp!(self, self.s.retr_as_stream(remote))?;
-        let r = stall_guard(pump_eol(&mut stream, &mut file, ctl, eol), &ctl.progress, self.timeout * 2).await;
+        let mut stream = ftp!(self, self.s.retr_as_stream(remote), self.long())?;
+        let r = stall_guard(pump_eol(&mut stream, &mut file, ctl, eol), ctl, Some(self.timeout * 2)).await;
         match r {
             Ok(_) => {
-                ftp!(self, stream.finish())?;
+                ftp!(self, stream.finish(), self.long())?;
                 file.finish().await?;
                 Ok(())
             }
@@ -544,15 +566,15 @@ impl RemoteFs for FtpFs {
         let mut stream = if offset > 0 {
             file.seek(std::io::SeekFrom::Start(offset)).await?;
             self.be.log(LogLevel::Command, &self.label, format!("APPE {remote}"));
-            ftp!(self, self.s.append_with_stream(remote))?
+            ftp!(self, self.s.append_with_stream(remote), self.long())?
         } else {
             self.be.log(LogLevel::Command, &self.label, format!("STOR {remote}"));
-            ftp!(self, self.s.put_with_stream(remote))?
+            ftp!(self, self.s.put_with_stream(remote), self.long())?
         };
-        let r = stall_guard(pump_eol(&mut file, &mut stream, ctl, eol), &ctl.progress, self.timeout * 2).await;
+        let r = stall_guard(pump_eol(&mut file, &mut stream, ctl, eol), ctl, Some(self.timeout * 2)).await;
         match r {
             Ok(_) => {
-                ftp!(self, stream.finish())?;
+                ftp!(self, stream.finish(), self.long())?;
                 Ok(())
             }
             Err(e) => {
@@ -575,6 +597,10 @@ impl RemoteFs for FtpFs {
 
     async fn keepalive(&mut self) -> Result<()> {
         Ok(ftp!(self, self.s.noop())?)
+    }
+
+    fn usable(&self) -> bool {
+        !self.dead
     }
 
     async fn close(&mut self) {
@@ -655,6 +681,16 @@ mod tests {
         // A late reply would be read as the next command's answer: nothing else is sent.
         let r: Result<u8, FtpError> = rt.block_on(async { ftp!(c, async { Ok(1) }) });
         assert!(r.is_err());
+
+        // A listing or a transfer's start and end get a longer limit than plain commands.
+        let mut slow = Limits { timeout: Duration::from_millis(30), dead: false };
+        let late = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok::<u8, FtpError>(2)
+        };
+        let r: Result<u8, FtpError> = rt.block_on(async { ftp!(slow, late, Duration::from_millis(500)) });
+        assert_eq!(r.unwrap(), 2);
+        assert!(!slow.dead);
 
         let mut ok = Limits { timeout: Duration::from_millis(50), dead: false };
         let r: Result<u8, FtpError> = rt.block_on(async { ftp!(ok, async { Ok(1) }) });

@@ -74,6 +74,11 @@ pub trait RemoteFs: Send {
         crate::sync::TimePrecision::Seconds
     }
     async fn keepalive(&mut self) -> Result<()>;
+    /// False once the connection must not be used again (an FTP command got no answer in
+    /// time): it is then never kept for reuse, even after a job that otherwise succeeded.
+    fn usable(&self) -> bool {
+        true
+    }
     async fn close(&mut self);
 }
 

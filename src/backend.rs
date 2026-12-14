@@ -397,22 +397,33 @@ fn schedule_pause(ctl: &TransferCtl, n: usize, pause: &mut Pause) {
     }
 }
 
-/// Runs a transfer's data phase, failing it when no data has moved (`progress` unchanged) for
-/// `limit`: a connection that silently died would otherwise wait forever. The caller must
-/// not reuse the connection after this error.
-pub async fn stall_guard<T>(fut: impl Future<Output = Result<T>>, progress: &AtomicU64, limit: Duration) -> Result<T> {
+/// How long a transfer under a speed limit may wait for its turn: the limit is shared by all
+/// transfers in a direction, so at a low rate each can go a long time without a chunk.
+const LIMITED_STALL: Duration = Duration::from_secs(300);
+
+/// Runs a transfer's data phase. Cancel ends it within a quarter second, even while it waits
+/// on the network. With a `limit`, it fails when no data has moved (`ctl.progress` unchanged)
+/// for that long (at least [`LIMITED_STALL`] under a speed limit): a connection that silently
+/// died would otherwise wait forever. The caller must not reuse the connection after either.
+pub async fn stall_guard<T>(fut: impl Future<Output = Result<T>>, ctl: &TransferCtl, limit: Option<Duration>) -> Result<T> {
+    let limit = limit.map(|l| if ctl.limiter.is_some() { l.max(LIMITED_STALL) } else { l });
+    let tick = limit.map_or(Duration::from_millis(250), |l| (l / 4).clamp(Duration::from_millis(10), Duration::from_millis(250)));
     let mut fut = std::pin::pin!(fut);
-    let tick = (limit / 4).max(Duration::from_millis(10));
-    let mut last = progress.load(Ordering::Relaxed);
+    let mut last = ctl.progress.load(Ordering::Relaxed);
     let mut since = tokio::time::Instant::now();
     loop {
         tokio::select! {
             r = &mut fut => return r,
             _ = tokio::time::sleep(tick) => {
-                let now = progress.load(Ordering::Relaxed);
+                if ctl.cancelled() {
+                    bail!(Cancelled);
+                }
+                let now = ctl.progress.load(Ordering::Relaxed);
                 if now != last {
                     (last, since) = (now, tokio::time::Instant::now());
-                } else if since.elapsed() >= limit {
+                } else if let Some(limit) = limit
+                    && since.elapsed() >= limit
+                {
                     bail!("No data moved for {} s: the connection seems to have stopped", limit.as_secs().max(1));
                 }
             }
@@ -594,24 +605,53 @@ mod tests {
         tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap()
     }
 
+    fn ctl() -> TransferCtl {
+        TransferCtl { progress: Arc::new(AtomicU64::new(0)), cancel: Arc::new(AtomicBool::new(false)), limiter: None, ascii: false }
+    }
+
     #[test]
     fn stall_guard_passes_results_through() {
-        let progress = AtomicU64::new(0);
-        assert_eq!(rt().block_on(stall_guard(async { Ok(7) }, &progress, Duration::from_millis(50))).unwrap(), 7);
-        let e = rt().block_on(stall_guard(async { Err::<(), _>(anyhow::anyhow!("refused")) }, &progress, Duration::from_millis(50)));
+        let c = ctl();
+        assert_eq!(rt().block_on(stall_guard(async { Ok(7) }, &c, Some(Duration::from_millis(50)))).unwrap(), 7);
+        let e = rt().block_on(stall_guard(async { Err::<(), _>(anyhow::anyhow!("refused")) }, &c, Some(Duration::from_millis(50))));
         assert_eq!(e.unwrap_err().to_string(), "refused");
     }
 
     #[test]
     fn stall_guard_stops_a_transfer_that_moves_no_data() {
-        let progress = AtomicU64::new(0);
-        let e = rt().block_on(stall_guard(std::future::pending::<Result<()>>(), &progress, Duration::from_millis(80))).unwrap_err();
+        let e = rt().block_on(stall_guard(std::future::pending::<Result<()>>(), &ctl(), Some(Duration::from_millis(80)))).unwrap_err();
         assert!(e.to_string().contains("No data"), "{e}");
     }
 
     #[test]
+    fn cancel_stops_a_stuck_transfer_at_once() {
+        let c = ctl();
+        c.cancel.store(true, Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        // No stall limit (an S3 upload), or a long one: Cancel still ends it within a tick.
+        for limit in [None, Some(Duration::from_secs(600))] {
+            let e = rt().block_on(stall_guard(std::future::pending::<Result<()>>(), &c, limit)).unwrap_err();
+            assert!(e.downcast_ref::<Cancelled>().is_some(), "{e}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_speed_limit_gives_a_transfer_more_time_between_chunks() {
+        let mut c = ctl();
+        c.limiter = Some(Arc::new(RateLimiter::new(1024)));
+        // With a limit the transfer may wait its turn for longer than the plain stall limit.
+        let quiet = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok("done")
+        };
+        assert_eq!(rt().block_on(stall_guard(quiet, &c, Some(Duration::from_millis(80)))).unwrap(), "done");
+    }
+
+    #[test]
     fn stall_guard_lets_a_slow_but_moving_transfer_finish() {
-        let progress = Arc::new(AtomicU64::new(0));
+        let c = ctl();
+        let progress = c.progress.clone();
         let p = progress.clone();
         let slow = async move {
             // 300 ms in all, against a 100 ms limit: each 40 ms step moves some data.
@@ -621,7 +661,7 @@ mod tests {
             }
             Ok("done")
         };
-        assert_eq!(rt().block_on(stall_guard(slow, &progress, Duration::from_millis(100))).unwrap(), "done");
+        assert_eq!(rt().block_on(stall_guard(slow, &c, Some(Duration::from_millis(100)))).unwrap(), "done");
     }
 
     #[test]

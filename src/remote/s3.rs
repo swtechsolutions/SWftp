@@ -23,10 +23,13 @@ use s3::BucketConfiguration;
 use super::proxy::ProxyConfig;
 use super::{Capabilities, ConnectParams, RemoteFs};
 use crate::backend::{Backend, LogLevel, ProgressReader, ProgressWriter, TransferCtl, stall_guard};
-
-/// How long one upload request (one part of up to 8 MiB) may take: about 9 KB/s.
-const UPLOAD_PART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 use crate::model::{Entry, EntryKind, LogonType, rname};
+
+/// How long one upload request (one part of up to 8 MiB) may take: about 18 KB/s per file,
+/// with [`UPLOAD_PARTS_AT_ONCE`] parts sharing the line.
+const UPLOAD_PART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// Parts of one file uploaded at the same time.
+const UPLOAD_PARTS_AT_ONCE: usize = 2;
 
 pub struct S3Fs {
     region: Region,
@@ -369,7 +372,7 @@ impl RemoteFs for S3Fs {
                 bucket.get_object_to_writer(&key, &mut w).await.map_err(s3err)
             }
         };
-        let r = stall_guard(get, &ctl.progress, self.be.timeout() * 2).await;
+        let r = stall_guard(get, ctl, Some(self.be.timeout() * 2)).await;
         if ctl.cancelled() {
             bail!(crate::backend::Cancelled);
         }
@@ -383,17 +386,20 @@ impl RemoteFs for S3Fs {
         if key.is_empty() {
             bail!("Files must be uploaded into a bucket");
         }
-        // Each request sends up to one 8 MiB part, read ahead of time, so progress doesn't show
-        // a stalled part: the limit is per request, long enough for a part on a slow line.
+        // Each request sends one part of up to 8 MiB, read ahead of time, so progress doesn't
+        // show a stalled part: the limit is per request instead. Two parts at a time (the
+        // library would send up to ten) keep each part's share of a slow line large enough.
         bucket.request_timeout = Some(UPLOAD_PART_TIMEOUT);
         self.be.log(LogLevel::Command, &self.label, format!("PutObject {key}"));
         let file = tokio::fs::File::open(local).await.with_context(|| format!("Cannot open {}", local.display()))?;
         let mut r = ProgressReader::new(file, ctl.clone());
-        let res = bucket.put_object_stream(&mut r, &key).await;
+        let put = async { bucket.put_object_stream_builder(&key).with_max_concurrent_chunks(UPLOAD_PARTS_AT_ONCE).execute_stream(&mut r).await.map_err(s3err) };
+        // No stall limit (see above), but Cancel still ends it at once.
+        let res = stall_guard(put, ctl, None).await;
         if ctl.cancelled() {
             bail!(crate::backend::Cancelled);
         }
-        res.map_err(s3err)?;
+        res?;
         Ok(())
     }
 
