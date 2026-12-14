@@ -160,7 +160,27 @@ struct EditedFile {
     remote: String,
     site: Arc<ConnectParams>,
     mtime: Option<SystemTime>,
+    /// The time the file had when last sent (queued for upload), or when downloaded.
+    sent: Option<SystemTime>,
     prompting: bool,
+    /// False after "Stop watching": no more questions, but the file is still known, so
+    /// quitting keeps it if it holds changes not sent.
+    watching: bool,
+}
+
+impl EditedFile {
+    /// Whether to look for changes and ask about them.
+    fn wants_check(&self) -> bool {
+        self.watching && !self.prompting
+    }
+}
+
+/// "Stop watching" on edit `idx`.
+fn stop_watching(edits: &mut [EditedFile], idx: usize) {
+    if let Some(e) = edits.get_mut(idx) {
+        e.watching = false;
+        e.prompting = false;
+    }
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -211,6 +231,9 @@ pub struct SwApp {
     /// The graphics adapter drawing the window, for the About box.
     graphics: String,
     temp_root: PathBuf,
+    /// The View/Edit folders this instance made under `temp_root` (others belong to other
+    /// running instances, or to uploads restored at the next start).
+    edit_dirs: Vec<PathBuf>,
     autoshot: Option<crate::ui::screenshot::AutoShot>,
     auto_download: Option<String>,
     /// Files dropped from Explorer onto the local pane are copied on a background thread;
@@ -311,6 +334,7 @@ impl SwApp {
                 _ => "unknown".into(),
             },
             temp_root,
+            edit_dirs: Vec::new(),
             autoshot: crate::ui::screenshot::AutoShot::from_env(),
             auto_download: std::env::var("SWFTP_AUTODOWNLOAD").ok(),
             local_copies: std::sync::mpsc::channel(),
@@ -847,6 +871,10 @@ impl SwApp {
         for name in names {
             let Some(e) = tab.remote.entry(name).cloned() else { continue };
             let remote = rjoin(&tab.remote.path, &e.name);
+            let Some(local) = local::join_rel(&local_dir, &e.name) else {
+                self.be.log(LogLevel::Error, "SWftp", unsafe_name_skipped(&remote));
+                continue;
+            };
             if e.is_dir() {
                 roots.push((remote, true));
             } else {
@@ -854,7 +882,7 @@ impl SwApp {
                 self.queue.add(NewTransfer {
                     dir: Direction::Download,
                     kind: Kind::File,
-                    local: local_dir.join(&e.name),
+                    local,
                     remote,
                     size: e.size,
                     site: site.clone(),
@@ -941,6 +969,7 @@ impl SwApp {
             self.notify(format!("Cannot create temp folder: {e}"), true);
             return;
         }
+        self.edit_dirs.push(dir.clone());
         self.queue_download(idx, &[name.to_string()], After::Edit, Some(dir));
     }
 
@@ -982,7 +1011,7 @@ impl SwApp {
                     if c.after == After::Edit {
                         self.open_local_file(&c.local);
                         let mtime = std::fs::metadata(&c.local).and_then(|m| m.modified()).ok();
-                        self.edits.push(EditedFile { local: c.local.clone(), remote: c.remote.clone(), site: c.site.clone(), mtime, prompting: false });
+                        self.edits.push(EditedFile { local: c.local.clone(), remote: c.remote.clone(), site: c.site.clone(), mtime, sent: mtime, prompting: false, watching: true });
                         continue;
                     }
                     let parent = c.local.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
@@ -1032,7 +1061,7 @@ impl SwApp {
             self.last_edit_check = Instant::now();
             if self.dialog.is_none() {
                 for (i, e) in self.edits.iter_mut().enumerate() {
-                    if e.prompting {
+                    if !e.wants_check() {
                         continue;
                     }
                     let m = std::fs::metadata(&e.local).and_then(|m| m.modified()).ok();
@@ -1141,7 +1170,7 @@ impl SwApp {
         let Some(SyncState::Scanning(s)) = self.sync.take() else { return };
         let Scan { req, site, local, remote, .. } = s;
         let (local, remote) = (local.unwrap_or_default(), remote.unwrap_or_default());
-        let prepared = sync_run::prepare(site.site.id, &req.local_root, &req.remote_root, req.effective_options(), local, remote);
+        let prepared = sync_run::prepare(&site.site, &req.local_root, &req.remote_root, req.effective_options(), local, remote);
         if let (Some(path), Some(why)) = (&prepared.record_path, &prepared.record_problem) {
             self.be.log(LogLevel::Error, "SWftp", format!("Sync record {}: {why}", path.display()));
         }
@@ -1399,10 +1428,10 @@ impl SwApp {
                     if !req.seen.insert(it.remote.clone()) {
                         continue;
                     }
-                    let mut local = req.local_dir.clone();
-                    for part in it.rel.split('/').filter(|p| !p.is_empty()) {
-                        local.push(part);
-                    }
+                    let Some(local) = local::join_rel(&req.local_dir, &it.rel) else {
+                        self.be.log(LogLevel::Error, "SWftp", unsafe_name_skipped(&it.remote));
+                        continue;
+                    };
                     self.queue.add(NewTransfer {
                         dir: Direction::Download,
                         kind: if it.is_dir { Kind::Mkdir } else { Kind::File },
@@ -2890,6 +2919,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                 Some(true) => {
                     if let Some(e) = self.edits.get_mut(idx) {
                         e.prompting = false;
+                        e.sent = e.mtime;
                         let (local, remote, site) = (e.local.clone(), e.remote.clone(), e.site.clone());
                         let size = std::fs::metadata(&local).map(|m| m.len()).unwrap_or(0);
                         self.queue.add(NewTransfer {
@@ -2911,11 +2941,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                         e.prompting = false;
                     }
                 }
-                None => {
-                    if idx < self.edits.len() {
-                        self.edits.remove(idx);
-                    }
-                }
+                None => stop_watching(&mut self.edits, idx),
             },
             _ => {}
         }
@@ -3250,10 +3276,14 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
             let local_dir = PathBuf::from(&self.tabs[idx].local.path);
             if let Some(site) = self.tabs[idx].site.clone() {
                 for it in items.into_iter().filter(|i| !i.is_dir) {
+                    let Some(local) = local::join_rel(&local_dir, rname(&it.remote)) else {
+                        self.be.log(LogLevel::Error, "SWftp", unsafe_name_skipped(&it.remote));
+                        continue;
+                    };
                     self.queue.add(NewTransfer {
                         dir: Direction::Download,
                         kind: Kind::File,
-                        local: local_dir.join(rname(&it.remote)),
+                        local,
                         remote: it.remote,
                         size: it.size,
                         site: site.clone(),
@@ -3480,12 +3510,23 @@ impl eframe::App for SwApp {
                 log::warn!("{msg}");
             }
         }
+        // Kept: what the saved queue still needs (an edited file's upload, run after the
+        // restart), and edits not sent yet (saved but not noticed, being asked about, or
+        // declined), so quitting never throws away the user's changes.
+        let mut keep: Vec<PathBuf> = self.queue.snapshot().into_iter().map(|t| t.local).collect();
+        for e in &self.edits {
+            if edit_unsent(std::fs::metadata(&e.local).and_then(|m| m.modified()).ok(), e.sent) {
+                keep.push(e.local.clone());
+            }
+        }
         self.queue.cancel_all();
         let pool = self.queue.pool.clone();
         let _ = self._rt.block_on(async move {
             tokio::time::timeout(std::time::Duration::from_secs(2), pool.close_all()).await
         });
-        let _ = std::fs::remove_dir_all(&self.temp_root);
+        for dir in edit_dirs_to_remove(&self.edit_dirs, &keep) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -3525,6 +3566,24 @@ fn keep_runtime_fields(draft: &mut Settings, current: &Settings) {
     draft.last_update_check = current.last_update_check;
     draft.skipped_version = current.skipped_version.clone();
     draft.update_seen = current.update_seen.clone();
+}
+
+/// The View/Edit folders to remove on quitting: this instance's own (`dirs`), except those
+/// holding a file in `keep`.
+fn edit_dirs_to_remove(dirs: &[PathBuf], keep: &[PathBuf]) -> Vec<PathBuf> {
+    dirs.iter().filter(|d| !keep.iter().any(|q| q.starts_with(d))).cloned().collect()
+}
+
+/// An edited file holds changes not sent to the server: its time now differs from when it
+/// was downloaded or last queued for upload.
+fn edit_unsent(now: Option<SystemTime>, sent: Option<SystemTime>) -> bool {
+    now.is_some() && now != sent
+}
+
+/// The log line for a server item left out of a download because its name can't be used as a
+/// local name without leaving the folder.
+fn unsafe_name_skipped(remote: &str) -> String {
+    format!("Skipped {remote}: its name can't be used for a file or folder on Windows")
 }
 
 fn update_bar_text(latest: &str, current: &str) -> String {
@@ -3584,6 +3643,34 @@ mod tests {
         assert_eq!(draft.update_seen, "0.6.0");
         assert_eq!(draft.recent.len(), 1);
         assert!(!draft.check_updates, "the user's own change stays");
+    }
+    #[test]
+    fn quitting_keeps_edit_folders_a_saved_upload_still_needs() {
+        let root = Path::new("C:/tmp/swftp-edit");
+        let (a, b) = (root.join("a"), root.join("b"));
+        // b's edited file is queued for upload, to run after the restart.
+        let queued = vec![b.join("page.html"), PathBuf::from("C:/work/other.txt")];
+        assert_eq!(edit_dirs_to_remove(&[a.clone(), b], &queued), vec![a]);
+        assert!(edit_dirs_to_remove(&[], &queued).is_empty(), "another instance's folders are never listed");
+    }
+    #[test]
+    fn an_edit_is_unsent_until_its_upload_is_queued() {
+        let t = |s| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(s));
+        assert!(!edit_unsent(t(1), t(1)), "as downloaded, or as last queued for upload");
+        assert!(edit_unsent(t(2), t(1)), "saved since");
+        assert!(!edit_unsent(None, t(1)), "gone already");
+    }
+    #[test]
+    fn stop_watching_ends_the_questions_but_keeps_the_edit() {
+        let t = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1));
+        let site = Arc::new(ConnectParams { site: Site::default(), password: String::new() });
+        let mut edits = vec![EditedFile { local: "C:/t/a/x.txt".into(), remote: "/x.txt".into(), site, mtime: t, sent: t, prompting: true, watching: true }];
+        assert!(!edits[0].wants_check(), "already being asked about");
+        stop_watching(&mut edits, 0);
+        assert_eq!(edits.len(), 1, "still known, so quitting keeps unsent changes");
+        assert!(!edits[0].wants_check(), "and never asked about again");
+        edits[0].prompting = false;
+        assert!(!edits[0].wants_check());
     }
     #[test]
     fn update_bar_text_names_both_versions() {

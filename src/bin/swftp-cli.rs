@@ -26,6 +26,8 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const STOP_DRAIN: Duration = Duration::from_secs(1);
 
 fn main() {
+    // A damaged settings or sites file is left for the app to report and set aside.
+    config::leave_damaged_files();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = cli::run_guarded(|| run(&args));
     std::process::exit(code);
@@ -43,7 +45,11 @@ fn run(args: &[String]) -> i32 {
             0
         }
         Ok(Command::List) => {
-            let lines = cli::list_lines(&SiteStore::load());
+            let sites = SiteStore::load();
+            for w in config::take_load_warnings() {
+                eprintln!("swftp-cli: {w}");
+            }
+            let lines = cli::list_lines(&sites);
             if lines.is_empty() {
                 println!("No sync jobs are saved. Save one in the app: Sync, then Save as job.");
             }
@@ -152,6 +158,11 @@ fn sync(name: &str, dry_run: bool, allow_mass_delete: bool) -> i32 {
     };
     let settings = Settings::load();
     let sites = SiteStore::load();
+    // Unattended, a run on settings or sites it couldn't read is refused rather than guessed.
+    let warnings = config::take_load_warnings();
+    if !warnings.is_empty() {
+        return refuse(&mut file, &warnings.join("\n"));
+    }
     let (site, job) = match cli::find_job(&sites, name) {
         Ok(found) => found,
         Err(e) => return refuse(&mut file, &e),
@@ -331,7 +342,7 @@ fn sync_job(
     };
 
     // Plan, as the app does: two-way never deletes by the "delete" option.
-    let prepared = sync_run::prepare(site.id, &local_root, remote_root, job.options.effective(), local, remote);
+    let prepared = sync_run::prepare(site, &local_root, remote_root, job.options.effective(), local, remote);
     if let (Some(path), Some(why)) = (&prepared.record_path, &prepared.record_problem) {
         out.error(&cli::unreadable_record_warning(&path.display().to_string(), why, dry_run));
     }

@@ -65,6 +65,10 @@ pub struct Record {
     /// Folders present on both sides.
     #[serde(default)]
     pub dirs: BTreeSet<String>,
+    /// The server the record was made with ([`crate::config::Site::endpoint`]); empty in
+    /// records from before it was noted.
+    #[serde(default)]
+    pub endpoint: String,
 }
 
 impl Record {
@@ -144,11 +148,7 @@ pub fn save_record(path: &Path, r: &Record) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, serde_json::to_string(r)?)?;
-    std::fs::rename(&tmp, path)?;
+    crate::config::write_atomic(path, serde_json::to_string(r)?.as_bytes())?;
     Ok(())
 }
 
@@ -287,10 +287,8 @@ pub fn record_at_start(old: Option<&Record>, plan: &Plan, local: &Tree, remote: 
             dirs.insert(fold(k), k.clone());
         }
     }
-    Record {
-        files: files.into_values().collect(),
-        dirs: dirs.into_values().collect(),
-    }
+    // The run notes its server (`Run::start`).
+    Record { files: files.into_values().collect(), dirs: dirs.into_values().collect(), endpoint: String::new() }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1441,6 +1439,7 @@ mod tests {
                 .map(|(k, l, r)| (k.to_string(), (*l, *r)))
                 .collect(),
             dirs: BTreeSet::new(),
+            endpoint: String::new(),
         }
     }
 

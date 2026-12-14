@@ -643,7 +643,10 @@ impl Pane {
     }
 
     fn keyboard_nav(&mut self, ui: &egui::Ui, actions: &mut Vec<PaneAction>) {
-        if ui.ctx().egui_wants_keyboard_input() || self.view.is_empty() {
+        // A dialog (confirm delete, password, host key) has the keyboard: Enter there must not
+        // also open or transfer the selected row.
+        let behind_dialog = !ui.ctx().memory(|m| m.allows_interaction(ui.layer_id()));
+        if behind_dialog || ui.ctx().egui_wants_keyboard_input() || self.view.is_empty() {
             return;
         }
         let (down, up, home, end, pgdn, pgup, shift, text) = ui.input(|i| {
@@ -833,6 +836,42 @@ mod tests {
     fn visible(p: &mut Pane) -> Vec<String> {
         p.ensure_view(true);
         p.view_entries().map(|e| e.name.clone()).collect()
+    }
+
+    /// Draws the pane (focused, first row selected) for two frames, pressing Enter in the
+    /// second, with or without a dialog open; returns the second frame's actions.
+    fn enter_with(dialog_open: bool) -> Vec<PaneAction> {
+        let ctx = egui::Context::default();
+        let mut p = excl_pane();
+        p.ensure_view(true);
+        p.anchor = Some(0);
+        let mut actions = Vec::new();
+        for enter in [false, true] {
+            let mut input = egui::RawInput::default();
+            if enter {
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                actions = p.show(ui, 1, true, Capabilities::default(), &HashMap::new(), true, true, false, false);
+                if dialog_open {
+                    egui::Modal::new(egui::Id::new("test-dialog")).show(ui.ctx(), |ui| ui.label("Delete?"));
+                }
+            });
+            out.textures_delta.clear();
+        }
+        actions
+    }
+
+    #[test]
+    fn enter_opens_the_selected_row_only_without_a_dialog() {
+        assert!(enter_with(false).iter().any(|a| matches!(a, PaneAction::Activate(_))));
+        assert!(!enter_with(true).iter().any(|a| matches!(a, PaneAction::Activate(_))), "the dialog has the keyboard");
     }
 
     #[test]

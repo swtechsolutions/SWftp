@@ -10,7 +10,7 @@ use std::time::Instant;
 use crate::config::OverwriteAction;
 use crate::model::rjoin;
 use crate::remote::ConnectParams;
-use crate::sync::{Op, OpKind, Plan, Record, SyncMode, SyncOptions, Tree};
+use crate::sync::{Node, Op, OpKind, Plan, Record, SyncMode, SyncOptions, Tree};
 use crate::transfer::{self, After, Completed, Direction, Kind, NewTransfer, TransferQueue};
 
 /// A planned sync, ready for its preview or to start.
@@ -25,25 +25,57 @@ pub struct Prepared {
     pub record_problem: Option<String>,
     /// Nothing to do and nothing to show.
     pub in_sync: bool,
+    /// The server, noted in the record a run saves ([`crate::config::Site::endpoint`]).
+    pub endpoint: String,
+    /// The record as read from disk, also when it was made with another server (and so not
+    /// used): what Start compares against to tell whether another run saved one since.
+    pub read_as: Option<Record>,
 }
 
 /// Loads the folder pair's record (two-way) and builds the plan as the app always has, with
 /// names matched ignoring case on Windows.
-pub fn prepare(site_id: uuid::Uuid, local_root: &Path, remote_root: &str, opts: SyncOptions, local: Tree, remote: Tree) -> Prepared {
-    let record_path = (opts.mode == SyncMode::TwoWay).then(|| crate::sync::record_path(site_id, &local_root.to_string_lossy(), remote_root));
-    prepare_at(record_path, opts, local, remote)
+pub fn prepare(site: &crate::config::Site, local_root: &Path, remote_root: &str, opts: SyncOptions, local: Tree, remote: Tree) -> Prepared {
+    let record_path = (opts.mode == SyncMode::TwoWay).then(|| crate::sync::record_path(site.id, &local_root.to_string_lossy(), remote_root));
+    prepare_at(record_path, &site.endpoint(), opts, local, remote)
 }
 
-/// [`prepare`] with the record's path already worked out (`None` outside two-way).
-pub(crate) fn prepare_at(record_path: Option<PathBuf>, opts: SyncOptions, local: Tree, remote: Tree) -> Prepared {
-    let (record, record_problem) = match record_path.as_deref().map(crate::sync::load_record) {
-        Some(Ok(record)) => (record, None),
-        Some(Err(e)) => (None, Some(format!("{e:#}"))),
-        None => (None, None),
+/// [`prepare`] with the record's path already worked out (`None` outside two-way). A record
+/// made with another server than `endpoint` is treated like a damaged one: set aside, and
+/// the run planned as a first sync, which deletes nothing.
+pub(crate) fn prepare_at(record_path: Option<PathBuf>, endpoint: &str, opts: SyncOptions, local: Tree, mut remote: Tree) -> Prepared {
+    let (read_as, record, record_problem) = match record_path.as_deref().map(crate::sync::load_record) {
+        Some(Ok(Some(r))) if !r.endpoint.is_empty() && r.endpoint != endpoint => {
+            let why = format!("it was made with {}, and the site now connects to {endpoint}", r.endpoint);
+            (Some(r), None, Some(why))
+        }
+        Some(Ok(record)) => (record.clone(), record, None),
+        Some(Err(e)) => (None, None, Some(format!("{e:#}"))),
+        None => (None, None, None),
     };
+    if opts.mode != SyncMode::Upload {
+        leave_out_unsafe_names(&mut remote);
+    }
     let plan = crate::sync::build_plan(&local, &remote, record.as_ref(), opts, cfg!(windows));
     let in_sync = already_in_sync(&plan, &local, &remote);
-    Prepared { plan, local, remote, record_path, record, record_problem, in_sync }
+    Prepared { plan, local, remote, record_path, record, record_problem, in_sync, endpoint: endpoint.to_string(), read_as }
+}
+
+/// Download and two-way write server names locally: an entry whose name can't be a local name
+/// (see [`crate::local::safe_name`]) becomes can't-sync, with nothing under it scanned,
+/// transferred or deleted. Uploads write nothing locally and keep such names.
+fn leave_out_unsafe_names(remote: &mut Tree) {
+    let bad: Vec<String> = remote
+        .keys()
+        .filter(|k| k.rsplit('/').next().is_some_and(|name| !crate::local::safe_name(name)))
+        .cloned()
+        .collect();
+    for key in bad {
+        let prefix = format!("{key}/");
+        remote.retain(|k, _| !k.starts_with(&prefix));
+        if remote.contains_key(&key) {
+            remote.insert(key, Node::Unreadable);
+        }
+    }
 }
 
 impl Prepared {
@@ -52,7 +84,8 @@ impl Prepared {
     /// from disk; always false outside two-way.
     pub fn record_changed_since_preview(&self) -> bool {
         let Some(path) = &self.record_path else { return false };
-        record_changed(self.record.as_ref(), self.record_problem.is_some(), &crate::sync::load_record(path))
+        let unreadable = self.record_problem.is_some() && self.read_as.is_none();
+        record_changed(self.read_as.as_ref(), unreadable, &crate::sync::load_record(path))
     }
 }
 
@@ -125,7 +158,8 @@ impl Run {
             {
                 set_aside_error = Some(format!("Could not set the old sync record aside: {e}"));
             }
-            let record = crate::sync::record_at_start(p.record.as_ref(), &p.plan, &p.local, &p.remote);
+            let mut record = crate::sync::record_at_start(p.record.as_ref(), &p.plan, &p.local, &p.remote);
+            record.endpoint = p.endpoint.clone();
             if let Err(e) = crate::sync::save_record(path, &record) {
                 saved = Err(format!("Could not save the sync record: {e:#}"));
             }
@@ -505,7 +539,7 @@ mod tests {
         let local = tree(&[("a.txt", Node::File(st(1, 10))), ("d", Node::Dir)]);
         let remote = tree(&[("b.txt", Node::File(st(2, 20)))]);
         let mirror = SyncOptions { mode: SyncMode::Upload, delete: true };
-        let p = prepare(uuid::Uuid::new_v4(), Path::new("C:/l"), "/r", mirror, local.clone(), remote.clone());
+        let p = prepare(&crate::config::Site::default(), Path::new("C:/l"), "/r", mirror, local.clone(), remote.clone());
         let expected = crate::sync::build_plan(&local, &remote, None, mirror, cfg!(windows));
         assert!(!expected.items.is_empty());
         assert_eq!(p.plan.items, expected.items);
@@ -517,7 +551,7 @@ mod tests {
         let path = temp_dir().join("pair.json");
         std::fs::write(&path, "not json").unwrap();
         let two_way = SyncOptions { mode: SyncMode::TwoWay, delete: false };
-        let p = prepare_at(Some(path.clone()), two_way, local.clone(), remote.clone());
+        let p = prepare_at(Some(path.clone()), "ftp://u@h:21", two_way, local.clone(), remote.clone());
         assert!(p.record_problem.is_some());
         assert_eq!(p.record, None);
         assert_eq!(p.record_path.as_ref(), Some(&path));
@@ -538,7 +572,7 @@ mod tests {
             ],
             ..Plan::default()
         };
-        let prepared = Prepared { plan, local: Tree::new(), remote: Tree::new(), record_path: None, record: None, record_problem: None, in_sync: false };
+        let prepared = Prepared { plan, local: Tree::new(), remote: Tree::new(), record_path: None, record: None, record_problem: None, in_sync: false, endpoint: String::new(), read_as: None };
         let mut q = TransferQueue::default();
         let (mut run, saved) = Run::start(&mut q, &params(), Path::new("C:/l"), "/r", &prepared, 7);
         assert_eq!(saved, Ok(()));
@@ -569,7 +603,7 @@ mod tests {
     #[test]
     fn other_skips_are_listed_with_their_reason() {
         let plan = Plan { items: vec![plan_item("d", Action::DeleteRemote, true, None, Some(st(0, 0)))], ..Plan::default() };
-        let prepared = Prepared { plan, local: Tree::new(), remote: Tree::new(), record_path: None, record: None, record_problem: None, in_sync: false };
+        let prepared = Prepared { plan, local: Tree::new(), remote: Tree::new(), record_path: None, record: None, record_problem: None, in_sync: false, endpoint: String::new(), read_as: None };
         let mut q = TransferQueue::default();
         let (mut run, _) = Run::start(&mut q, &params(), Path::new("C:/l"), "/r", &prepared, 1);
         let mut skipped = done(id_of(&run, "d"), 1, false, None);
@@ -585,7 +619,7 @@ mod tests {
             items: vec![plan_item("d", Action::DeleteRemote, true, None, Some(st(0, 0))), plan_item("d/f.txt", Action::DeleteRemote, false, None, s)],
             ..Plan::default()
         };
-        let prepared = Prepared { plan, local: Tree::new(), remote: Tree::new(), record_path: None, record: None, record_problem: None, in_sync: false };
+        let prepared = Prepared { plan, local: Tree::new(), remote: Tree::new(), record_path: None, record: None, record_problem: None, in_sync: false, endpoint: String::new(), read_as: None };
         let mut q = TransferQueue::default();
         let (mut run, _) = Run::start(&mut q, &params(), Path::new("C:/l"), "/r", &prepared, 1);
         for rel in ["d", "d/f.txt"] {
@@ -602,7 +636,7 @@ mod tests {
         crate::sync::save_record(&path, &old).unwrap();
         let local = tree(&[("a.txt", Node::File(st(5, 5))), ("b.txt", Node::File(st(2, 2)))]);
         let remote = tree(&[("b.txt", Node::File(st(1, 1)))]);
-        let prepared = prepare_at(Some(path.clone()), SyncOptions { mode: SyncMode::TwoWay, delete: false }, local, remote);
+        let prepared = prepare_at(Some(path.clone()), "ftp://u@h:21", SyncOptions { mode: SyncMode::TwoWay, delete: false }, local, remote);
         let mut q = TransferQueue::default();
         let (mut run, _) = Run::start(&mut q, &params(), Path::new("C:/l"), "/r", &prepared, 4);
         let (a, b) = (id_of(&run, "a.txt"), id_of(&run, "b.txt"));
@@ -623,7 +657,7 @@ mod tests {
     #[test]
     fn run_lists_failures() {
         let plan = Plan { items: vec![plan_item("up.txt", Action::Upload, false, Some(st(1, 1)), None)], ..Plan::default() };
-        let prepared = Prepared { plan, local: Tree::new(), remote: Tree::new(), record_path: None, record: None, record_problem: None, in_sync: false };
+        let prepared = Prepared { plan, local: Tree::new(), remote: Tree::new(), record_path: None, record: None, record_problem: None, in_sync: false, endpoint: String::new(), read_as: None };
         let mut q = TransferQueue::default();
         let (mut run, _) = Run::start(&mut q, &params(), Path::new("C:/l"), "/r", &prepared, 1);
         let mut failed = done(id_of(&run, "up.txt"), 1, false, None);
@@ -641,7 +675,7 @@ mod tests {
         crate::sync::save_record(&path, &old).unwrap();
         let local = tree(&[("a.txt", Node::File(st(5, 5))), ("b.txt", Node::File(st(2, 2)))]);
         let remote = tree(&[("b.txt", Node::File(st(1, 1)))]);
-        let prepared = prepare_at(Some(path.clone()), SyncOptions { mode: SyncMode::TwoWay, delete: false }, local, remote);
+        let prepared = prepare_at(Some(path.clone()), "ftp://u@h:21", SyncOptions { mode: SyncMode::TwoWay, delete: false }, local, remote);
         assert_eq!(prepared.record, Some(old));
 
         let mut q = TransferQueue::default();
@@ -663,7 +697,7 @@ mod tests {
         let path = temp_dir().join("pair.json");
         crate::sync::save_record(&path, &Record::default()).unwrap();
         let local = tree(&[("a.txt", Node::File(st(5, 5))), ("b.txt", Node::File(st(2, 2)))]);
-        let prepared = prepare_at(Some(path.clone()), SyncOptions { mode: SyncMode::TwoWay, delete: false }, local, Tree::new());
+        let prepared = prepare_at(Some(path.clone()), "ftp://u@h:21", SyncOptions { mode: SyncMode::TwoWay, delete: false }, local, Tree::new());
         let mut q = TransferQueue::default();
         let (mut run, _) = Run::start(&mut q, &params(), Path::new("C:/l"), "/r", &prepared, 5);
         // "a.txt" was running and finished just as Ctrl+C came; "b.txt" was still queued.
@@ -686,7 +720,7 @@ mod tests {
         let path = temp_dir().join("pair.json");
         std::fs::write(&path, "not json").unwrap();
         let local = tree(&[("a.txt", Node::File(st(5, 5)))]);
-        let prepared = prepare_at(Some(path.clone()), SyncOptions { mode: SyncMode::TwoWay, delete: false }, local, Tree::new());
+        let prepared = prepare_at(Some(path.clone()), "ftp://u@h:21", SyncOptions { mode: SyncMode::TwoWay, delete: false }, local, Tree::new());
         let mut q = TransferQueue::default();
         let (_run, saved) = Run::start(&mut q, &params(), Path::new("C:/l"), "/r", &prepared, 1);
         assert_eq!(saved, Ok(()));
@@ -721,16 +755,76 @@ mod tests {
         let path = temp_dir().join("pair.json");
         let local = tree(&[("a.txt", Node::File(st(5, 5)))]);
         let two_way = SyncOptions { mode: SyncMode::TwoWay, delete: false };
-        let prepared = prepare_at(Some(path.clone()), two_way, local.clone(), Tree::new());
+        let prepared = prepare_at(Some(path.clone()), "ftp://u@h:21", two_way, local.clone(), Tree::new());
         assert!(!prepared.record_changed_since_preview(), "still no record");
         // Another run synced the pair and saved its record.
         let mut other = Record::default();
         other.files.insert("a.txt".into(), (st(5, 5), st(5, 6)));
         crate::sync::save_record(&path, &other).unwrap();
         assert!(prepared.record_changed_since_preview());
-        assert!(!prepare_at(Some(path.clone()), two_way, local.clone(), Tree::new()).record_changed_since_preview());
+        assert!(!prepare_at(Some(path.clone()), "ftp://u@h:21", two_way, local.clone(), Tree::new()).record_changed_since_preview());
         // Outside two-way there is no record to go stale.
-        assert!(!prepare_at(None, SyncOptions::default(), local, Tree::new()).record_changed_since_preview());
+        assert!(!prepare_at(None, "ftp://u@h:21", SyncOptions::default(), local, Tree::new()).record_changed_since_preview());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_record_made_with_another_server_is_not_trusted() {
+        let path = temp_dir().join("pair.json");
+        let local = tree(&[("a.txt", Node::File(st(5, 5)))]);
+        let two_way = SyncOptions { mode: SyncMode::TwoWay, delete: false };
+        // The record says a.txt was on both sides; the server now has nothing. With the same
+        // server that is a delete on the server, to be repeated locally.
+        let mut old = Record { endpoint: "ftp://u@old:21".into(), ..Record::default() };
+        old.files.insert("a.txt".into(), (st(5, 5), st(5, 5)));
+        crate::sync::save_record(&path, &old).unwrap();
+        let same = prepare_at(Some(path.clone()), "ftp://u@old:21", two_way, local.clone(), Tree::new());
+        assert_eq!(same.record_problem, None);
+        assert!(same.plan.items.iter().any(|i| i.action == Action::DeleteLocal));
+        // The site now points at another server: the record is set aside and nothing is deleted.
+        let moved = prepare_at(Some(path.clone()), "ftp://u@new:21", two_way, local.clone(), Tree::new());
+        let why = moved.record_problem.clone().expect("a problem");
+        assert!(why.contains("ftp://u@old:21") && why.contains("ftp://u@new:21"), "{why}");
+        assert_eq!(moved.record, None);
+        assert!(!moved.record_changed_since_preview(), "Start isn't refused: the record is as the preview read it");
+        assert!(!moved.plan.items.iter().any(|i| matches!(i.action, Action::DeleteLocal | Action::DeleteRemote)));
+        // A record from before servers were noted is still used.
+        old.endpoint.clear();
+        crate::sync::save_record(&path, &old).unwrap();
+        assert_eq!(prepare_at(Some(path.clone()), "ftp://u@new:21", two_way, local, Tree::new()).record_problem, None);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn unsafe_server_names_are_left_out_only_where_written_locally() {
+        let remote = tree(&[
+            ("a:b", Node::File(st(1, 1))),
+            ("d:x", Node::Dir),
+            ("d:x/in.txt", Node::File(st(1, 1))),
+            ("ok.txt", Node::File(st(1, 1))),
+        ]);
+        for mode in [SyncMode::Download, SyncMode::TwoWay] {
+            let p = prepare_at(None, "h", SyncOptions { mode, delete: false }, Tree::new(), remote.clone());
+            assert_eq!(p.remote["a:b"], Node::Unreadable);
+            assert_eq!(p.remote["d:x"], Node::Unreadable);
+            assert!(!p.remote.contains_key("d:x/in.txt"));
+            assert!(matches!(p.remote["ok.txt"], Node::File(_)));
+        }
+        // An upload writes nothing locally: a mirror still removes such files from the server.
+        let up = prepare_at(None, "h", SyncOptions { mode: SyncMode::Upload, delete: true }, Tree::new(), remote.clone());
+        assert_eq!(up.remote, remote);
+        assert!(up.plan.items.iter().any(|i| i.rel == "a:b" && i.action == Action::DeleteRemote));
+    }
+
+    #[test]
+    fn a_started_run_notes_its_server_in_the_record() {
+        let path = temp_dir().join("pair.json");
+        let local = tree(&[("a.txt", Node::File(st(5, 5)))]);
+        let prepared = prepare_at(Some(path.clone()), "sftp://u@h:22", SyncOptions { mode: SyncMode::TwoWay, delete: false }, local, Tree::new());
+        let mut q = TransferQueue::default();
+        let (_run, saved) = Run::start(&mut q, &params(), Path::new("C:/l"), "/r", &prepared, 1);
+        assert_eq!(saved, Ok(()));
+        assert_eq!(crate::sync::load_record(&path).unwrap().unwrap().endpoint, "sftp://u@h:22");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

@@ -66,39 +66,106 @@ pub fn take_load_warnings() -> Vec<String> {
     LOAD_WARNINGS.lock().map(|mut w| std::mem::take(&mut *w)).unwrap_or_default()
 }
 
-pub(crate) fn load_json<T: for<'de> Deserialize<'de> + Default>(name: &str) -> T {
-    let path = config_dir().join(name);
-    match std::fs::read_to_string(&path) {
-        // Editors such as Notepad / PowerShell may prepend a UTF-8 byte-order mark.
-        Ok(s) => serde_json::from_str(s.strip_prefix('\u{feff}').unwrap_or(&s)).unwrap_or_else(|e| {
-            log::warn!("Could not parse {}: {e}", path.display());
-            // Move the unreadable file aside under a unique name so it is never overwritten
-            // by the next save, and tell the user where it went.
-            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-            let backup = path.with_extension(format!("json.broken-{stamp}"));
-            let kept = std::fs::rename(&path, &backup).is_ok();
-            if let Ok(mut w) = LOAD_WARNINGS.lock() {
-                w.push(if kept {
-                    format!("{} could not be read ({e}).
-It was moved to {} and defaults are used.", path.display(), backup.display())
-                } else {
-                    format!("{} could not be read ({e}); defaults are used.", path.display())
-                });
-            }
-            T::default()
-        }),
-        Err(_) => T::default(),
+/// Files that exist but couldn't be read this session: saving them is refused, so a file
+/// held by another program (antivirus, backup, OneDrive) is never replaced with defaults.
+static UNSAVABLE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+/// Set by the command line: a damaged file is left in place for the app to report and move.
+static LEAVE_DAMAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For the command line: leave damaged configuration files where they are.
+pub fn leave_damaged_files() {
+    LEAVE_DAMAGED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn warn_load(text: String) {
+    if let Ok(mut w) = LOAD_WARNINGS.lock() {
+        w.push(text);
     }
+}
+
+fn mark_unsavable(path: &Path) {
+    if let Ok(mut u) = UNSAVABLE.lock() {
+        u.push(path.to_path_buf());
+    }
+}
+
+pub(crate) fn load_json<T: for<'de> Deserialize<'de> + Default>(name: &str) -> T {
+    load_json_at(&config_dir().join(name), !LEAVE_DAMAGED.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Reads `path`. Missing: defaults. Damaged: defaults, and the file is moved aside if
+/// `move_damaged` (else left for the app). Unreadable for another reason (after a few quick
+/// retries, as another program's hold is usually brief): defaults, and saving it is refused.
+pub(crate) fn load_json_at<T: for<'de> Deserialize<'de> + Default>(path: &Path, move_damaged: bool) -> T {
+    let mut tries = 0;
+    // Read as bytes: text that isn't UTF-8 (UTF-16 from PowerShell 5) is damaged, not locked.
+    let bytes = loop {
+        match std::fs::read(path) {
+            Ok(b) => break b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return T::default(),
+            Err(e) if tries < 3 => {
+                tries += 1;
+                log::warn!("Could not read {}: {e}; trying again", path.display());
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            Err(e) => {
+                log::warn!("Could not read {}: {e}", path.display());
+                mark_unsavable(path);
+                warn_load(format!(
+                    "{} could not be read ({e}).\nIt was left as it is, and changes to it won't be saved until SWftp is restarted.",
+                    path.display()
+                ));
+                return T::default();
+            }
+        }
+    };
+    // Editors such as Notepad / PowerShell may prepend a UTF-8 byte-order mark.
+    serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)).unwrap_or_else(|e| {
+        log::warn!("Could not parse {}: {e}", path.display());
+        if !move_damaged {
+            mark_unsavable(path);
+            warn_load(format!("{} could not be read ({e}); defaults are used.", path.display()));
+            return T::default();
+        }
+        // Move the unreadable file aside under a unique name so it is never overwritten
+        // by the next save, and tell the user where it went.
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let backup = path.with_extension(format!("json.broken-{stamp}"));
+        if std::fs::rename(path, &backup).is_ok() {
+            warn_load(format!("{} could not be read ({e}).\nIt was moved to {} and defaults are used.", path.display(), backup.display()));
+        } else {
+            mark_unsavable(path);
+            warn_load(format!("{} could not be read ({e}); defaults are used.", path.display()));
+        }
+        T::default()
+    })
 }
 
 pub(crate) fn save_json<T: Serialize + ?Sized>(name: &str, value: &T) -> Result<()> {
     let dir = config_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let path = dir.join(name);
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(value)?)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    save_json_at(&dir.join(name), value)
+}
+
+pub(crate) fn save_json_at<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
+    if UNSAVABLE.lock().is_ok_and(|u| u.iter().any(|p| p == path)) {
+        anyhow::bail!("{} could not be read when SWftp started, so it is not saved over", path.display());
+    }
+    write_atomic(path, serde_json::to_string_pretty(value)?.as_bytes()).with_context(|| format!("saving {}", path.display()))
+}
+
+/// Writes `bytes` to a temporary file beside `path`, flushes it to disk, then renames it over
+/// `path`: a crash or power cut leaves either the old file or the new one, never a torn one.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)
 }
 
 // ---------------------------------------------------------------- sites
@@ -204,6 +271,26 @@ impl Site {
     /// The exclusions that apply to this site: its own list, or `global` if it has none yet.
     pub fn exclusions_or(&self, global: &[String]) -> crate::exclude::Exclusions {
         crate::exclude::Exclusions::new(self.exclusions.as_deref().unwrap_or(global))
+    }
+
+    /// Where a two-way sync record's files live: the host (FTP and SFTP), or the endpoint and
+    /// bucket (S3), ignoring case, scheme and a trailing `/`. A record made with another
+    /// server isn't trusted, so pointing a site elsewhere never turns "missing on the new
+    /// server" into "deleted on the server". User, port, protocol, keys and region are left
+    /// out: changing those still reaches the same files.
+    pub fn endpoint(&self) -> String {
+        let norm = |s: &str| {
+            let s = s.trim().to_lowercase();
+            let s = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")).unwrap_or(&s);
+            s.trim_end_matches('/').to_string()
+        };
+        match self.protocol {
+            Protocol::Ftp | Protocol::Sftp => norm(&self.host),
+            Protocol::S3 => {
+                let endpoint = if self.s3_endpoint.trim().is_empty() { &self.host } else { &self.s3_endpoint };
+                format!("s3://{}/{}", norm(endpoint), self.s3_bucket.trim())
+            }
+        }
     }
 
     pub fn effective_port(&self) -> u16 {
@@ -1100,5 +1187,96 @@ mod tests {
         assert_eq!(sites[1].protocol, Protocol::Sftp);
         assert_eq!(sites[1].logon, LogonType::AskPassword);
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("swftp-config-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_unreadable_file_is_never_saved_over() {
+        let dir = temp_dir();
+        // A folder where the file should be: it exists, but reading it fails (as a file held
+        // by another program would).
+        let path = dir.join("sites.json");
+        std::fs::create_dir(&path).unwrap();
+        let loaded: Vec<String> = load_json_at(&path, true);
+        assert!(loaded.is_empty());
+        assert!(take_load_warnings().iter().any(|w| w.contains("sites.json")));
+        let e = save_json_at(&path, &vec!["x".to_string()]).unwrap_err();
+        assert!(e.to_string().contains("could not be read"), "{e}");
+        assert!(path.is_dir(), "left as it was");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_file_gives_defaults_and_can_be_saved() {
+        let dir = temp_dir();
+        let path = dir.join("settings.json");
+        let loaded: Vec<String> = load_json_at(&path, true);
+        assert!(loaded.is_empty());
+        save_json_at(&path, &vec!["x".to_string()]).unwrap();
+        assert_eq!(load_json_at::<Vec<String>>(&path, true), vec!["x".to_string()]);
+        assert!(!dir.join("settings.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_file_is_moved_aside_only_when_asked() {
+        let dir = temp_dir();
+        let path = dir.join("trust.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        let _: Vec<String> = load_json_at(&path, false);
+        assert!(path.exists(), "the command line leaves it for the app to report");
+        let _: Vec<String> = load_json_at(&path, true);
+        assert!(!path.exists());
+        let moved = std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("trust.json.broken-"));
+        assert!(moved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn endpoint_ignores_harmless_site_edits() {
+        let ftp = Site { protocol: Protocol::Ftp, host: "Example.com ".into(), port: 0, user: "a".into(), ..Site::default() };
+        let mut edited = ftp.clone();
+        (edited.user, edited.port, edited.protocol, edited.host) = ("b".into(), 2121, Protocol::Sftp, "example.com".into());
+        assert_eq!(ftp.endpoint(), edited.endpoint());
+        let moved = Site { host: "other.example.com".into(), ..ftp.clone() };
+        assert_ne!(ftp.endpoint(), moved.endpoint());
+
+        let s3 = Site { protocol: Protocol::S3, s3_endpoint: "https://S3.example.com/".into(), s3_bucket: "web".into(), user: "KEY1".into(), ..Site::default() };
+        let rotated = Site { s3_endpoint: "s3.example.com".into(), user: "KEY2".into(), s3_region: "us-east-1".into(), ..s3.clone() };
+        assert_eq!(s3.endpoint(), rotated.endpoint());
+        assert_ne!(s3.endpoint(), Site { s3_bucket: "backup".into(), ..s3.clone() }.endpoint());
+        assert_ne!(s3.endpoint(), ftp.endpoint());
+    }
+
+    #[test]
+    fn a_file_that_isnt_utf8_counts_as_damaged_not_locked() {
+        let dir = temp_dir();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, [0xFF, 0xFE, b'{', 0, b'}', 0]).unwrap();
+        let _: Vec<String> = load_json_at(&path, true);
+        assert!(!path.exists(), "moved aside like any damaged file");
+        save_json_at(&path, &vec!["x".to_string()]).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_replaces_the_file_and_leaves_no_temp() {
+        let dir = temp_dir();
+        let path = dir.join("r.json");
+        std::fs::write(&path, "old").unwrap();
+        write_atomic(&path, b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
