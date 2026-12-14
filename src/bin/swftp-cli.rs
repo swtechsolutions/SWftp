@@ -391,8 +391,14 @@ fn sync_job(
     }
     out.say(&format!("Syncing {} item(s)", run.total()));
     let mut last_progress = Instant::now();
+    let mut watchdog = cli::Watchdog::new(cli::STALL_LIMIT, Instant::now());
     while !run.finished() {
-        if stop.load(Ordering::SeqCst) {
+        let moved: u64 = queue.active.iter().map(|t| t.progress.load(Ordering::Relaxed)).sum();
+        let stalled = watchdog.stalled((run.done(), moved), Instant::now());
+        if stalled {
+            out.error(&format!("Nothing has moved for {} minutes; stopping the run", cli::STALL_LIMIT.as_secs() / 60));
+        }
+        if stalled || stop.load(Ordering::SeqCst) {
             queue.cancel_all();
             // Items that finished as the cancel landed still reach the record. Windows gives a
             // closing console about 5 s: this second, the pool's close, and no wait at shutdown.

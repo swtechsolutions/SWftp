@@ -180,6 +180,33 @@ pub fn summary(tally: &Tally, conflicts: &[String], cant_sync: &[String]) -> Str
     out
 }
 
+/// How long an unattended run may go with no bytes moved and no item finished before it is
+/// stopped (exit 2), so a scheduled task can't hang and keep the folder pair locked.
+pub const STALL_LIMIT: Duration = Duration::from_secs(15 * 60);
+
+/// Notices a run that has stopped moving.
+pub struct Watchdog {
+    limit: Duration,
+    last: (usize, u64),
+    since: std::time::Instant,
+}
+
+impl Watchdog {
+    pub fn new(limit: Duration, now: std::time::Instant) -> Self {
+        Self { limit, last: (0, 0), since: now }
+    }
+
+    /// `state` is (items done, bytes moved by running items). True once it has stayed the same
+    /// for the limit.
+    pub fn stalled(&mut self, state: (usize, u64), now: std::time::Instant) -> bool {
+        if state != self.last {
+            (self.last, self.since) = (state, now);
+            return false;
+        }
+        now.duration_since(self.since) >= self.limit
+    }
+}
+
 /// "sync-YYYYMMDD-HHMMSS-<safe job>.log".
 pub fn log_file_name(job: &str, at: chrono::DateTime<chrono::Local>) -> String {
     let safe: String = job.chars().map(|c| if c.is_alphanumeric() && c.is_ascii() || "-_. ".contains(c) { c } else { '_' }).collect();
@@ -223,6 +250,25 @@ pub fn answer_prompt(p: Prompt) -> String {
             let _ = reply.send(OverwriteReply { action: OverwriteAction::Overwrite, apply_to_all: false, new_name: None });
             "a file already exists; overwriting it".to_string()
         }
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn watchdog_trips_only_after_a_long_time_without_any_movement() {
+        let start = Instant::now();
+        let mut w = Watchdog::new(Duration::from_secs(60), start);
+        assert!(!w.stalled((0, 0), start + Duration::from_secs(59)));
+        // Bytes moved: the clock starts again.
+        assert!(!w.stalled((0, 100), start + Duration::from_secs(59)));
+        assert!(!w.stalled((0, 100), start + Duration::from_secs(118)));
+        // An item finished: likewise.
+        assert!(!w.stalled((1, 100), start + Duration::from_secs(118)));
+        assert!(w.stalled((1, 100), start + Duration::from_secs(178)));
     }
 }
 
