@@ -147,6 +147,37 @@ pub(crate) fn save_json<T: Serialize + ?Sized>(name: &str, value: &T) -> Result<
     save_json_at(&dir.join(name), value)
 }
 
+/// Keeps saves that finish out of order from going back in time: each save takes a ticket
+/// when its snapshot is made, and one older than the last written is dropped.
+#[derive(Default)]
+pub(crate) struct OrderedWriter {
+    next: std::sync::atomic::AtomicU64,
+    last: parking_lot::Mutex<u64>,
+}
+
+impl OrderedWriter {
+    pub(crate) fn ticket(&self) -> u64 {
+        self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    /// Runs `f` unless a newer save has already been written.
+    pub(crate) fn write(&self, ticket: u64, f: impl FnOnce() -> Result<()>) -> Result<()> {
+        let mut last = self.last.lock();
+        if ticket < *last {
+            return Ok(());
+        }
+        f()?;
+        *last = ticket;
+        Ok(())
+    }
+
+    /// A save has been started that is not known to be written (still running, failed, or
+    /// dropped as late).
+    pub(crate) fn pending(&self) -> bool {
+        *self.last.lock() < self.next.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// Saves bytes already made (compact JSON) to a file in the config folder.
 pub(crate) fn save_bytes(name: &str, bytes: &[u8]) -> Result<()> {
     let dir = config_dir();

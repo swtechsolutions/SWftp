@@ -271,31 +271,7 @@ fn queue_file_bytes(q: &SavedQueue) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(q)?)
 }
 
-/// Keeps saves that finish out of order from going back in time: each save takes a ticket
-/// when its snapshot is made, and one older than the last written is dropped.
-#[derive(Default)]
-struct OrderedWriter {
-    next: AtomicU64,
-    last: Mutex<u64>,
-}
-
-impl OrderedWriter {
-    fn ticket(&self) -> u64 {
-        self.next.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    fn write(&self, ticket: u64, f: impl FnOnce() -> Result<()>) -> Result<()> {
-        let mut last = self.last.lock();
-        if ticket < *last {
-            return Ok(());
-        }
-        f()?;
-        *last = ticket;
-        Ok(())
-    }
-}
-
-static QUEUE_WRITER: std::sync::LazyLock<OrderedWriter> = std::sync::LazyLock::new(OrderedWriter::default);
+static QUEUE_WRITER: std::sync::LazyLock<crate::config::OrderedWriter> = std::sync::LazyLock::new(Default::default);
 
 /// Saves the queue now (on quit).
 pub fn save_saved(q: &SavedQueue) -> Result<()> {
@@ -1728,7 +1704,7 @@ mod tests {
 
     #[test]
     fn an_older_save_never_overwrites_a_newer_one() {
-        let w = OrderedWriter::default();
+        let w = crate::config::OrderedWriter::default();
         let (first, second) = (w.ticket(), w.ticket());
         let written = std::sync::Mutex::new(Vec::new());
         w.write(second, || {

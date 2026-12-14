@@ -129,6 +129,8 @@ pub struct Run {
     last_save: Instant,
     /// A record save has failed during this run.
     save_failed: bool,
+    /// Orders this run's record saves, and holds a failure from the background.
+    saver: Arc<RecordSaver>,
     pub tally: Tally,
     total: usize,
     done: usize,
@@ -200,6 +202,7 @@ impl Run {
             dirty: false,
             last_save: Instant::now(),
             save_failed: saved.is_err(),
+            saver: Arc::default(),
             tally: Tally::default(),
             total,
             done: 0,
@@ -243,24 +246,47 @@ impl Run {
         true
     }
 
-    /// Writes the record when it changed and the run finished or the last write was about a
-    /// second ago. `Err` is the save failure text.
+    /// Writes the record when it changed and the last write was about a second ago, on
+    /// another thread so a large record doesn't stall the window. When the run has finished
+    /// it is written before this returns: its folder pair is unlocked next. `Err` is the save
+    /// failure text, possibly from an earlier background save.
     pub fn save_if_due(&mut self, now: Instant) -> Result<(), String> {
-        if record_save_due(self.dirty, self.finished(), self.last_save, now) { self.write(now) } else { Ok(()) }
-    }
-
-    /// Writes the record now if it changed (exit, Ctrl+C).
-    pub fn save_now(&mut self) -> Result<(), String> {
-        if self.dirty { self.write(Instant::now()) } else { Ok(()) }
-    }
-
-    fn write(&mut self, now: Instant) -> Result<(), String> {
+        if let Some(e) = self.saver.failure.lock().take() {
+            self.save_failed = true;
+            return Err(e);
+        }
+        if self.finished() {
+            return self.save_now();
+        }
+        if !record_save_due(self.dirty, false, self.last_save, now) {
+            return Ok(());
+        }
         self.dirty = false;
         self.last_save = now;
+        let (Some(path), Some(record)) = (self.record_path.clone(), self.record.clone()) else { return Ok(()) };
+        let saver = self.saver.clone();
+        let ticket = saver.writer.ticket();
+        std::thread::spawn(move || {
+            if let Err(e) = saver.writer.write(ticket, || crate::sync::save_record(&path, &record)) {
+                *saver.failure.lock() = Some(record_save_error(&e));
+            }
+        });
+        Ok(())
+    }
+
+    /// Writes the record now if it changed or a background save may not have landed (exit,
+    /// Ctrl+C, the run's end).
+    pub fn save_now(&mut self) -> Result<(), String> {
+        if !self.dirty && !self.saver.writer.pending() {
+            return Ok(());
+        }
+        self.dirty = false;
+        self.last_save = Instant::now();
         let (Some(path), Some(record)) = (&self.record_path, &self.record) else { return Ok(()) };
-        crate::sync::save_record(path, record).map_err(|e| {
+        let ticket = self.saver.writer.ticket();
+        self.saver.writer.write(ticket, || crate::sync::save_record(path, record)).map_err(|e| {
             self.save_failed = true;
-            format!("Could not save the sync record: {e:#}")
+            record_save_error(&e)
         })
     }
 
@@ -374,6 +400,17 @@ pub(crate) fn op_side(kind: &OpKind) -> (Direction, Kind) {
         OpKind::DeleteRemote { dir } => (Direction::Upload, Kind::Delete { dir }),
         OpKind::DeleteLocal { dir } => (Direction::Download, Kind::Delete { dir }),
     }
+}
+
+/// A run's record saves: their order, and a failure from the background not reported yet.
+#[derive(Default)]
+struct RecordSaver {
+    writer: crate::config::OrderedWriter,
+    failure: parking_lot::Mutex<Option<String>>,
+}
+
+fn record_save_error(e: &anyhow::Error) -> String {
+    format!("Could not save the sync record: {e:#}")
 }
 
 /// How often at most a running two-way sync rewrites its record.
@@ -690,6 +727,52 @@ mod tests {
         assert_eq!(on_disk.files["a.txt"], (st(5, 5), st(5, 6)), "the finished item's new state");
         assert_eq!(on_disk.files["b.txt"], (st(1, 1), st(1, 1)), "the pending item's old entry");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Saves during a run happen in the background; the last one, as the run ends (and its
+    /// folder pair is unlocked), is on disk before the call returns.
+    #[test]
+    fn a_finished_run_has_everything_on_disk_when_it_ends() {
+        let path = temp_dir().join("pair.json");
+        let local = tree(&[("a.txt", Node::File(st(5, 5))), ("b.txt", Node::File(st(2, 2)))]);
+        let prepared = prepare_at(Some(path.clone()), "ftp://u@h:21", SyncOptions { mode: SyncMode::TwoWay, delete: false }, local, Tree::new());
+        let mut q = TransferQueue::default();
+        let (mut run, _) = Run::start(&mut q, &params(), Path::new("C:/l"), "/r", &prepared, 1);
+        let t0 = Instant::now();
+        assert!(run.on_completed(&done(id_of(&run, "a.txt"), 1, true, Some(st(5, 6)))));
+        assert_eq!(run.save_if_due(t0 + RECORD_SAVE_EVERY * 2), Ok(()));
+        assert!(run.on_completed(&done(id_of(&run, "b.txt"), 1, true, Some(st(2, 3)))));
+        assert!(run.finished());
+        assert_eq!(run.save_if_due(t0 + RECORD_SAVE_EVERY * 2), Ok(()));
+        let on_disk = crate::sync::load_record(&path).unwrap().unwrap();
+        assert_eq!(on_disk.files.len(), 2, "{on_disk:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_failed_background_save_is_reported_on_a_later_call() {
+        let dir = temp_dir();
+        // The record's folder can't be made: a file has that name.
+        std::fs::write(dir.join("blocked"), "").unwrap();
+        let path = dir.join("blocked").join("pair.json");
+        let local = tree(&[("a.txt", Node::File(st(5, 5))), ("b.txt", Node::File(st(2, 2)))]);
+        let prepared = prepare_at(Some(path), "ftp://u@h:21", SyncOptions { mode: SyncMode::TwoWay, delete: false }, local, Tree::new());
+        let mut q = TransferQueue::default();
+        let (mut run, _) = Run::start(&mut q, &params(), Path::new("C:/l"), "/r", &prepared, 1);
+        let t0 = Instant::now();
+        assert!(run.on_completed(&done(id_of(&run, "a.txt"), 1, true, Some(st(5, 6)))));
+        assert_eq!(run.save_if_due(t0 + RECORD_SAVE_EVERY * 2), Ok(()), "written on another thread");
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let err = loop {
+            if let Err(e) = run.save_if_due(t0 + RECORD_SAVE_EVERY * 2) {
+                break e;
+            }
+            assert!(Instant::now() < deadline, "the failure was never reported");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(err.contains("Could not save the sync record"), "{err}");
+        assert!(run.save_failed());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
