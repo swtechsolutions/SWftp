@@ -8,7 +8,8 @@ homepage = "https://swtechsolutions.ca"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/swtechsolutions/SWftp"
 
-# Debian/Ubuntu package: bash packaging/linux/build-deb.sh (in Linux or WSL; needs cargo-deb).
+# Linux packages, built in Linux or WSL: bash packaging/linux/build-deb.sh (Debian/Ubuntu) or
+# bash packaging/linux/build-rpm.sh (Fedora, RHEL, openSUSE). Both install the same files.
 [package.metadata.deb]
 name = "swftp"
 maintainer = "Southwest Tech Solutions <195008553+swtechsolutions@users.noreply.github.com>"
@@ -30,16 +31,56 @@ assets = [
     ["target/release/swftp", "usr/bin/", "755"],
     ["target/release/swftp-cli", "usr/bin/", "755"],
     ["packaging/linux/swftp.desktop", "usr/share/applications/", "644"],
-    ["target/deb-icons/16x16/swftp.png", "usr/share/icons/hicolor/16x16/apps/", "644"],
-    ["target/deb-icons/24x24/swftp.png", "usr/share/icons/hicolor/24x24/apps/", "644"],
-    ["target/deb-icons/32x32/swftp.png", "usr/share/icons/hicolor/32x32/apps/", "644"],
-    ["target/deb-icons/48x48/swftp.png", "usr/share/icons/hicolor/48x48/apps/", "644"],
-    ["target/deb-icons/64x64/swftp.png", "usr/share/icons/hicolor/64x64/apps/", "644"],
-    ["target/deb-icons/128x128/swftp.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
-    ["target/deb-icons/256x256/swftp.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["target/linux-icons/16x16/swftp.png", "usr/share/icons/hicolor/16x16/apps/", "644"],
+    ["target/linux-icons/24x24/swftp.png", "usr/share/icons/hicolor/24x24/apps/", "644"],
+    ["target/linux-icons/32x32/swftp.png", "usr/share/icons/hicolor/32x32/apps/", "644"],
+    ["target/linux-icons/48x48/swftp.png", "usr/share/icons/hicolor/48x48/apps/", "644"],
+    ["target/linux-icons/64x64/swftp.png", "usr/share/icons/hicolor/64x64/apps/", "644"],
+    ["target/linux-icons/128x128/swftp.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
+    ["target/linux-icons/256x256/swftp.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
     ["README.md", "usr/share/doc/swftp/", "644"],
     ["THIRD-PARTY-NOTICES.txt", "usr/share/doc/swftp/", "644"],
 ]
+
+
+[package.metadata.generate-rpm]
+name = "swftp"
+summary = "A modern FTP / FTPS / SFTP / S3 client"
+url = "https://github.com/swtechsolutions/SWftp"
+assets = [
+    { source = "target/release/swftp", dest = "/usr/bin/swftp", mode = "755" },
+    { source = "target/release/swftp-cli", dest = "/usr/bin/swftp-cli", mode = "755" },
+    { source = "packaging/linux/swftp.desktop", dest = "/usr/share/applications/swftp.desktop", mode = "644" },
+    { source = "target/linux-icons/16x16/swftp.png", dest = "/usr/share/icons/hicolor/16x16/apps/swftp.png", mode = "644" },
+    { source = "target/linux-icons/24x24/swftp.png", dest = "/usr/share/icons/hicolor/24x24/apps/swftp.png", mode = "644" },
+    { source = "target/linux-icons/32x32/swftp.png", dest = "/usr/share/icons/hicolor/32x32/apps/swftp.png", mode = "644" },
+    { source = "target/linux-icons/48x48/swftp.png", dest = "/usr/share/icons/hicolor/48x48/apps/swftp.png", mode = "644" },
+    { source = "target/linux-icons/64x64/swftp.png", dest = "/usr/share/icons/hicolor/64x64/apps/swftp.png", mode = "644" },
+    { source = "target/linux-icons/128x128/swftp.png", dest = "/usr/share/icons/hicolor/128x128/apps/swftp.png", mode = "644" },
+    { source = "target/linux-icons/256x256/swftp.png", dest = "/usr/share/icons/hicolor/256x256/apps/swftp.png", mode = "644" },
+    { source = "README.md", dest = "/usr/share/doc/swftp/README.md", mode = "644", doc = true },
+    { source = "THIRD-PARTY-NOTICES.txt", dest = "/usr/share/doc/swftp/THIRD-PARTY-NOTICES.txt", mode = "644", doc = true },
+    { source = "LICENSE", dest = "/usr/share/licenses/swftp/LICENSE", mode = "644", doc = true },
+]
+
+# The libraries the programs link to are found automatically. The window system libraries are
+# loaded at run time, so they are listed by hand, by file name: Fedora and openSUSE name their
+# packages differently, but both find packages by the files they provide.
+[package.metadata.generate-rpm.requires]
+"libxkbcommon.so.0()(64bit)" = "*"
+"libxkbcommon-x11.so.0()(64bit)" = "*"
+"libwayland-client.so.0()(64bit)" = "*"
+"libwayland-cursor.so.0()(64bit)" = "*"
+"libwayland-egl.so.1()(64bit)" = "*"
+"libX11.so.6()(64bit)" = "*"
+"libXcursor.so.1()(64bit)" = "*"
+"libXrandr.so.2()(64bit)" = "*"
+"libXi.so.6()(64bit)" = "*"
+"libEGL.so.1()(64bit)" = "*"
+"libGL.so.1()(64bit)" = "*"
+
+[package.metadata.generate-rpm.recommends]
+xdg-desktop-portal = "*"
 
 [dependencies]
 # GUI
