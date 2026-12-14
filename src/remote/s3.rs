@@ -352,15 +352,9 @@ impl RemoteFs for S3Fs {
     async fn download(&mut self, remote: &str, local: &Path, offset: u64, ctl: &TransferCtl) -> Result<()> {
         let (bucket, key) = self.bucket_key(remote)?;
         self.be.log(LogLevel::Command, &self.label, format!("GetObject {key}"));
-        let mut file = if offset > 0 {
-            let mut f = tokio::fs::OpenOptions::new().write(true).open(local).await?;
-            f.set_len(offset).await?;
-            use tokio::io::AsyncSeekExt;
-            f.seek(std::io::SeekFrom::Start(offset)).await?;
-            f
-        } else {
-            tokio::fs::File::create(local).await.with_context(|| format!("Cannot create {}", local.display()))?
-        };
+        // Opened at the first byte: the library checks the reply before sending any, so a
+        // request the server refuses (403, 404) leaves the local file as it was.
+        let mut file = crate::backend::LazyFile::new(local, offset);
         let mut w = ProgressWriter::new(&mut file, ctl.clone());
         let r = if offset > 0 {
             bucket.get_object_range_to_writer(&key, offset, None, &mut w).await
@@ -371,8 +365,7 @@ impl RemoteFs for S3Fs {
             bail!(crate::backend::Cancelled);
         }
         r.map_err(s3err)?;
-        use tokio::io::AsyncWriteExt;
-        file.flush().await?;
+        file.finish().await?;
         Ok(())
     }
 

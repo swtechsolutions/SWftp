@@ -397,6 +397,79 @@ fn schedule_pause(ctl: &TransferCtl, n: usize, pause: &mut Pause) {
     }
 }
 
+/// A download's local file, opened only when the first bytes arrive (created, or cut back to
+/// `offset` to resume), so a download the server refuses leaves an existing file as it was.
+/// Call [`LazyFile::finish`] after a successful download: it creates the file if no bytes came.
+pub struct LazyFile {
+    path: std::path::PathBuf,
+    offset: u64,
+    file: Option<tokio::fs::File>,
+}
+
+impl LazyFile {
+    pub fn new(path: &std::path::Path, offset: u64) -> Self {
+        Self { path: path.to_path_buf(), offset, file: None }
+    }
+
+    /// The open file, opening it now if needed. A quick blocking open: tokio's own file
+    /// open would hand it to a blocking thread anyway.
+    fn file(&mut self) -> std::io::Result<&mut tokio::fs::File> {
+        if self.file.is_none() {
+            let f = open_for_download(&self.path, self.offset)
+                .map_err(|e| std::io::Error::new(e.kind(), format!("Cannot create {}: {e}", self.path.display())))?;
+            self.file = Some(tokio::fs::File::from_std(f));
+        }
+        Ok(self.file.as_mut().expect("just opened"))
+    }
+
+    /// Creates the file if the download sent no bytes, and flushes it.
+    pub async fn finish(&mut self) -> std::io::Result<()> {
+        self.file()?.flush().await
+    }
+}
+
+fn open_for_download(path: &std::path::Path, offset: u64) -> std::io::Result<std::fs::File> {
+    use std::io::Seek;
+    if offset == 0 {
+        return std::fs::File::create(path);
+    }
+    let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
+    f.set_len(offset)?;
+    f.seek(std::io::SeekFrom::Start(offset))?;
+    Ok(f)
+}
+
+impl AsyncWrite for LazyFile {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.file() {
+            Ok(f) => std::pin::Pin::new(f).poll_write(cx, buf),
+            Err(e) => std::task::Poll::Ready(Err(e)),
+        }
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.file.as_mut() {
+            Some(f) => std::pin::Pin::new(f).poll_flush(cx),
+            None => std::task::Poll::Ready(Ok(())),
+        }
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.file.as_mut() {
+            Some(f) => std::pin::Pin::new(f).poll_shutdown(cx),
+            None => std::task::Poll::Ready(Ok(())),
+        }
+    }
+}
+
 /// AsyncWrite wrapper that counts bytes, applies the speed limit and aborts on cancel
 /// (used for S3 downloads, where the library drives the copy loop).
 pub struct ProgressWriter<'a, W> {
@@ -487,6 +560,57 @@ impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lazy_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("swftp-lazy-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_refused_download_leaves_the_local_file_alone() {
+        let dir = lazy_dir();
+        let path = dir.join("keep.txt");
+        std::fs::write(&path, "precious").unwrap();
+        // Opened for a download that the server then refuses: nothing is written.
+        drop(LazyFile::new(&path, 0));
+        drop(LazyFile::new(&path, 3));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "precious");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazy_file_replaces_resumes_and_creates_empty_files() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let dir = lazy_dir();
+        let path = dir.join("f.txt");
+        std::fs::write(&path, "abcdef").unwrap();
+        rt.block_on(async {
+            let mut f = LazyFile::new(&path, 0);
+            f.write_all(b"new").await.unwrap();
+            f.finish().await.unwrap();
+        });
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+
+        std::fs::write(&path, "abcdef").unwrap();
+        rt.block_on(async {
+            let mut f = LazyFile::new(&path, 3);
+            f.write_all(b"XY").await.unwrap();
+            f.finish().await.unwrap();
+        });
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "abcXY");
+
+        // An empty object sends no bytes: finishing still creates the file.
+        let empty = dir.join("empty.txt");
+        rt.block_on(async { LazyFile::new(&empty, 0).finish().await.unwrap() });
+        assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0);
+
+        // A folder that doesn't exist: the error names the file.
+        let missing = dir.join("no").join("x.txt");
+        let e = rt.block_on(async { LazyFile::new(&missing, 0).write_all(b"x").await.unwrap_err() });
+        assert!(e.to_string().contains("x.txt"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn run(mut eol: Eol, chunks: &[&[u8]]) -> Vec<u8> {
         let mut out = Vec::new();

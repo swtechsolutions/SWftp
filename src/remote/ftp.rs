@@ -490,20 +490,14 @@ impl RemoteFs for FtpFs {
             self.s.resume_transfer(offset as usize).await?;
         }
         self.be.log(LogLevel::Command, &self.label, format!("RETR {remote}"));
-        let mut file = if offset > 0 {
-            let mut f = tokio::fs::OpenOptions::new().write(true).open(local).await?;
-            f.seek(std::io::SeekFrom::Start(offset)).await?;
-            f.set_len(offset).await?;
-            f
-        } else {
-            tokio::fs::File::create(local).await.with_context(|| format!("Cannot create {}", local.display()))?
-        };
+        // Opened at the first byte: a RETR the server refuses leaves the local file as it was.
+        let mut file = crate::backend::LazyFile::new(local, offset);
         let mut stream = self.s.retr_as_stream(remote).await?;
         let r = pump_eol(&mut stream, &mut file, ctl, eol).await;
         match r {
             Ok(_) => {
                 stream.finish().await?;
-                file.flush().await?;
+                file.finish().await?;
                 Ok(())
             }
             Err(e) => {
