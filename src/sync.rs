@@ -144,11 +144,7 @@ pub fn save_record(path: &Path, r: &Record) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, serde_json::to_string(r)?)?;
-    std::fs::rename(&tmp, path)?;
+    crate::config::write_atomic(path, serde_json::to_string(r)?.as_bytes())?;
     Ok(())
 }
 
