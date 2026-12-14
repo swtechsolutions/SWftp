@@ -22,7 +22,10 @@ use s3::BucketConfiguration;
 
 use super::proxy::ProxyConfig;
 use super::{Capabilities, ConnectParams, RemoteFs};
-use crate::backend::{Backend, LogLevel, ProgressReader, ProgressWriter, TransferCtl};
+use crate::backend::{Backend, LogLevel, ProgressReader, ProgressWriter, TransferCtl, stall_guard};
+
+/// How long one upload request (one part of up to 8 MiB) may take: about 9 KB/s.
+const UPLOAD_PART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 use crate::model::{Entry, EntryKind, LogonType, rname};
 
 pub struct S3Fs {
@@ -149,7 +152,7 @@ impl S3Fs {
 
     /// HTTP client for presigned requests, through the proxy if one is set.
     fn http(&self) -> Result<reqwest::Client> {
-        let mut c = reqwest::Client::builder();
+        let mut c = reqwest::Client::builder().timeout(self.be.timeout() * 2);
         if let Some(px) = &self.proxy {
             c = c.proxy(px.reqwest()?);
         }
@@ -350,30 +353,39 @@ impl RemoteFs for S3Fs {
     }
 
     async fn download(&mut self, remote: &str, local: &Path, offset: u64, ctl: &TransferCtl) -> Result<()> {
-        let (bucket, key) = self.bucket_key(remote)?;
+        let (mut bucket, key) = self.bucket_key(remote)?;
+        // The library's limit covers the whole request, so a large download could never
+        // finish within it. Instead the download fails only when no data comes for a while.
+        bucket.request_timeout = None;
         self.be.log(LogLevel::Command, &self.label, format!("GetObject {key}"));
         // Opened at the first byte: the library checks the reply before sending any, so a
         // request the server refuses (403, 404) leaves the local file as it was.
         let mut file = crate::backend::LazyFile::new(local, offset);
         let mut w = ProgressWriter::new(&mut file, ctl.clone());
-        let r = if offset > 0 {
-            bucket.get_object_range_to_writer(&key, offset, None, &mut w).await
-        } else {
-            bucket.get_object_to_writer(&key, &mut w).await
+        let get = async {
+            if offset > 0 {
+                bucket.get_object_range_to_writer(&key, offset, None, &mut w).await.map_err(s3err)
+            } else {
+                bucket.get_object_to_writer(&key, &mut w).await.map_err(s3err)
+            }
         };
+        let r = stall_guard(get, &ctl.progress, self.be.timeout() * 2).await;
         if ctl.cancelled() {
             bail!(crate::backend::Cancelled);
         }
-        r.map_err(s3err)?;
+        r?;
         file.finish().await?;
         Ok(())
     }
 
     async fn upload(&mut self, local: &Path, remote: &str, _offset: u64, ctl: &TransferCtl) -> Result<()> {
-        let (bucket, key) = self.bucket_key(remote)?;
+        let (mut bucket, key) = self.bucket_key(remote)?;
         if key.is_empty() {
             bail!("Files must be uploaded into a bucket");
         }
+        // Each request sends up to one 8 MiB part, read ahead of time, so progress doesn't show
+        // a stalled part: the limit is per request, long enough for a part on a slow line.
+        bucket.request_timeout = Some(UPLOAD_PART_TIMEOUT);
         self.be.log(LogLevel::Command, &self.label, format!("PutObject {key}"));
         let file = tokio::fs::File::open(local).await.with_context(|| format!("Cannot open {}", local.display()))?;
         let mut r = ProgressReader::new(file, ctl.clone());
