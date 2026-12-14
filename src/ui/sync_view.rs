@@ -566,7 +566,7 @@ mod tests {
     use crate::sync::Plan;
 
     fn prepared(plan: Plan, local: Tree, remote: Tree) -> Prepared {
-        Prepared { plan, local, remote, record_path: None, record: None, record_problem: None, in_sync: false, endpoint: String::new() }
+        Prepared { plan, local, remote, record_path: None, record: None, record_problem: None, in_sync: false, endpoint: String::new(), read_as: None }
     }
 
     #[test]

@@ -160,6 +160,8 @@ struct EditedFile {
     remote: String,
     site: Arc<ConnectParams>,
     mtime: Option<SystemTime>,
+    /// The time the file had when last sent (queued for upload), or when downloaded.
+    sent: Option<SystemTime>,
     prompting: bool,
 }
 
@@ -991,7 +993,7 @@ impl SwApp {
                     if c.after == After::Edit {
                         self.open_local_file(&c.local);
                         let mtime = std::fs::metadata(&c.local).and_then(|m| m.modified()).ok();
-                        self.edits.push(EditedFile { local: c.local.clone(), remote: c.remote.clone(), site: c.site.clone(), mtime, prompting: false });
+                        self.edits.push(EditedFile { local: c.local.clone(), remote: c.remote.clone(), site: c.site.clone(), mtime, sent: mtime, prompting: false });
                         continue;
                     }
                     let parent = c.local.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
@@ -2899,6 +2901,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
                 Some(true) => {
                     if let Some(e) = self.edits.get_mut(idx) {
                         e.prompting = false;
+                        e.sent = e.mtime;
                         let (local, remote, site) = (e.local.clone(), e.remote.clone(), e.site.clone());
                         let size = std::fs::metadata(&local).map(|m| m.len()).unwrap_or(0);
                         self.queue.add(NewTransfer {
@@ -3493,14 +3496,21 @@ impl eframe::App for SwApp {
                 log::warn!("{msg}");
             }
         }
-        // What the saved queue still needs (an edited file's upload, run after the restart).
-        let queued: Vec<PathBuf> = self.queue.snapshot().into_iter().map(|t| t.local).collect();
+        // Kept: what the saved queue still needs (an edited file's upload, run after the
+        // restart), and edits not sent yet (saved but not noticed, being asked about, or
+        // declined), so quitting never throws away the user's changes.
+        let mut keep: Vec<PathBuf> = self.queue.snapshot().into_iter().map(|t| t.local).collect();
+        for e in &self.edits {
+            if edit_unsent(std::fs::metadata(&e.local).and_then(|m| m.modified()).ok(), e.sent) {
+                keep.push(e.local.clone());
+            }
+        }
         self.queue.cancel_all();
         let pool = self.queue.pool.clone();
         let _ = self._rt.block_on(async move {
             tokio::time::timeout(std::time::Duration::from_secs(2), pool.close_all()).await
         });
-        for dir in edit_dirs_to_remove(&self.edit_dirs, &queued) {
+        for dir in edit_dirs_to_remove(&self.edit_dirs, &keep) {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -3545,9 +3555,15 @@ fn keep_runtime_fields(draft: &mut Settings, current: &Settings) {
 }
 
 /// The View/Edit folders to remove on quitting: this instance's own (`dirs`), except those
-/// holding a file the saved queue will still transfer.
-fn edit_dirs_to_remove(dirs: &[PathBuf], queued: &[PathBuf]) -> Vec<PathBuf> {
-    dirs.iter().filter(|d| !queued.iter().any(|q| q.starts_with(d))).cloned().collect()
+/// holding a file in `keep`.
+fn edit_dirs_to_remove(dirs: &[PathBuf], keep: &[PathBuf]) -> Vec<PathBuf> {
+    dirs.iter().filter(|d| !keep.iter().any(|q| q.starts_with(d))).cloned().collect()
+}
+
+/// An edited file holds changes not sent to the server: its time now differs from when it
+/// was downloaded or last queued for upload.
+fn edit_unsent(now: Option<SystemTime>, sent: Option<SystemTime>) -> bool {
+    now.is_some() && now != sent
 }
 
 /// The log line for a server item left out of a download because its name can't be used as a
@@ -3622,6 +3638,13 @@ mod tests {
         let queued = vec![b.join("page.html"), PathBuf::from("C:/work/other.txt")];
         assert_eq!(edit_dirs_to_remove(&[a.clone(), b], &queued), vec![a]);
         assert!(edit_dirs_to_remove(&[], &queued).is_empty(), "another instance's folders are never listed");
+    }
+    #[test]
+    fn an_edit_is_unsent_until_its_upload_is_queued() {
+        let t = |s| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(s));
+        assert!(!edit_unsent(t(1), t(1)), "as downloaded, or as last queued for upload");
+        assert!(edit_unsent(t(2), t(1)), "saved since");
+        assert!(!edit_unsent(None, t(1)), "gone already");
     }
     #[test]
     fn update_bar_text_names_both_versions() {

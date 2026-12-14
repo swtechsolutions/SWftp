@@ -118,12 +118,22 @@ pub fn join(dir: &str, name: &str) -> String {
     Path::new(dir).join(name).to_string_lossy().to_string()
 }
 
-/// Whether a name from a server can be used as one local file or folder name. Refused: empty
-/// names, names of only dots and spaces (Windows reads `...` like `..`), and names with a path
-/// separator, a drive or stream colon, or NUL — any of which could put a download outside its
-/// folder. A server can send any of these, as `\` and `:` are ordinary on Unix and S3.
+/// Whether a name from a server can be used as one local file or folder name. A server can
+/// send any name: `\` and `:` are ordinary on Unix and S3. Refused:
+/// - names that could put a download outside its folder: empty, only dots and spaces
+///   (Windows reads `...` like `..`), or with a path separator or a drive or stream colon;
+/// - names Windows changes or can't create: a trailing dot or space (trimmed, so `a.` would
+///   write `a`), control characters, `<>"|?*`, and device names such as `CON` or `nul.txt`.
 pub fn safe_name(name: &str) -> bool {
-    !name.trim_matches(['.', ' ']).is_empty() && !name.contains(['/', '\\', ':', '\0'])
+    const DEVICES: [&str; 22] = [
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3",
+        "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_lowercase();
+    !name.trim_matches(['.', ' ']).is_empty()
+        && !name.ends_with(['.', ' '])
+        && !name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+        && !DEVICES.contains(&stem.as_str())
 }
 
 /// `dir` joined with the `/`-separated `rel` (empty segments skipped), or `None` if any
@@ -418,10 +428,15 @@ mod name_tests {
 
     #[test]
     fn safe_names_stay_inside_their_folder() {
-        for ok in ["a.txt", ".htaccess", "..a", "a..b", "x y", "10-30.log", "naïve"] {
+        for ok in ["a.txt", ".htaccess", "..a", "a..b", "x y", "10-30.log", "naïve", "console.txt", "com10", "nullable"] {
             assert!(safe_name(ok), "{ok}");
         }
         for bad in ["", ".", "..", "...", ". .", "..\\x.exe", "a\\b", "\\Users\\x", "a/b", "c:x", "a:stream", "a\0b"] {
+            assert!(!safe_name(bad), "{bad:?}");
+        }
+        // Windows quirks: device names (with any extension), and names that Windows trims or
+        // can't create.
+        for bad in ["CON", "nul.txt", "Com1", "lpt9.log", "aux", "prn.", "a.", "a ", "a?b", "a|b", "a*b", "a<b", "a>b", "a\"b", "a\u{1}b"] {
             assert!(!safe_name(bad), "{bad:?}");
         }
     }

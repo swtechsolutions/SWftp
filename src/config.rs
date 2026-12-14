@@ -98,9 +98,10 @@ pub(crate) fn load_json<T: for<'de> Deserialize<'de> + Default>(name: &str) -> T
 /// retries, as another program's hold is usually brief): defaults, and saving it is refused.
 pub(crate) fn load_json_at<T: for<'de> Deserialize<'de> + Default>(path: &Path, move_damaged: bool) -> T {
     let mut tries = 0;
-    let s = loop {
-        match std::fs::read_to_string(path) {
-            Ok(s) => break s,
+    // Read as bytes: text that isn't UTF-8 (UTF-16 from PowerShell 5) is damaged, not locked.
+    let bytes = loop {
+        match std::fs::read(path) {
+            Ok(b) => break b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return T::default(),
             Err(e) if tries < 3 => {
                 tries += 1;
@@ -119,7 +120,7 @@ pub(crate) fn load_json_at<T: for<'de> Deserialize<'de> + Default>(path: &Path, 
         }
     };
     // Editors such as Notepad / PowerShell may prepend a UTF-8 byte-order mark.
-    serde_json::from_str(s.strip_prefix('\u{feff}').unwrap_or(&s)).unwrap_or_else(|e| {
+    serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)).unwrap_or_else(|e| {
         log::warn!("Could not parse {}: {e}", path.display());
         if !move_damaged {
             mark_unsavable(path);
@@ -272,23 +273,23 @@ impl Site {
         crate::exclude::Exclusions::new(self.exclusions.as_deref().unwrap_or(global))
     }
 
-    /// The server a two-way sync record belongs to: protocol, user, host and port (for S3 also
-    /// endpoint, region and bucket). Host names are matched ignoring case. A record made
-    /// with another server isn't trusted, so editing a site never turns "missing on the new
-    /// server" into "deleted on the server".
+    /// Where a two-way sync record's files live: the host (FTP and SFTP), or the endpoint and
+    /// bucket (S3), ignoring case, scheme and a trailing `/`. A record made with another
+    /// server isn't trusted, so pointing a site elsewhere never turns "missing on the new
+    /// server" into "deleted on the server". User, port, protocol, keys and region are left
+    /// out: changing those still reaches the same files.
     pub fn endpoint(&self) -> String {
-        let host = self.host.trim().to_lowercase();
-        let user = self.user.trim();
+        let norm = |s: &str| {
+            let s = s.trim().to_lowercase();
+            let s = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")).unwrap_or(&s);
+            s.trim_end_matches('/').to_string()
+        };
         match self.protocol {
-            Protocol::Ftp => format!("ftp://{user}@{host}:{}", self.effective_port()),
-            Protocol::Sftp => format!("sftp://{user}@{host}:{}", self.effective_port()),
-            Protocol::S3 => format!(
-                "s3://{user}@{host}:{}/{}/{}/{}",
-                self.effective_port(),
-                self.s3_endpoint.trim().to_lowercase(),
-                self.s3_region.trim(),
-                self.s3_bucket.trim()
-            ),
+            Protocol::Ftp | Protocol::Sftp => norm(&self.host),
+            Protocol::S3 => {
+                let endpoint = if self.s3_endpoint.trim().is_empty() { &self.host } else { &self.s3_endpoint };
+                format!("s3://{}/{}", norm(endpoint), self.s3_bucket.trim())
+            }
         }
     }
 
@@ -1238,6 +1239,33 @@ mod file_tests {
         assert!(!path.exists());
         let moved = std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("trust.json.broken-"));
         assert!(moved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn endpoint_ignores_harmless_site_edits() {
+        let ftp = Site { protocol: Protocol::Ftp, host: "Example.com ".into(), port: 0, user: "a".into(), ..Site::default() };
+        let mut edited = ftp.clone();
+        (edited.user, edited.port, edited.protocol, edited.host) = ("b".into(), 2121, Protocol::Sftp, "example.com".into());
+        assert_eq!(ftp.endpoint(), edited.endpoint());
+        let moved = Site { host: "other.example.com".into(), ..ftp.clone() };
+        assert_ne!(ftp.endpoint(), moved.endpoint());
+
+        let s3 = Site { protocol: Protocol::S3, s3_endpoint: "https://S3.example.com/".into(), s3_bucket: "web".into(), user: "KEY1".into(), ..Site::default() };
+        let rotated = Site { s3_endpoint: "s3.example.com".into(), user: "KEY2".into(), s3_region: "us-east-1".into(), ..s3.clone() };
+        assert_eq!(s3.endpoint(), rotated.endpoint());
+        assert_ne!(s3.endpoint(), Site { s3_bucket: "backup".into(), ..s3.clone() }.endpoint());
+        assert_ne!(s3.endpoint(), ftp.endpoint());
+    }
+
+    #[test]
+    fn a_file_that_isnt_utf8_counts_as_damaged_not_locked() {
+        let dir = temp_dir();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, [0xFF, 0xFE, b'{', 0, b'}', 0]).unwrap();
+        let _: Vec<String> = load_json_at(&path, true);
+        assert!(!path.exists(), "moved aside like any damaged file");
+        save_json_at(&path, &vec!["x".to_string()]).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
