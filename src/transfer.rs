@@ -1068,13 +1068,13 @@ fn remote_file_state(e: &crate::model::Entry, precision: TimePrecision) -> FileS
 /// Whether the remote target is still what the preview saw. `stat` answers most cases. When
 /// it disagrees, the parent's listing decides, as the scan used listings: `stat` doesn't
 /// see folders on S3 or most FTP servers, and FTP's SIZE/MDTM can differ from its LIST.
-async fn remote_matches(conn: &mut Conn, path: &str, expect: &Expect) -> Result<bool> {
+async fn remote_matches(conn: &mut (impl crate::remote::RemoteFs + ?Sized), path: &str, expect: &Expect) -> Result<bool> {
     Ok(matches(expect, &remote_target(conn, path, expect).await?))
 }
 
 /// What is at `path` now, as far as checking `expect` needs: `stat` answers when it agrees;
 /// otherwise the parent's listing (as the scan saw it) decides.
-async fn remote_target(conn: &mut Conn, path: &str, expect: &Expect) -> Result<Target> {
+async fn remote_target(conn: &mut (impl crate::remote::RemoteFs + ?Sized), path: &str, expect: &Expect) -> Result<Target> {
     let now = match conn.stat(path).await? {
         None => Target::Absent,
         Some(e) if e.is_dir() => Target::Dir,
@@ -1082,6 +1082,14 @@ async fn remote_target(conn: &mut Conn, path: &str, expect: &Expect) -> Result<T
     };
     if matches(expect, &now) || *expect == Expect::Absent {
         return Ok(now); // for Absent, stat found something
+    }
+    // A file is there, its time just read another way: its own listing line, when the
+    // server can give one, is what the scan saw, without listing the whole folder.
+    if matches!(now, Target::File(_))
+        && let Ok(Some(e)) = conn.list_one(path).await
+        && !e.is_dir()
+    {
+        return Ok(Target::File(remote_file_state(&e, conn.mtime_precision())));
     }
     // A parent that can't be listed (e.g. gone) holds nothing the preview expected.
     let Ok((entries, complete)) = conn.list_for_sync(&rparent(path)).await else { return Ok(Target::Other) };
@@ -1098,13 +1106,19 @@ async fn remote_target(conn: &mut Conn, path: &str, expect: &Expect) -> Result<T
 /// The state of a just-written remote file, as a sync record keeps it: as the next scan will
 /// see it. Without exact listing times (FTP without MLSD) that is the parent's listing, since
 /// `stat` (MDTM) can differ from LIST by the server's time zone; `stat` answers otherwise.
-async fn remote_state_after(conn: &mut Conn, path: &str) -> Option<FileState> {
+async fn remote_state_after(conn: &mut (impl crate::remote::RemoteFs + ?Sized), path: &str) -> Option<FileState> {
     let precision = conn.mtime_precision();
-    if precision != TimePrecision::Seconds
-        && let Ok((entries, _)) = conn.list_for_sync(&rparent(path)).await
-    {
-        let name = crate::model::rname(path);
-        return entries.iter().find(|e| e.name == name && !e.is_dir()).map(|e| remote_file_state(e, precision));
+    if precision != TimePrecision::Seconds {
+        // The file alone when the server can list it: the folder may hold thousands.
+        if let Ok(Some(e)) = conn.list_one(path).await
+            && !e.is_dir()
+        {
+            return Some(remote_file_state(&e, precision));
+        }
+        if let Ok((entries, _)) = conn.list_for_sync(&rparent(path)).await {
+            let name = crate::model::rname(path);
+            return entries.iter().find(|e| e.name == name && !e.is_dir()).map(|e| remote_file_state(e, precision));
+        }
     }
     match conn.stat(path).await {
         Ok(Some(e)) if !e.is_dir() => Some(remote_file_state(&e, precision)),
@@ -1115,7 +1129,7 @@ async fn remote_state_after(conn: &mut Conn, path: &str) -> Option<FileState> {
 /// Delete a remote file, or a remote folder only if it is empty.
 async fn remote_delete(conn: &mut Conn, path: &str, dir: bool, expect: Option<&Expect>) -> Result<Outcome> {
     if let Some(e) = expect {
-        match remote_target(conn, path, e).await? {
+        match remote_target(conn.as_mut(), path, e).await? {
             now if matches(e, &now) => {}
             // On S3 a folder without a marker is gone once its files are: nothing left to do.
             Target::Absent if dir && *e == Expect::Dir => return Ok(Outcome::Done),
@@ -1323,7 +1337,7 @@ async fn run_with_conn(
                 return remote_mkdir(conn, pool, site_id, &job.remote, job.expect.as_ref(), job.sync).await;
             }
             if let Some(e) = &job.expect
-                && !remote_matches(conn, &job.remote, e).await?
+                && !remote_matches(conn.as_mut(), &job.remote, e).await?
             {
                 return Ok(changed());
             }
@@ -1393,7 +1407,7 @@ async fn run_with_conn(
                 let _ = conn.set_mtime(&remote_path, m).await;
             }
             if job.sync {
-                *target = remote_state_after(conn, &remote_path).await;
+                *target = remote_state_after(conn.as_mut(), &remote_path).await;
             }
             Ok(Outcome::Done)
         }
@@ -1451,6 +1465,10 @@ mod tests {
         stat_shift: i64,
         /// Stands for an FTP connection that stopped answering.
         dead: bool,
+        /// Can list a single file (FTP's `LIST name`).
+        single: bool,
+        /// Folder listings made.
+        lists: usize,
     }
 
     impl MemFs {
@@ -1468,6 +1486,7 @@ mod tests {
             Ok("/".into())
         }
         async fn list(&mut self, path: &str) -> Result<Vec<crate::model::Entry>> {
+            self.lists += 1;
             let prefix = format!("{}/", path.trim_end_matches('/'));
             let mut out = Vec::new();
             let mut dirs = BTreeSet::new();
@@ -1527,6 +1546,12 @@ mod tests {
         fn usable(&self) -> bool {
             !self.dead
         }
+        async fn list_one(&mut self, path: &str) -> Result<Option<crate::model::Entry>> {
+            if !self.single {
+                return Ok(None);
+            }
+            Ok(self.files.get(path).map(|&(size, m)| Self::entry(crate::model::rname(path), size, m)))
+        }
         async fn close(&mut self) {}
     }
 
@@ -1573,6 +1598,22 @@ mod tests {
         assert_eq!(r.ok(), Some(changed()));
     }
 
+    /// Checking a target against its preview on a LIST-only server: MDTM's exact time rarely
+    /// equals the listed one, so the file's own listing settles it, not its whole folder.
+    #[test]
+    fn a_listed_target_is_checked_without_listing_its_folder() {
+        use chrono::TimeZone;
+        let t = Local.with_ymd_and_hms(2024, 5, 1, 12, 30, 0).unwrap();
+        let was = FileState { size: 3, mtime: Some(t.timestamp()), precision: TimePrecision::Minutes };
+        let mut fs = MemFs { minutes: true, stat_shift: 3 * 3600, single: true, ..Default::default() };
+        fs.files.insert("/b/f".into(), (3, Some(t)));
+        assert!(block_on(remote_matches(&mut fs, "/b/f", &Expect::File(was))).unwrap());
+        assert_eq!(fs.lists, 0, "the folder was listed");
+        // Changed since the preview: still seen.
+        fs.files.insert("/b/f".into(), (4, Some(t)));
+        assert!(!block_on(remote_matches(&mut fs, "/b/f", &Expect::File(was))).unwrap());
+    }
+
     #[test]
     fn day_only_remote_time_still_matches_its_preview() {
         use chrono::TimeZone;
@@ -1582,7 +1623,7 @@ mod tests {
         let mut fs = MemFs { minutes: true, ..Default::default() };
         fs.files.insert("/b/f".into(), (3, Some(t.with_timezone(&Local))));
         let mut conn: Conn = Box::new(fs);
-        assert!(block_on(remote_matches(&mut conn, "/b/f", &Expect::File(was))).unwrap());
+        assert!(block_on(remote_matches(conn.as_mut(), "/b/f", &Expect::File(was))).unwrap());
     }
 
     #[test]
@@ -1594,13 +1635,21 @@ mod tests {
         // sees every uploaded file as changed on the server.
         let mut fs = MemFs { minutes: true, stat_shift: 3 * 3600, ..Default::default() };
         fs.files.insert("/b/f".into(), (3, Some(t)));
+        fs.files.insert("/b/other".into(), (9, Some(t)));
         let mut conn: Conn = Box::new(fs);
-        assert_eq!(block_on(remote_state_after(&mut conn, "/b/f")), Some(listed));
+        assert_eq!(block_on(remote_state_after(conn.as_mut(), "/b/f")), Some(listed));
+        // A server that can list the one file: same state, without listing the folder (with
+        // thousands of files, a folder listing after every upload took hours).
+        let mut fs = MemFs { minutes: true, stat_shift: 3 * 3600, single: true, ..Default::default() };
+        fs.files.insert("/b/f".into(), (3, Some(t)));
+        fs.files.insert("/b/other".into(), (9, Some(t)));
+        assert_eq!(block_on(remote_state_after(&mut fs, "/b/f")), Some(listed));
+        assert_eq!(fs.lists, 0, "the folder was listed");
         // Exact times (MLSD, SFTP, S3): stat answers.
         let mut fs = MemFs { stat_shift: 7, ..Default::default() };
         fs.files.insert("/b/f".into(), (3, Some(t)));
         let mut conn: Conn = Box::new(fs);
-        let got = block_on(remote_state_after(&mut conn, "/b/f")).unwrap();
+        let got = block_on(remote_state_after(conn.as_mut(), "/b/f")).unwrap();
         assert_eq!(got.mtime, Some(t.timestamp() + 7));
     }
     fn params(name: &str) -> Arc<ConnectParams> {
