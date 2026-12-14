@@ -847,6 +847,10 @@ impl SwApp {
         for name in names {
             let Some(e) = tab.remote.entry(name).cloned() else { continue };
             let remote = rjoin(&tab.remote.path, &e.name);
+            let Some(local) = local::join_rel(&local_dir, &e.name) else {
+                self.be.log(LogLevel::Error, "SWftp", unsafe_name_skipped(&remote));
+                continue;
+            };
             if e.is_dir() {
                 roots.push((remote, true));
             } else {
@@ -854,7 +858,7 @@ impl SwApp {
                 self.queue.add(NewTransfer {
                     dir: Direction::Download,
                     kind: Kind::File,
-                    local: local_dir.join(&e.name),
+                    local,
                     remote,
                     size: e.size,
                     site: site.clone(),
@@ -1399,10 +1403,10 @@ impl SwApp {
                     if !req.seen.insert(it.remote.clone()) {
                         continue;
                     }
-                    let mut local = req.local_dir.clone();
-                    for part in it.rel.split('/').filter(|p| !p.is_empty()) {
-                        local.push(part);
-                    }
+                    let Some(local) = local::join_rel(&req.local_dir, &it.rel) else {
+                        self.be.log(LogLevel::Error, "SWftp", unsafe_name_skipped(&it.remote));
+                        continue;
+                    };
                     self.queue.add(NewTransfer {
                         dir: Direction::Download,
                         kind: if it.is_dir { Kind::Mkdir } else { Kind::File },
@@ -3250,10 +3254,14 @@ In a URL, write '@' in a password as %40 and '/' as %2F.");
             let local_dir = PathBuf::from(&self.tabs[idx].local.path);
             if let Some(site) = self.tabs[idx].site.clone() {
                 for it in items.into_iter().filter(|i| !i.is_dir) {
+                    let Some(local) = local::join_rel(&local_dir, rname(&it.remote)) else {
+                        self.be.log(LogLevel::Error, "SWftp", unsafe_name_skipped(&it.remote));
+                        continue;
+                    };
                     self.queue.add(NewTransfer {
                         dir: Direction::Download,
                         kind: Kind::File,
-                        local: local_dir.join(rname(&it.remote)),
+                        local,
                         remote: it.remote,
                         size: it.size,
                         site: site.clone(),
@@ -3525,6 +3533,12 @@ fn keep_runtime_fields(draft: &mut Settings, current: &Settings) {
     draft.last_update_check = current.last_update_check;
     draft.skipped_version = current.skipped_version.clone();
     draft.update_seen = current.update_seen.clone();
+}
+
+/// The log line for a server item left out of a download because its name can't be used as a
+/// local name without leaving the folder.
+fn unsafe_name_skipped(remote: &str) -> String {
+    format!("Skipped {remote}: its name can't be used for a file or folder on Windows")
 }
 
 fn update_bar_text(latest: &str, current: &str) -> String {

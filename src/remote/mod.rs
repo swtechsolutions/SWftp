@@ -248,6 +248,12 @@ async fn scan_dyn(
                 continue;
             }
             let key = if rel.is_empty() { e.name.clone() } else { format!("{rel}/{}", e.name) };
+            if !crate::local::safe_name(&e.name) {
+                // Can't be written locally without leaving the folder: shown as can't-sync,
+                // and nothing under it is scanned, transferred or deleted.
+                tree.insert(key, Node::Unreadable);
+                continue;
+            }
             if e.is_dir() {
                 if e.is_link() && !follow_links {
                     // Not followed, but not absent either: nothing under it may be deleted on
@@ -428,6 +434,18 @@ mod scan_tests {
         assert_eq!(t["site"], Node::Unreadable);
         assert!(!t.contains_key("site/index.html"), "{t:?}");
         assert!(t.contains_key("a.txt"));
+    }
+
+    #[test]
+    fn names_unsafe_on_windows_are_unreadable_and_not_entered() {
+        let mut f = fake(vec![file("..\\..\\x.exe"), dir(".."), dir("a:b"), file("ok.txt")]);
+        f.dirs.insert("/r/a:b".into(), vec![file("inner.txt")]);
+        let t = scan(&mut f, &Exclusions::default(), |_| true).unwrap();
+        assert_eq!(t["..\\..\\x.exe"], Node::Unreadable);
+        assert_eq!(t[".."], Node::Unreadable);
+        assert_eq!(t["a:b"], Node::Unreadable);
+        assert!(!t.contains_key("a:b/inner.txt"), "{t:?}");
+        assert!(matches!(t["ok.txt"], Node::File(_)));
     }
 
     #[test]

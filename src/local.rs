@@ -118,6 +118,27 @@ pub fn join(dir: &str, name: &str) -> String {
     Path::new(dir).join(name).to_string_lossy().to_string()
 }
 
+/// Whether a name from a server can be used as one local file or folder name. Refused: empty
+/// names, names of only dots and spaces (Windows reads `...` like `..`), and names with a path
+/// separator, a drive or stream colon, or NUL — any of which could put a download outside its
+/// folder. A server can send any of these, as `\` and `:` are ordinary on Unix and S3.
+pub fn safe_name(name: &str) -> bool {
+    !name.trim_matches(['.', ' ']).is_empty() && !name.contains(['/', '\\', ':', '\0'])
+}
+
+/// `dir` joined with the `/`-separated `rel` (empty segments skipped), or `None` if any
+/// segment isn't a [`safe_name`].
+pub fn join_rel(dir: &Path, rel: &str) -> Option<PathBuf> {
+    let mut path = dir.to_path_buf();
+    for part in rel.split('/').filter(|p| !p.is_empty()) {
+        if !safe_name(part) {
+            return None;
+        }
+        path.push(part);
+    }
+    Some(path)
+}
+
 /// A local file found while walking a directory for upload.
 pub struct LocalItem {
     pub path: PathBuf,
@@ -388,6 +409,31 @@ pub fn reveal(path: &Path) {
     {
         let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
         let _ = open::that(dir);
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    #[test]
+    fn safe_names_stay_inside_their_folder() {
+        for ok in ["a.txt", ".htaccess", "..a", "a..b", "x y", "10-30.log", "naïve"] {
+            assert!(safe_name(ok), "{ok}");
+        }
+        for bad in ["", ".", "..", "...", ". .", "..\\x.exe", "a\\b", "\\Users\\x", "a/b", "c:x", "a:stream", "a\0b"] {
+            assert!(!safe_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn join_rel_refuses_any_unsafe_segment() {
+        let root = Path::new("C:/dl");
+        assert_eq!(join_rel(root, "a/b.txt"), Some(root.join("a").join("b.txt")));
+        assert_eq!(join_rel(root, "/a/"), Some(root.join("a")), "empty segments from leading or trailing slashes are skipped");
+        assert_eq!(join_rel(root, "a/../../x"), None);
+        assert_eq!(join_rel(root, "a/..\\x"), None);
+        assert_eq!(join_rel(root, "\\Users\\Public\\x.exe"), None);
     }
 }
 
