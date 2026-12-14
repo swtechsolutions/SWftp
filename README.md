@@ -8,7 +8,7 @@ Built for Windows first; everything is pure Rust (rustls + ring, russh, egui), s
 
 **Download:** installers are on the [GitHub releases page](https://github.com/swtechsolutions/SWftp/releases).
 
-**Problems or ideas:** please [open an issue on GitHub](https://github.com/swtechsolutions/SWftp/issues). Say which SWftp version you use (*Help → About*), which kind of server (FTP, FTPS, SFTP or S3), and what happened. Copy the relevant lines from the log panel if you can, with passwords and server names left out. In the program, *Help → Report a problem* opens the same page.
+**Problems or ideas:** please [open an issue on GitHub](https://github.com/swtechsolutions/SWftp/issues). Say which SWftp version you use (*Help → About*), which kind of server (FTP, FTPS, SFTP or S3), and what happened. Copy the relevant lines from the log panel if you can, with passwords and server names left out. In the program, *Help → Report a problem* opens the same page. To send changes, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Features
 
