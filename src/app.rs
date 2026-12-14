@@ -211,6 +211,9 @@ pub struct SwApp {
     /// The graphics adapter drawing the window, for the About box.
     graphics: String,
     temp_root: PathBuf,
+    /// The View/Edit folders this instance made under `temp_root` (others belong to other
+    /// running instances, or to uploads restored at the next start).
+    edit_dirs: Vec<PathBuf>,
     autoshot: Option<crate::ui::screenshot::AutoShot>,
     auto_download: Option<String>,
     /// Files dropped from Explorer onto the local pane are copied on a background thread;
@@ -311,6 +314,7 @@ impl SwApp {
                 _ => "unknown".into(),
             },
             temp_root,
+            edit_dirs: Vec::new(),
             autoshot: crate::ui::screenshot::AutoShot::from_env(),
             auto_download: std::env::var("SWFTP_AUTODOWNLOAD").ok(),
             local_copies: std::sync::mpsc::channel(),
@@ -945,6 +949,7 @@ impl SwApp {
             self.notify(format!("Cannot create temp folder: {e}"), true);
             return;
         }
+        self.edit_dirs.push(dir.clone());
         self.queue_download(idx, &[name.to_string()], After::Edit, Some(dir));
     }
 
@@ -3488,12 +3493,16 @@ impl eframe::App for SwApp {
                 log::warn!("{msg}");
             }
         }
+        // What the saved queue still needs (an edited file's upload, run after the restart).
+        let queued: Vec<PathBuf> = self.queue.snapshot().into_iter().map(|t| t.local).collect();
         self.queue.cancel_all();
         let pool = self.queue.pool.clone();
         let _ = self._rt.block_on(async move {
             tokio::time::timeout(std::time::Duration::from_secs(2), pool.close_all()).await
         });
-        let _ = std::fs::remove_dir_all(&self.temp_root);
+        for dir in edit_dirs_to_remove(&self.edit_dirs, &queued) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -3533,6 +3542,12 @@ fn keep_runtime_fields(draft: &mut Settings, current: &Settings) {
     draft.last_update_check = current.last_update_check;
     draft.skipped_version = current.skipped_version.clone();
     draft.update_seen = current.update_seen.clone();
+}
+
+/// The View/Edit folders to remove on quitting: this instance's own (`dirs`), except those
+/// holding a file the saved queue will still transfer.
+fn edit_dirs_to_remove(dirs: &[PathBuf], queued: &[PathBuf]) -> Vec<PathBuf> {
+    dirs.iter().filter(|d| !queued.iter().any(|q| q.starts_with(d))).cloned().collect()
 }
 
 /// The log line for a server item left out of a download because its name can't be used as a
@@ -3598,6 +3613,15 @@ mod tests {
         assert_eq!(draft.update_seen, "0.6.0");
         assert_eq!(draft.recent.len(), 1);
         assert!(!draft.check_updates, "the user's own change stays");
+    }
+    #[test]
+    fn quitting_keeps_edit_folders_a_saved_upload_still_needs() {
+        let root = Path::new("C:/tmp/swftp-edit");
+        let (a, b) = (root.join("a"), root.join("b"));
+        // b's edited file is queued for upload, to run after the restart.
+        let queued = vec![b.join("page.html"), PathBuf::from("C:/work/other.txt")];
+        assert_eq!(edit_dirs_to_remove(&[a.clone(), b], &queued), vec![a]);
+        assert!(edit_dirs_to_remove(&[], &queued).is_empty(), "another instance's folders are never listed");
     }
     #[test]
     fn update_bar_text_names_both_versions() {
