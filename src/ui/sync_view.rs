@@ -96,15 +96,7 @@ pub enum SyncAction {
 }
 
 const GROUPS: usize = 7;
-const GROUP_LABELS: [&str; GROUPS] = [
-    "Upload",
-    "Download",
-    "Delete on server",
-    "Delete locally",
-    "Conflicts",
-    "Assumed identical (same size)",
-    "Can't sync",
-];
+const GROUP_LABELS: [&str; GROUPS] = ["Upload", "Download", "Delete on server", "Delete locally", "Conflicts", "Assumed identical (same size)", "Can't sync"];
 const CONFLICTS: usize = 4;
 const ASSUMED: usize = 5;
 
@@ -392,10 +384,7 @@ fn preview_ui(ui: &mut egui::Ui, p: &mut Preview, actions: &mut Vec<SyncAction>)
     ui.separator();
     if let Some(g) = &p.prepared.plan.guard {
         let side = if g.on_server { "on the server" } else { "in the local folder" };
-        ui.colored_label(
-            theme::ERR,
-            format!("{}  This sync deletes {} of the {} files {side}.", ic::WARNING, g.deletes, g.files),
-        );
+        ui.colored_label(theme::ERR, format!("{}  This sync deletes {} of the {} files {side}.", ic::WARNING, g.deletes, g.files));
         ui.checkbox(&mut p.guard_ok, format!("I understand this deletes {} files", g.deletes));
     }
     ui.horizontal(|ui| {
@@ -464,7 +453,8 @@ fn table(ui: &mut egui::Ui, p: &mut Preview, height: f32, actions: &mut Vec<Sync
                         }
                     });
                     row.col(|ui| {
-                        let r = ui.add(egui::Label::new(RichText::new(format!("{}  ({})", GROUP_LABELS[g], p.groups[g].len())).strong()).sense(egui::Sense::click()));
+                        let r = ui
+                            .add(egui::Label::new(RichText::new(format!("{}  ({})", GROUP_LABELS[g], p.groups[g].len())).strong()).sense(egui::Sense::click()));
                         if r.clicked() {
                             toggle = Some(g);
                         }

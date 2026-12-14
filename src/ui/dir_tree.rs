@@ -9,10 +9,10 @@ use egui::Sense;
 use egui_phosphor::regular as ic;
 
 use super::pane::{DragPayload, PaneAction, Side, natord};
-use crate::os_drop;
 use super::theme;
 use crate::local;
 use crate::model::{Entry, rjoin, rname, rparent};
+use crate::os_drop;
 
 const INDENT: f32 = 14.0;
 const ROW_H: f32 = 20.0;
@@ -33,15 +33,7 @@ pub struct DirTree {
 
 impl DirTree {
     pub fn new(side: Side) -> Self {
-        Self {
-            side,
-            children: HashMap::new(),
-            expanded: HashSet::new(),
-            requested: HashSet::new(),
-            synced: None,
-            scroll_to_current: false,
-            height: 170.0,
-        }
+        Self { side, children: HashMap::new(), expanded: HashSet::new(), requested: HashSet::new(), synced: None, scroll_to_current: false, height: 170.0 }
     }
 
     fn root(&self) -> String {
@@ -85,10 +77,9 @@ impl DirTree {
         }
         match self.side {
             Side::Remote => rname(path).to_string(),
-            Side::Local => std::path::Path::new(path)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| path.trim_end_matches('\\').to_string()),
+            Side::Local => {
+                std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.trim_end_matches('\\').to_string())
+            }
         }
     }
 
@@ -118,11 +109,7 @@ impl DirTree {
     pub fn loaded(&mut self, path: &str, entries: &[Entry], show_hidden: bool) {
         let p = self.norm(path);
         let keep_dots = show_hidden || self.side == Side::Local;
-        let mut dirs: Vec<&str> = entries
-            .iter()
-            .filter(|e| e.is_dir() && (keep_dots || !e.name.starts_with('.')))
-            .map(|e| e.name.as_str())
-            .collect();
+        let mut dirs: Vec<&str> = entries.iter().filter(|e| e.is_dir() && (keep_dots || !e.name.starts_with('.'))).map(|e| e.name.as_str()).collect();
         dirs.sort_by(|a, b| natord(a, b));
         let kids = dirs.into_iter().map(|n| self.join(&p, n)).collect();
         self.requested.remove(&p);
@@ -239,106 +226,106 @@ impl DirTree {
             area = area.vertical_scroll_offset((i as f32 * step - self.height / 2.0 + ROW_H).max(0.0));
         }
         area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
-                for (p, depth) in &rows[range.clone()] {
-                    let is_current = *p == current;
-                    let is_open = self.expanded.contains(p);
-                    let known_empty = !has_kids.contains(p) && self.children.get(p).is_some_and(|k| k.is_empty());
-                    let loading = self.requested.contains(p);
-                    let label = self.label(p);
+            for (p, depth) in &rows[range.clone()] {
+                let is_current = *p == current;
+                let is_open = self.expanded.contains(p);
+                let known_empty = !has_kids.contains(p) && self.children.get(p).is_some_and(|k| k.is_empty());
+                let loading = self.requested.contains(p);
+                let label = self.label(p);
 
-                    let width = ui.available_width().max(INDENT * *depth as f32 + 120.0);
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, ROW_H), Sense::click());
-                    let painter = ui.painter_at(rect);
-                    let drag = resp.dnd_hover_payload::<DragPayload>();
-                    if is_current {
-                        painter.rect_filled(rect, 4.0, sel_bg);
-                    } else if resp.hovered() {
-                        painter.rect_filled(rect, 4.0, hover_bg);
-                    }
-                    // Files dragged in from Explorer go into the folder under the pointer
-                    // (on "This PC" the app says to open a folder first).
-                    let os_target = os_drop::over(ui, rect.intersect(ui.clip_rect()));
-                    if drag.is_some() || (os_target && os_drop::hovering(ui.ctx())) {
-                        painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, theme::accent()), egui::StrokeKind::Inside);
-                    }
-                    if os_target {
-                        let dropped = os_drop::dropped(ui.ctx());
-                        if !dropped.is_empty() {
-                            actions.push(PaneAction::OsDropped(dropped, Some(p.clone())));
-                        }
-                    }
-
-                    let x0 = rect.left() + 4.0 + INDENT * *depth as f32;
-                    // expander
-                    let exp_rect = egui::Rect::from_min_size(egui::pos2(x0, rect.top()), egui::vec2(INDENT, ROW_H));
-                    let font = egui::FontId::proportional(13.0);
-                    if !known_empty {
-                        let caret = if is_open { ic::CARET_DOWN } else { ic::CARET_RIGHT };
-                        painter.text(exp_rect.center(), egui::Align2::CENTER_CENTER, caret, font.clone(), weak);
-                    }
-                    // icon + name
-                    let is_root = *p == self.root();
-                    let icon = match (is_root, self.side) {
-                        (true, Side::Local) if cfg!(windows) => ic::DESKTOP,
-                        (true, Side::Remote) => ic::CLOUD,
-                        _ if is_open && !known_empty => ic::FOLDER_OPEN,
-                        _ => ic::FOLDER,
-                    };
-                    let ix = x0 + INDENT + 2.0;
-                    painter.text(egui::pos2(ix, rect.center().y), egui::Align2::LEFT_CENTER, icon, font.clone(), theme::WARN);
-                    let name = if loading { format!("{label}  …") } else { label };
-                    painter.text(
-                        egui::pos2(ix + 20.0, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        name,
-                        font,
-                        if is_current { ui.visuals().strong_text_color() } else { text },
-                    );
-
-                    // interactions
-                    let on_expander = resp.interact_pointer_pos().is_some_and(|pos| pos.x < exp_rect.right() + 2.0);
-                    if resp.clicked() {
-                        if on_expander && !known_empty {
-                            toggle = Some(p.clone());
-                        } else if !is_current {
-                            // already visible: open it without re-centering the tree
-                            self.synced = Some(p.clone());
-                            self.expanded.insert(p.clone());
-                            actions.push(PaneAction::Navigate(p.clone()));
-                        }
-                    }
-                    if resp.double_clicked() && !on_expander && !known_empty {
-                        toggle = Some(p.clone());
-                    }
-                    if let Some(payload) = resp.dnd_release_payload::<DragPayload>()
-                        && payload.tab == tab_id
-                        && !(payload.from == self.side && *p == current)
-                    {
-                        actions.push(PaneAction::DroppedInto(p.clone(), (*payload).clone()));
-                    }
-                    let path = p.clone();
-                    resp.context_menu(|ui| {
-                        if ui.button(format!("{}  Open", ic::FOLDER_OPEN)).clicked() {
-                            actions.push(PaneAction::Navigate(path.clone()));
-                            ui.close();
-                        }
-                        if ui.button(format!("{}  Refresh", ic::ARROW_CLOCKWISE)).clicked() {
-                            toggle = None;
-                            self.children.remove(&path);
-                            self.requested.remove(&path);
-                            self.expanded.insert(path.clone());
-                            if path == current {
-                                actions.push(PaneAction::Refresh);
-                            }
-                            ui.close();
-                        }
-                        if ui.button(format!("{}  Copy path to clipboard", ic::COPY)).clicked() {
-                            ui.ctx().copy_text(path.clone());
-                            ui.close();
-                        }
-                    });
+                let width = ui.available_width().max(INDENT * *depth as f32 + 120.0);
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, ROW_H), Sense::click());
+                let painter = ui.painter_at(rect);
+                let drag = resp.dnd_hover_payload::<DragPayload>();
+                if is_current {
+                    painter.rect_filled(rect, 4.0, sel_bg);
+                } else if resp.hovered() {
+                    painter.rect_filled(rect, 4.0, hover_bg);
                 }
-            });
+                // Files dragged in from Explorer go into the folder under the pointer
+                // (on "This PC" the app says to open a folder first).
+                let os_target = os_drop::over(ui, rect.intersect(ui.clip_rect()));
+                if drag.is_some() || (os_target && os_drop::hovering(ui.ctx())) {
+                    painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, theme::accent()), egui::StrokeKind::Inside);
+                }
+                if os_target {
+                    let dropped = os_drop::dropped(ui.ctx());
+                    if !dropped.is_empty() {
+                        actions.push(PaneAction::OsDropped(dropped, Some(p.clone())));
+                    }
+                }
+
+                let x0 = rect.left() + 4.0 + INDENT * *depth as f32;
+                // expander
+                let exp_rect = egui::Rect::from_min_size(egui::pos2(x0, rect.top()), egui::vec2(INDENT, ROW_H));
+                let font = egui::FontId::proportional(13.0);
+                if !known_empty {
+                    let caret = if is_open { ic::CARET_DOWN } else { ic::CARET_RIGHT };
+                    painter.text(exp_rect.center(), egui::Align2::CENTER_CENTER, caret, font.clone(), weak);
+                }
+                // icon + name
+                let is_root = *p == self.root();
+                let icon = match (is_root, self.side) {
+                    (true, Side::Local) if cfg!(windows) => ic::DESKTOP,
+                    (true, Side::Remote) => ic::CLOUD,
+                    _ if is_open && !known_empty => ic::FOLDER_OPEN,
+                    _ => ic::FOLDER,
+                };
+                let ix = x0 + INDENT + 2.0;
+                painter.text(egui::pos2(ix, rect.center().y), egui::Align2::LEFT_CENTER, icon, font.clone(), theme::WARN);
+                let name = if loading { format!("{label}  …") } else { label };
+                painter.text(
+                    egui::pos2(ix + 20.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    name,
+                    font,
+                    if is_current { ui.visuals().strong_text_color() } else { text },
+                );
+
+                // interactions
+                let on_expander = resp.interact_pointer_pos().is_some_and(|pos| pos.x < exp_rect.right() + 2.0);
+                if resp.clicked() {
+                    if on_expander && !known_empty {
+                        toggle = Some(p.clone());
+                    } else if !is_current {
+                        // already visible: open it without re-centering the tree
+                        self.synced = Some(p.clone());
+                        self.expanded.insert(p.clone());
+                        actions.push(PaneAction::Navigate(p.clone()));
+                    }
+                }
+                if resp.double_clicked() && !on_expander && !known_empty {
+                    toggle = Some(p.clone());
+                }
+                if let Some(payload) = resp.dnd_release_payload::<DragPayload>()
+                    && payload.tab == tab_id
+                    && !(payload.from == self.side && *p == current)
+                {
+                    actions.push(PaneAction::DroppedInto(p.clone(), (*payload).clone()));
+                }
+                let path = p.clone();
+                resp.context_menu(|ui| {
+                    if ui.button(format!("{}  Open", ic::FOLDER_OPEN)).clicked() {
+                        actions.push(PaneAction::Navigate(path.clone()));
+                        ui.close();
+                    }
+                    if ui.button(format!("{}  Refresh", ic::ARROW_CLOCKWISE)).clicked() {
+                        toggle = None;
+                        self.children.remove(&path);
+                        self.requested.remove(&path);
+                        self.expanded.insert(path.clone());
+                        if path == current {
+                            actions.push(PaneAction::Refresh);
+                        }
+                        ui.close();
+                    }
+                    if ui.button(format!("{}  Copy path to clipboard", ic::COPY)).clicked() {
+                        ui.ctx().copy_text(path.clone());
+                        ui.close();
+                    }
+                });
+            }
+        });
 
         if let Some(p) = toggle
             && !self.expanded.remove(&p)

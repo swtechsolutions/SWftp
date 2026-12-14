@@ -36,10 +36,11 @@ For anything bigger than a small fix, open an issue first, so we can agree on th
 2. Keep one topic per pull request.
 3. Build and test (see [Building](README.md#building) and [Testing](README.md#testing) in the README):
    ```
+   cargo fmt
    cargo test
    cargo clippy --all-targets
    ```
-   Both must pass with no warnings.
+   Tests and clippy must pass with no warnings, and `cargo fmt --check` must report nothing.
 4. Open a pull request against `main`. Describe what changes for someone using SWftp, how you tested it, and anything you couldn't test (for example a server type you don't have).
 
 ### Tests
@@ -59,7 +60,7 @@ For anything bigger than a small fix, open an issue first, so we can agree on th
   - Write settings files to a temporary file first, then rename it over the old one.
 - **Passwords stay in the OS credential store** (Windows Credential Manager, Keychain, Secret Service). They never go into a configuration file, a log or the transfer queue file.
 - **Messages for users are plain and specific.** Say what happened and what to do, not an error code alone.
-- **Formatting:** the code uses long lines and isn't formatted with `cargo fmt`'s default settings. Match the style of the code around your change, and don't reformat lines you aren't changing.
+- **Formatting:** run `cargo fmt` before committing. `rustfmt.toml` sets the project's style: lines of up to 160 characters, with short code kept on one line.
 
 ### Dependencies
 

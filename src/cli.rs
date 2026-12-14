@@ -134,11 +134,7 @@ pub fn guard_refusal(plan: &Plan, allow_mass_delete: bool) -> Option<String> {
 /// The warning when the two-way record can't be read. A dry run sets nothing aside, so it says
 /// what a real run would do.
 pub fn unreadable_record_warning(path: &str, why: &str, dry_run: bool) -> String {
-    let then = if dry_run {
-        "a real run would set it aside and be treated as a first sync"
-    } else {
-        "it is set aside and this run is treated as a first sync"
-    };
+    let then = if dry_run { "a real run would set it aside and be treated as a first sync" } else { "it is set aside and this run is treated as a first sync" };
     format!("Warning: the sync record {path} can't be read ({why}); {then}")
 }
 
@@ -400,8 +396,22 @@ mod tests {
         };
         let s = summary(&t, &["conf.txt".into()], &["cant.txt".into()]);
         for part in [
-            "3 uploaded", "2 downloaded", "1 folder created", "4 deleted", "2 folders deleted", "5 changed since preview", "1 failed", "1 conflict skipped",
-            "1 can't sync", "1 skipped", "bad.txt", "denied", "conf.txt", "cant.txt", "skip.txt", "too odd",
+            "3 uploaded",
+            "2 downloaded",
+            "1 folder created",
+            "4 deleted",
+            "2 folders deleted",
+            "5 changed since preview",
+            "1 failed",
+            "1 conflict skipped",
+            "1 can't sync",
+            "1 skipped",
+            "bad.txt",
+            "denied",
+            "conf.txt",
+            "cant.txt",
+            "skip.txt",
+            "too odd",
         ] {
             assert!(s.contains(part), "missing {part:?} in:\n{s}");
         }

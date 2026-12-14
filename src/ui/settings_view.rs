@@ -20,11 +20,8 @@ pub enum Page {
 }
 
 impl Page {
-    const ALL: [(Page, &'static str, &'static str); 3] = [
-        (Page::Transfers, ic::ARROWS_DOWN_UP, "Transfers"),
-        (Page::Connection, ic::PLUGS_CONNECTED, "Connection"),
-        (Page::Interface, ic::LAYOUT, "Interface"),
-    ];
+    const ALL: [(Page, &'static str, &'static str); 3] =
+        [(Page::Transfers, ic::ARROWS_DOWN_UP, "Transfers"), (Page::Connection, ic::PLUGS_CONNECTED, "Connection"), (Page::Interface, ic::LAYOUT, "Interface")];
 }
 
 fn page_id() -> egui::Id {
@@ -40,41 +37,36 @@ pub fn show(ctx: &egui::Context, s: &mut Settings) -> Outcome {
     let mut out = Outcome::Open;
     let mut open = true;
     let mut page: Page = ctx.data(|d| d.get_temp(page_id())).unwrap_or_default();
-    egui::Window::new(format!("{}  Settings", ic::GEAR))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(true)
-        .default_size([560.0, 540.0])
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                for (p, icon, label) in Page::ALL {
-                    if ui.selectable_label(page == p, format!("{icon}  {label}")).clicked() {
-                        page = p;
-                    }
+    egui::Window::new(format!("{}  Settings", ic::GEAR)).open(&mut open).collapsible(false).resizable(true).default_size([560.0, 540.0]).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            for (p, icon, label) in Page::ALL {
+                if ui.selectable_label(page == p, format!("{icon}  {label}")).clicked() {
+                    page = p;
                 }
-            });
-            ui.separator();
-            egui::ScrollArea::vertical().max_height(ui.available_height() - 40.0).auto_shrink([false, true]).show(ui, |ui| match page {
-                Page::Transfers => transfers_page(ui, s),
-                Page::Connection => connection_page(ui, s),
-                Page::Interface => interface_page(ui, s),
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button(format!("{}  Save", ic::CHECK)).clicked() {
-                    out = Outcome::Save;
-                }
-                if ui.button("Cancel").clicked() {
-                    out = Outcome::Cancel;
-                }
-                if ui.button("Restore defaults").clicked() {
-                    let recent = std::mem::take(&mut s.recent);
-                    let proxy_password = std::mem::take(&mut s.proxy_password);
-                    // The proxy type resets to "None"; the stored password is kept for later.
-                    *s = Settings { recent, proxy_password, ..Settings::default() };
-                }
-            });
+            }
         });
+        ui.separator();
+        egui::ScrollArea::vertical().max_height(ui.available_height() - 40.0).auto_shrink([false, true]).show(ui, |ui| match page {
+            Page::Transfers => transfers_page(ui, s),
+            Page::Connection => connection_page(ui, s),
+            Page::Interface => interface_page(ui, s),
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button(format!("{}  Save", ic::CHECK)).clicked() {
+                out = Outcome::Save;
+            }
+            if ui.button("Cancel").clicked() {
+                out = Outcome::Cancel;
+            }
+            if ui.button("Restore defaults").clicked() {
+                let recent = std::mem::take(&mut s.recent);
+                let proxy_password = std::mem::take(&mut s.proxy_password);
+                // The proxy type resets to "None"; the stored password is kept for later.
+                *s = Settings { recent, proxy_password, ..Settings::default() };
+            }
+        });
+    });
     ctx.data_mut(|d| d.insert_temp(page_id(), page));
     if !open {
         return Outcome::Cancel;
@@ -124,7 +116,8 @@ fn transfers_page(ui: &mut egui::Ui, s: &mut Settings) {
                 .desired_rows(2)
                 .desired_width(320.0)
                 .hint_text("extensions separated by spaces, e.g. txt html php"),
-        ).edit_menu()
+        )
+        .edit_menu()
         .on_hover_text("Files with these extensions are transferred in ASCII mode (line endings converted)");
         ui.end_row();
         ui.label("");
@@ -209,7 +202,8 @@ fn connection_page(ui: &mut egui::Ui, s: &mut Settings) {
         ui.add_enabled(on, egui::TextEdit::singleline(&mut s.proxy_user).desired_width(200.0)).edit_menu();
         ui.end_row();
         ui.label("Password:");
-        ui.add_enabled(on, egui::TextEdit::singleline(&mut s.proxy_password).password(true).desired_width(200.0)).password_menu()
+        ui.add_enabled(on, egui::TextEdit::singleline(&mut s.proxy_password).password(true).desired_width(200.0))
+            .password_menu()
             .on_hover_text("Stored in the Windows Credential Manager / system keyring");
         ui.end_row();
     });

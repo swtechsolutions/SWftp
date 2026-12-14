@@ -33,7 +33,9 @@ pub enum Kind {
     Mkdir,
     /// Delete a file, or an empty folder (`dir`). `Upload` deletes on the server,
     /// `Download` locally. Never prompts and ignores the overwrite policy.
-    Delete { dir: bool },
+    Delete {
+        dir: bool,
+    },
 }
 
 /// Marks a transfer that is one step of a folder sync.
@@ -737,10 +739,7 @@ impl TransferQueue {
         });
         let (site, server) = (t.site.site.id, t.dir == Direction::Upload);
         let prefix = format!("{}/", side_key(t, server));
-        index
-            .range((site, server, prefix.clone())..)
-            .next()
-            .is_some_and(|(s, sv, k)| *s == site && *sv == server && k.starts_with(&prefix))
+        index.range((site, server, prefix.clone())..).next().is_some_and(|(s, sv, k)| *s == site && *sv == server && k.starts_with(&prefix))
     }
 
     #[cfg(test)]
@@ -766,9 +765,7 @@ impl TransferQueue {
         t.resumed_from.store(0, Ordering::Relaxed);
         *t.resolved.lock() = None;
         t.last_sample = None;
-        let ascii = t.site.site.protocol == crate::model::Protocol::Ftp
-            && t.kind == Kind::File
-            && settings.is_ascii(crate::model::rname(&t.remote));
+        let ascii = t.site.site.protocol == crate::model::Protocol::Ftp && t.kind == Kind::File && settings.is_ascii(crate::model::rname(&t.remote));
         let mut policy = t.forced.unwrap_or(match t.dir {
             Direction::Download => settings.default_overwrite_download,
             Direction::Upload => settings.default_overwrite_upload,
@@ -1253,10 +1250,11 @@ async fn decide(
     if let Some(a) = ow.lock()[slot] {
         return Ok((a, None));
     }
-    let reply = be
-        .ask(|reply| Prompt::Overwrite { download: job.dir == Direction::Download, source, target, reply })
-        .await
-        .unwrap_or(OverwriteReply { action: OverwriteAction::Skip, apply_to_all: false, new_name: None });
+    let reply = be.ask(|reply| Prompt::Overwrite { download: job.dir == Direction::Download, source, target, reply }).await.unwrap_or(OverwriteReply {
+        action: OverwriteAction::Skip,
+        apply_to_all: false,
+        new_name: None,
+    });
     if reply.apply_to_all {
         ow.lock()[slot] = Some(reply.action);
     }

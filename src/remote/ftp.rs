@@ -93,11 +93,7 @@ fn connector(p: &ConnectParams, be: &Backend, host_key: &str) -> Result<AsyncRus
 /// Turn TLS failures into readable messages.
 fn tls_error(e: FtpError) -> anyhow::Error {
     match e {
-        FtpError::UnexpectedResponse(r) => anyhow!(
-            "Server refused TLS (AUTH TLS): {} {}",
-            r.status.code(),
-            String::from_utf8_lossy(&r.body).trim()
-        ),
+        FtpError::UnexpectedResponse(r) => anyhow!("Server refused TLS (AUTH TLS): {} {}", r.status.code(), String::from_utf8_lossy(&r.body).trim()),
         FtpError::SecureError(msg) if msg.contains("UnsupportedCertVersion") => anyhow!(
             "TLS failed: the server uses an obsolete X.509 v1 certificate, which cannot be verified securely.              Ask the server administrator to install a v3 certificate."
         ),
@@ -456,9 +452,8 @@ fn miss_means_unsupported(name: &str) -> bool {
 fn jiff_to_local(dt: impl std::fmt::Display) -> Option<DateTime<Local>> {
     // jiff civil DateTime displays as 2024-01-02T03:04:05[.fff]
     let s = dt.to_string();
-    let naive = chrono::NaiveDateTime::parse_from_str(&s, "%Y-%m-%dT%H:%M:%S%.f")
-        .or_else(|_| chrono::NaiveDateTime::parse_from_str(&s, "%Y-%m-%dT%H:%M:%S"))
-        .ok()?;
+    let naive =
+        chrono::NaiveDateTime::parse_from_str(&s, "%Y-%m-%dT%H:%M:%S%.f").or_else(|_| chrono::NaiveDateTime::parse_from_str(&s, "%Y-%m-%dT%H:%M:%S")).ok()?;
     Some(Utc.from_utc_datetime(&naive).with_timezone(&Local))
 }
 
@@ -524,14 +519,7 @@ impl RemoteFs for FtpFs {
                 if self.dead {
                     bail!("The server stopped answering while checking {path}");
                 }
-                Ok(Some(Entry {
-                    name: crate::model::rname(path).to_string(),
-                    kind: EntryKind::File,
-                    size: size as u64,
-                    modified,
-                    perms: None,
-                    owner: None,
-                }))
+                Ok(Some(Entry { name: crate::model::rname(path).to_string(), kind: EntryKind::File, size: size as u64, modified, perms: None, owner: None }))
             }
             // A refused SIZE means no such file; no answer means nothing is known.
             Err(e) if self.dead => Err(anyhow!("The server stopped answering while checking {path}: {e}")),
@@ -652,12 +640,7 @@ fn strict_list_line(line: &str) -> Result<FtpFile, suppaftp::list::ParseError> {
 
 /// The names in LIST lines, leaving out "." and ".." and lines that don't parse.
 fn listed_names(lines: &[String]) -> std::collections::BTreeSet<String> {
-    lines
-        .iter()
-        .filter_map(|l| strict_list_line(l).ok())
-        .map(|f| f.name().to_string())
-        .filter(|n| n != "." && n != "..")
-        .collect()
+    lines.iter().filter_map(|l| strict_list_line(l).ok()).map(|f| f.name().to_string()).filter(|n| n != "." && n != "..").collect()
 }
 
 /// Whether `LIST -a` can be trusted to show hidden entries: it worked, and it lists at least

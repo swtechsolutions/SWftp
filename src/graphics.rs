@@ -129,13 +129,15 @@ fn resolve_auto(choice: Renderer, log: &mut String) -> Renderer {
     }
     *log += "no hardware display adapter found by DXGI (or only a virtual machine's), probing:\n";
     // Direct3D 12 alone first: cheapest to ask, and on Windows it is where a GPU shows up.
-    let probe = |backends| wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends,
-        flags: wgpu::InstanceFlags::from_build_config().with_env(),
-        backend_options: wgpu::BackendOptions::from_env_or_default(),
-        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-        display: None,
-    });
+    let probe = |backends| {
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            flags: wgpu::InstanceFlags::from_build_config().with_env(),
+            backend_options: wgpu::BackendOptions::from_env_or_default(),
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+            display: None,
+        })
+    };
     let mut kinds = |b| {
         let infos: Vec<_> = pollster::block_on(probe(b).enumerate_adapters(b)).iter().map(|a| a.get_info()).collect();
         for info in &infos {

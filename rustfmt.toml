@@ -1,0 +1,3 @@
+# How `cargo fmt` formats SWftp: long lines, short code kept on one line.
+max_width = 160
+use_small_heuristics = "Max"

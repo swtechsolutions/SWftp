@@ -102,9 +102,7 @@ pub async fn connect(proxy: Option<&ProxyConfig>, host: &str, port: u16, timeout
 
 /// HTTP/1.1 CONNECT tunnel.
 async fn http_connect(p: &ProxyConfig, host: &str, port: u16) -> Result<TcpStream> {
-    let mut s = TcpStream::connect((p.host.as_str(), p.port))
-        .await
-        .with_context(|| format!("Could not connect to the {}", p.describe()))?;
+    let mut s = TcpStream::connect((p.host.as_str(), p.port)).await.with_context(|| format!("Could not connect to the {}", p.describe()))?;
     let target = host_port(host, port);
     let mut req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nUser-Agent: SWftp\r\n");
     if !p.user.is_empty() {
@@ -165,11 +163,7 @@ fn is_routable(ip: IpAddr) -> bool {
 /// behind NAT, or the proxy's own address that EPSV handling substitutes) the server's
 /// host name is used with the given port.
 pub fn ftp_data_target(pasv: SocketAddr, proxy_peer: Option<IpAddr>, server_host: &str) -> (String, u16) {
-    if Some(pasv.ip()) == proxy_peer || !is_routable(pasv.ip()) {
-        (server_host.to_string(), pasv.port())
-    } else {
-        (pasv.ip().to_string(), pasv.port())
-    }
+    if Some(pasv.ip()) == proxy_peer || !is_routable(pasv.ip()) { (server_host.to_string(), pasv.port()) } else { (pasv.ip().to_string(), pasv.port()) }
 }
 
 #[cfg(test)]

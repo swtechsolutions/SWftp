@@ -201,13 +201,7 @@ pub async fn walk_each(
 /// skipped (`root` itself is never checked). A folder that can't be listed is `Unreadable`,
 /// except `root`, whose failure is an error. `progress` gets the number of files found so far
 /// after each folder; returning false stops the scan with a "cancelled" error.
-pub async fn scan_tree(
-    conn: &mut Conn,
-    root: &str,
-    ex: &Exclusions,
-    follow_links: bool,
-    progress: impl FnMut(usize) -> bool,
-) -> Result<crate::sync::Tree> {
+pub async fn scan_tree(conn: &mut Conn, root: &str, ex: &Exclusions, follow_links: bool, progress: impl FnMut(usize) -> bool) -> Result<crate::sync::Tree> {
     scan_dyn(&mut **conn, root, ex, follow_links, progress).await
 }
 

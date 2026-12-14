@@ -157,9 +157,7 @@ fn queue_upload_download_tree() {
         assert!(rels.contains(&"tree/top.txt") && rels.contains(&"tree/a") && rels.contains(&"tree/empty-dir"), "{rels:?}");
 
         // Sync scan: keys relative to the root, sizes as written, and cancel stops it.
-        let scanned = remote::scan_tree(&mut c, &rjoin(&remote_base, "tree"), &Exclusions::default(), true, |_| true)
-            .await
-            .unwrap();
+        let scanned = remote::scan_tree(&mut c, &rjoin(&remote_base, "tree"), &Exclusions::default(), true, |_| true).await.unwrap();
         assert!(scanned.contains_key("a/b/two.bin") && scanned.contains_key("empty-dir"), "{:?}", scanned.keys());
         assert!(scanned.keys().all(|k| !k.starts_with("tree/")), "{:?}", scanned.keys());
         assert_eq!(scanned["empty-dir"], swftp::sync::Node::Dir);

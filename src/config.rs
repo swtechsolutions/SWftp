@@ -30,9 +30,7 @@ pub fn config_dir_path() -> PathBuf {
     if let Some(d) = std::env::var_os("SWFTP_CONFIG_DIR") {
         return PathBuf::from(d);
     }
-    directories::ProjectDirs::from("ca", "Southwest Tech Solutions", "SWftp")
-        .map(|d| d.config_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from(".swftp"))
+    directories::ProjectDirs::from("ca", "Southwest Tech Solutions", "SWftp").map(|d| d.config_dir().to_path_buf()).unwrap_or_else(|| PathBuf::from(".swftp"))
 }
 
 /// Copy the configuration of the old "SkyFTP" name into the new folder (once, if the new one
@@ -336,11 +334,7 @@ impl Site {
     }
 
     pub fn effective_port(&self) -> u16 {
-        if self.port == 0 {
-            self.protocol.default_port(self.encryption)
-        } else {
-            self.port
-        }
+        if self.port == 0 { self.protocol.default_port(self.encryption) } else { self.port }
     }
 
     pub fn display_host(&self) -> String {
@@ -379,9 +373,7 @@ impl Site {
             self.forget_password();
             return true;
         }
-        match keyring::Entry::new(KEYRING_SERVICE, &self.id.to_string())
-            .and_then(|e| e.set_password(password))
-        {
+        match keyring::Entry::new(KEYRING_SERVICE, &self.id.to_string()).and_then(|e| e.set_password(password)) {
             Ok(()) => {
                 self.fallback_password = None;
                 true
@@ -860,11 +852,7 @@ impl TrustStore {
     }
 
     pub fn cert_trusted(&self, host: &str, fingerprint: &str) -> bool {
-        self.session.contains(&format!("tls|{host}|{fingerprint}"))
-            || self
-                .certs
-                .get(host)
-                .is_some_and(|v| v.iter().any(|f| f == fingerprint))
+        self.session.contains(&format!("tls|{host}|{fingerprint}")) || self.certs.get(host).is_some_and(|v| v.iter().any(|f| f == fingerprint))
     }
 
     pub fn trust_cert(&mut self, host: &str, fingerprint: &str, always: bool) {
@@ -967,9 +955,7 @@ pub fn import_filezilla(path: &Path) -> Result<Vec<Site>> {
                     _ if in_server => {
                         cur_tag = name.clone();
                         if name == "Pass" {
-                            pass_base64 = e.attributes().flatten().any(|a| {
-                                a.key.as_ref() == "encoding" && a.value.as_ref() == "base64"
-                            });
+                            pass_base64 = e.attributes().flatten().any(|a| a.key.as_ref() == "encoding" && a.value.as_ref() == "base64");
                         }
                     }
                     _ => {}
@@ -996,10 +982,12 @@ pub fn import_filezilla(path: &Path) -> Result<Vec<Site>> {
                 };
                 if in_server && !cur_tag.is_empty() {
                     cur.entry(cur_tag.clone()).or_default().push_str(&text);
-                } else if awaiting_folder_name && depth_tags.last().map(|s| s.as_str()) == Some("Folder")
-                    && let Some(last) = folder_stack.last_mut() {
-                        last.push_str(text.trim());
-                    }
+                } else if awaiting_folder_name
+                    && depth_tags.last().map(|s| s.as_str()) == Some("Folder")
+                    && let Some(last) = folder_stack.last_mut()
+                {
+                    last.push_str(text.trim());
+                }
             }
             Event::End(e) => {
                 let name = e.name().as_ref().to_string();
@@ -1028,11 +1016,7 @@ pub fn import_filezilla(path: &Path) -> Result<Vec<Site>> {
                         };
                         let pass_raw = get("Pass");
                         let password = if pass_base64 {
-                            base64::engine::general_purpose::STANDARD
-                                .decode(pass_raw.trim())
-                                .ok()
-                                .and_then(|b| String::from_utf8(b).ok())
-                                .unwrap_or_default()
+                            base64::engine::general_purpose::STANDARD.decode(pass_raw.trim()).ok().and_then(|b| String::from_utf8(b).ok()).unwrap_or_default()
                         } else {
                             pass_raw
                         };
@@ -1293,7 +1277,8 @@ mod file_tests {
         let moved = Site { host: "other.example.com".into(), ..ftp.clone() };
         assert_ne!(ftp.endpoint(), moved.endpoint());
 
-        let s3 = Site { protocol: Protocol::S3, s3_endpoint: "https://S3.example.com/".into(), s3_bucket: "web".into(), user: "KEY1".into(), ..Site::default() };
+        let s3 =
+            Site { protocol: Protocol::S3, s3_endpoint: "https://S3.example.com/".into(), s3_bucket: "web".into(), user: "KEY1".into(), ..Site::default() };
         let rotated = Site { s3_endpoint: "s3.example.com".into(), user: "KEY2".into(), s3_region: "us-east-1".into(), ..s3.clone() };
         assert_eq!(s3.endpoint(), rotated.endpoint());
         assert_ne!(s3.endpoint(), Site { s3_bucket: "backup".into(), ..s3.clone() }.endpoint());

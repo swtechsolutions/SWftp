@@ -68,17 +68,11 @@ fn icon_sample(fx: f32, fy: f32) -> Option<(f32, f32, f32)> {
     };
     const W: f32 = 2.4; // half the trace width
     // Upload: node on the left, kinks down, arrow points right.
-    let up = ring(13.0, 20.0)
-        || seg(18.0, 20.0, 26.0, 20.0) <= W
-        || seg(26.0, 20.0, 32.0, 26.0) <= W
-        || seg(32.0, 26.0, 46.0, 26.0) <= W
-        || head(55.0, 26.0, 1.0);
+    let up =
+        ring(13.0, 20.0) || seg(18.0, 20.0, 26.0, 20.0) <= W || seg(26.0, 20.0, 32.0, 26.0) <= W || seg(32.0, 26.0, 46.0, 26.0) <= W || head(55.0, 26.0, 1.0);
     // Download: the same shape turned half a circle.
-    let down = ring(51.0, 44.0)
-        || seg(46.0, 44.0, 38.0, 44.0) <= W
-        || seg(38.0, 44.0, 32.0, 38.0) <= W
-        || seg(32.0, 38.0, 18.0, 38.0) <= W
-        || head(9.0, 38.0, -1.0);
+    let down =
+        ring(51.0, 44.0) || seg(46.0, 44.0, 38.0, 44.0) <= W || seg(38.0, 44.0, 32.0, 38.0) <= W || seg(32.0, 38.0, 18.0, 38.0) <= W || head(9.0, 38.0, -1.0);
     if up {
         return Some((236.0, 84.0, 12.0)); // brand orange, lifted slightly for contrast
     }
