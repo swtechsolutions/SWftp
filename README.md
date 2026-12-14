@@ -125,12 +125,12 @@ winget install JRSoftware.InnoSetup        # once
 powershell -ExecutionPolicy Bypass -File installer\build.ps1
 ```
 
-This builds the release exes (`swftp.exe` and `swftp-cli.exe`), the debug exe (`target\debug\swftp.exe`, which runs with a console window that shows panic messages) and `dist\SWftp-<version>-setup.exe` (the version comes from `Cargo.toml`). The installer adds a Start menu entry, an optional desktop shortcut and an uninstaller in *Apps & features*, and closes and restarts a running SWftp when upgrading. It installs for all users by default, or just for the current user without admin rights.
+This builds the release exes (`swftp.exe` and `swftp-cli.exe`), the debug exe (`target\debug\swftp.exe`, which runs with a console window that shows panic messages) and `dist\SWftp-<version>-x64.exe` (the version comes from `Cargo.toml`). The installer adds a Start menu entry, an optional desktop shortcut and an uninstaller in *Apps & features*, and closes and restarts a running SWftp when upgrading. It installs for all users by default, or just for the current user without admin rights.
 
 Unattended installs for deployment:
 
 ```
-SWftp-0.5.3-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS        (or /CURRENTUSER)
+SWftp-<version>-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS        (or /CURRENTUSER)
 "C:\Program Files\SWftp\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES               (uninstall)
 ```
 
@@ -138,19 +138,19 @@ Uninstalling keeps settings, saved sites and stored passwords, as FileZilla does
 
 ### Linux
 
-**Debian / Ubuntu:** download `swftp_<version>-1_amd64.deb` from the [releases page](https://github.com/swtechsolutions/SWftp/releases) and install it with apt, which also installs what it needs:
+**Debian / Ubuntu:** download `SWftp-<version>-x64.deb` from the [releases page](https://github.com/swtechsolutions/SWftp/releases) and install it with apt, which also installs what it needs:
 
 ```bash
-sudo apt install ./swftp_*.deb
+sudo apt install ./SWftp-*-x64.deb
 ```
 
 It works on Ubuntu 22.04 and later, Debian 12 and later, and distributions based on them. It adds SWftp to the applications menu and puts `swftp` and `swftp-cli` on the path. To remove it: `sudo apt remove swftp`. To build the package yourself, run `bash packaging/linux/build-deb.sh` after installing the build dependencies below.
 
-**Fedora / RHEL / openSUSE:** download `swftp-<version>-1.x86_64.rpm` from the [releases page](https://github.com/swtechsolutions/SWftp/releases) and install it, which also installs what it needs:
+**Fedora / RHEL / openSUSE:** download `SWftp-<version>-x64.rpm` from the [releases page](https://github.com/swtechsolutions/SWftp/releases) and install it, which also installs what it needs:
 
 ```bash
-sudo dnf install ./swftp-*.rpm                                   # Fedora, RHEL, Rocky, AlmaLinux
-sudo zypper install --allow-unsigned-rpm ./swftp-*.rpm           # openSUSE Tumbleweed
+sudo dnf install ./SWftp-*-x64.rpm                               # Fedora, RHEL, Rocky, AlmaLinux
+sudo zypper install --allow-unsigned-rpm ./SWftp-*-x64.rpm       # openSUSE Tumbleweed
 ```
 
 It works on Fedora, RHEL 9 and later (and Rocky, AlmaLinux), and openSUSE Tumbleweed. To remove it: `sudo dnf remove swftp` or `sudo zypper remove swftp`. To build it yourself: `bash packaging/linux/build-rpm.sh`.

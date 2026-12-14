@@ -42,7 +42,7 @@ r = next(r for r in json.load(open(sys.argv[1])) if str(r['id']) == sys.argv[2])
 names = [a['name'] for a in r['assets']]
 for n in names:
     print("  " + n)
-missing = [k for k, ok in (("Windows installer", lambda n: n.endswith("-setup.exe")), (".deb", lambda n: n.endswith(".deb")), (".rpm", lambda n: n.endswith(".rpm"))) if not any(ok(n) for n in names)]
+missing = [k for k, ok in (("Windows installer", lambda n: n.endswith(".exe")), (".deb", lambda n: n.endswith(".deb")), (".rpm", lambda n: n.endswith(".rpm"))) if not any(ok(n) for n in names)]
 if missing:
     print("Not published: missing " + ", ".join(missing) + " (the Build packages workflow may still be running)")
     sys.exit(1)

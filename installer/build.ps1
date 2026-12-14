@@ -37,7 +37,7 @@ $iscc = @(
 if ($iscc) {
     & $iscc /Q "/DAppVersion=$version" installer\swftp.iss
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
-    Write-Host "Built dist\SWftp-$version-setup.exe"
+    Write-Host "Built dist\SWftp-$version-x64.exe"
 } else {
     Write-Warning "Inno Setup not found; skipping the .exe installer"
     if ($env:CI) { throw "Inno Setup is required on the build server" }

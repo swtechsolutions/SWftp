@@ -1,5 +1,6 @@
 # Builds every download: the Windows installer, the Debian/Ubuntu package (.deb) and the RPM
-# package (Fedora, RHEL, openSUSE). Each Linux package is test-installed on several systems.
+# package (Fedora, RHEL, openSUSE), all named SWftp-<version>-x64 with only the extension
+# differing. Each Linux package is test-installed on several systems.
 #
 #   - Pushing a version tag (v0.5.3): builds all three, then puts them on a DRAFT release for
 #     that tag, created if needed. Publish the draft with installer/publish-github.sh, or on
@@ -60,7 +61,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: swftp-windows
-          path: dist/SWftp-*-setup.exe
+          path: dist/SWftp-*-x64.exe
           if-no-files-found: error
 
   deb:
@@ -133,7 +134,7 @@ jobs:
       - name: Install with apt (pulls in the dependencies)
         run: |
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y ./swftp_*.deb
+          DEBIAN_FRONTEND=noninteractive apt-get install -y ./SWftp-*-x64.deb
       - name: Both programs find all their libraries and start
         run: |
           for p in /usr/bin/swftp /usr/bin/swftp-cli; do
@@ -157,13 +158,13 @@ jobs:
       matrix:
         include:
           - image: "almalinux:9"
-            install: "dnf install -y ./swftp-*.rpm"
+            install: "dnf install -y ./SWftp-*-x64.rpm"
             remove: "dnf remove -y swftp"
           - image: "fedora:latest"
-            install: "dnf install -y ./swftp-*.rpm"
+            install: "dnf install -y ./SWftp-*-x64.rpm"
             remove: "dnf remove -y swftp"
           - image: "opensuse/tumbleweed"
-            install: "zypper --non-interactive install --allow-unsigned-rpm ./swftp-*.rpm"
+            install: "zypper --non-interactive install --allow-unsigned-rpm ./SWftp-*-x64.rpm"
             remove: "zypper --non-interactive remove swftp"
     steps:
       # download-artifact needs tar and gzip, which the openSUSE image leaves out.
@@ -211,4 +212,4 @@ jobs:
               --title "SWftp ${TAG#v}" --notes "Release notes to follow."
           fi
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
-            SWftp-*-setup.exe swftp_*.deb swftp-*.rpm
+            SWftp-*-x64.exe SWftp-*-x64.deb SWftp-*-x64.rpm
