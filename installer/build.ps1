@@ -1,6 +1,9 @@
 # Builds the SWftp release and debug exes, and the installer into dist\.
 #   powershell -ExecutionPolicy Bypass -File installer\build.ps1
+#   ... -SkipDebug    leaves out the debug exe (the GitHub release builds use this)
 # Needs Rust plus Inno Setup 6 (winget install JRSoftware.InnoSetup).
+
+param([switch]$SkipDebug)
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -16,9 +19,11 @@ if ($LASTEXITCODE -ne 0) { throw "writing THIRD-PARTY-NOTICES.txt failed" }
 cargo build --release
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 # The debug exe too (target\debug\swftp.exe): it runs with a console window that shows panic messages, for testing.
-cargo build
-if ($LASTEXITCODE -ne 0) { throw "cargo build (debug) failed" }
-Write-Host "Built target\release\swftp.exe and target\debug\swftp.exe"
+if (-not $SkipDebug) {
+    cargo build
+    if ($LASTEXITCODE -ne 0) { throw "cargo build (debug) failed" }
+    Write-Host "Built target\release\swftp.exe and target\debug\swftp.exe"
+}
 cargo run --quiet --example write_icon -- installer\swftp.ico
 if ($LASTEXITCODE -ne 0) { throw "writing the icon failed" }
 New-Item -ItemType Directory -Force dist | Out-Null
@@ -35,4 +40,5 @@ if ($iscc) {
     Write-Host "Built dist\SWftp-$version-setup.exe"
 } else {
     Write-Warning "Inno Setup not found; skipping the .exe installer"
+    if ($env:CI) { throw "Inno Setup is required on the build server" }
 }

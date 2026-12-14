@@ -1,0 +1,214 @@
+# Builds every download: the Windows installer, the Debian/Ubuntu package (.deb) and the RPM
+# package (Fedora, RHEL, openSUSE). Each Linux package is test-installed on several systems.
+#
+#   - Pushing a version tag (v0.5.3): builds all three, then puts them on a DRAFT release for
+#     that tag, created if needed. Publish the draft with installer/publish-github.sh, or on
+#     GitHub, once you're happy with it; the files are already there when it goes public.
+#   - Actions → Build packages → Run workflow: builds all three from the chosen branch. They're
+#     downloadable from the run's page; no release is touched.
+#   - Pull requests that change the packaging: builds and tests, nothing else.
+#
+# The Linux packages are built on old releases (Ubuntu 22.04, AlmaLinux 9) so they also install
+# on older systems: a program built against an older glibc runs on newer ones, not the reverse.
+name: Build packages
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "packaging/**"
+      - "installer/build.ps1"
+      - "installer/swftp.iss"
+      - "Cargo.toml"
+      - ".github/workflows/packages.yml"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Check the version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          v="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "v$v" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match the version in Cargo.toml ($v)"
+            exit 1
+          fi
+
+  windows:
+    name: Windows installer
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Inno Setup
+        run: choco install innosetup -y --no-progress
+      - name: Build
+        run: powershell -ExecutionPolicy Bypass -File installer\build.ps1 -SkipDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: swftp-windows
+          path: dist/SWftp-*-setup.exe
+          if-no-files-found: error
+
+  deb:
+    name: Build .deb on Ubuntu 22.04
+    needs: version
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    steps:
+      - name: Build tools and libraries
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config \
+            libxkbcommon-dev libwayland-dev libxcursor-dev libxrandr-dev libxi-dev libx11-dev libdbus-1-dev
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: bash packaging/linux/build-deb.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: swftp-deb
+          path: target/debian/*.deb
+          if-no-files-found: error
+
+  rpm:
+    name: Build .rpm on AlmaLinux 9
+    needs: version
+    runs-on: ubuntu-latest
+    container: almalinux:9
+    steps:
+      - name: Build tools and libraries
+        run: |
+          dnf install -y dnf-plugins-core
+          dnf config-manager --set-enabled crb
+          dnf install -y --allowerasing git gcc gcc-c++ make pkgconf-pkg-config curl \
+            libxkbcommon-devel wayland-devel libXcursor-devel libXrandr-devel libXi-devel libX11-devel dbus-devel
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: bash packaging/linux/build-rpm.sh
+      - name: What the package needs
+        run: rpm -qp --requires target/generate-rpm/*.rpm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: swftp-rpm
+          path: target/generate-rpm/*.rpm
+          if-no-files-found: error
+
+  test-deb:
+    name: Install .deb on ${{ matrix.image }}
+    needs: deb
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "ubuntu:24.04", "debian:12"]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: swftp-deb
+      - name: Install with apt (pulls in the dependencies)
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y ./swftp_*.deb
+      - name: Both programs find all their libraries and start
+        run: |
+          for p in /usr/bin/swftp /usr/bin/swftp-cli; do
+            if ldd "$p" | grep "not found"; then echo "$p is missing libraries"; exit 1; fi
+          done
+          swftp-cli --help
+          test -f /usr/share/applications/swftp.desktop
+          test -f /usr/share/icons/hicolor/256x256/apps/swftp.png
+      - name: Uninstall
+        run: |
+          apt-get remove -y swftp
+          test ! -e /usr/bin/swftp
+
+  test-rpm:
+    name: Install .rpm on ${{ matrix.image }}
+    needs: rpm
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: "almalinux:9"
+            install: "dnf install -y ./swftp-*.rpm"
+            remove: "dnf remove -y swftp"
+          - image: "fedora:latest"
+            install: "dnf install -y ./swftp-*.rpm"
+            remove: "dnf remove -y swftp"
+          - image: "opensuse/tumbleweed"
+            install: "zypper --non-interactive install --allow-unsigned-rpm ./swftp-*.rpm"
+            remove: "zypper --non-interactive remove swftp"
+    steps:
+      # download-artifact needs tar and gzip, which the openSUSE image leaves out.
+      - name: Tools
+        if: startsWith(matrix.image, 'opensuse')
+        run: zypper --non-interactive install tar gzip
+      - uses: actions/download-artifact@v4
+        with:
+          name: swftp-rpm
+      - name: Install (pulls in the dependencies)
+        run: ${{ matrix.install }}
+      - name: Both programs find all their libraries and start
+        run: |
+          for p in /usr/bin/swftp /usr/bin/swftp-cli; do
+            if ldd "$p" | grep "not found"; then echo "$p is missing libraries"; exit 1; fi
+          done
+          swftp-cli --help
+          test -f /usr/share/applications/swftp.desktop
+          test -f /usr/share/icons/hicolor/256x256/apps/swftp.png
+      - name: Uninstall
+        run: |
+          ${{ matrix.remove }}
+          test ! -e /usr/bin/swftp
+
+  release:
+    name: Put the files on a draft release
+    needs: [windows, test-deb, test-rpm]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: swftp-*
+          merge-multiple: true
+      - name: Create the draft (if needed) and upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -l
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+              --title "SWftp ${TAG#v}" --notes "Release notes to follow."
+          fi
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            SWftp-*-setup.exe swftp_*.deb swftp-*.rpm
