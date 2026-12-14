@@ -447,6 +447,12 @@ fn listable_alone(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('-') && !name.contains(|c: char| c.is_whitespace() || matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '~'))
 }
 
+/// Whether `LIST name` not showing the file means the server can't list single files. A dot
+/// file may just be hidden from LIST (vsftpd's default), which says nothing about others.
+fn miss_means_unsupported(name: &str) -> bool {
+    !name.starts_with('.')
+}
+
 fn jiff_to_local(dt: impl std::fmt::Display) -> Option<DateTime<Local>> {
     // jiff civil DateTime displays as 2024-01-02T03:04:05[.fff]
     let s = dt.to_string();
@@ -492,13 +498,16 @@ impl RemoteFs for FtpFs {
         if self.mlsd || !self.list_one || !listable_alone(name) {
             return Ok(None);
         }
-        ftp!(self, self.s.cwd(&crate::model::rparent(path))).with_context(|| format!("Could not change directory for {path}"))?;
-        let found = match ftp!(self, self.s.list(Some(name)), self.long()) {
+        let listed = match ftp!(self, self.s.cwd(&crate::model::rparent(path))) {
+            Ok(()) => ftp!(self, self.s.list(Some(name)), self.long()),
+            Err(e) => Err(e),
+        };
+        let found = match listed {
             Ok(lines) => lines.iter().filter_map(|l| strict_list_line(l).ok()).find(|f| f.name() == name && !f.is_directory()),
             Err(e) if self.dead => return Err(e.into()),
             Err(_) => None,
         };
-        if found.is_none() {
+        if found.is_none() && miss_means_unsupported(name) {
             self.list_one = false;
             self.be.log(LogLevel::Status, &self.label, "The server can't list a single file; listing its folder instead");
         }
@@ -692,6 +701,13 @@ const NO_HIDDEN_LISTING: &str = "This FTP server can't list hidden files (no MLS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hidden_file_missing_from_its_own_listing_proves_nothing() {
+        // Many servers leave dot files out of LIST: that says nothing about other names.
+        assert!(!miss_means_unsupported(".htaccess"));
+        assert!(miss_means_unsupported("report.txt"));
+    }
 
     #[test]
     fn only_plain_names_are_listed_alone() {

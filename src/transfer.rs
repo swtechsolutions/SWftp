@@ -217,12 +217,23 @@ struct OldSavedTransfer {
     sync: Option<SyncInfo>,
 }
 
-/// The queue file in either form.
-#[derive(Deserialize)]
-#[serde(untagged)]
+/// The queue file in either form: a list is the old one.
 enum QueueFileIn {
     Now(SavedQueue),
     Old(Vec<OldSavedTransfer>),
+}
+
+impl<'de> Deserialize<'de> for QueueFileIn {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error;
+        // Chosen by shape, so a damaged file reports what is actually wrong in it.
+        let v = serde_json::Value::deserialize(d)?;
+        if v.is_array() {
+            serde_json::from_value(v).map(QueueFileIn::Old).map_err(D::Error::custom)
+        } else {
+            serde_json::from_value(v).map(QueueFileIn::Now).map_err(D::Error::custom)
+        }
+    }
 }
 
 impl Default for QueueFileIn {
@@ -279,14 +290,25 @@ pub fn save_saved(q: &SavedQueue) -> Result<()> {
     QUEUE_WRITER.write(ticket, || crate::config::save_bytes(QUEUE_FILE, &queue_file_bytes(q)?))
 }
 
+/// A background queue save is running.
+static QUEUE_SAVING: AtomicBool = AtomicBool::new(false);
+
+/// Whether a background queue save is running: then don't start another (on a slow disk they
+/// would pile up); the caller tries again later.
+pub fn queue_save_running() -> bool {
+    QUEUE_SAVING.load(Ordering::Acquire)
+}
+
 /// Saves the queue on another thread, so a large queue doesn't stall the window. A failure
 /// is logged.
 pub fn save_saved_in_background(q: SavedQueue, be: Backend) {
     let ticket = QUEUE_WRITER.ticket();
+    QUEUE_SAVING.store(true, Ordering::Release);
     std::thread::spawn(move || {
         if let Err(e) = QUEUE_WRITER.write(ticket, || crate::config::save_bytes(QUEUE_FILE, &queue_file_bytes(&q)?)) {
             be.log(LogLevel::Error, "SWftp", format!("Saving the transfer queue failed: {e:#}"));
         }
+        QUEUE_SAVING.store(false, Ordering::Release);
     });
 }
 
@@ -1749,6 +1771,14 @@ mod tests {
             a.clone()
         });
         assert_eq!(r.active.iter().map(|t| t.remote.as_str()).collect::<Vec<_>>(), ["/one", "/two"]);
+    }
+
+    #[test]
+    fn a_damaged_queue_file_says_what_is_wrong() {
+        let e = serde_json::from_str::<QueueFileIn>(r#"{"sites": [], "items": [{"dir": "Upload"}]}"#).err().unwrap();
+        assert!(e.to_string().contains("missing field"), "{e}");
+        let e = serde_json::from_str::<QueueFileIn>(r#"[{"dir": "Upload"}]"#).err().unwrap();
+        assert!(e.to_string().contains("missing field"), "{e}");
     }
 
     #[test]

@@ -478,6 +478,10 @@ impl SwApp {
             ctx.request_repaint_after(wait - self.queue_saved_at.elapsed());
             return;
         }
+        if transfer::queue_save_running() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            return;
+        }
         self.save_queue();
     }
 

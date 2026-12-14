@@ -251,14 +251,18 @@ impl Run {
     /// it is written before this returns: its folder pair is unlocked next. `Err` is the save
     /// failure text, possibly from an earlier background save.
     pub fn save_if_due(&mut self, now: Instant) -> Result<(), String> {
+        if self.finished() {
+            // The final write decides: an earlier failure it repairs isn't worth reporting.
+            self.saver.failure.lock().take();
+            return self.save_now();
+        }
         if let Some(e) = self.saver.failure.lock().take() {
             self.save_failed = true;
             return Err(e);
         }
-        if self.finished() {
-            return self.save_now();
-        }
-        if !record_save_due(self.dirty, false, self.last_save, now) {
+        // One background save at a time: on a slow disk they would pile up. The change
+        // stays to save on a later call.
+        if !record_save_due(self.dirty, false, self.last_save, now) || self.saver.busy.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(());
         }
         self.dirty = false;
@@ -266,10 +270,11 @@ impl Run {
         let (Some(path), Some(record)) = (self.record_path.clone(), self.record.clone()) else { return Ok(()) };
         let saver = self.saver.clone();
         let ticket = saver.writer.ticket();
+        saver.busy.store(true, std::sync::atomic::Ordering::Release);
         std::thread::spawn(move || {
-            if let Err(e) = saver.writer.write(ticket, || crate::sync::save_record(&path, &record)) {
-                *saver.failure.lock() = Some(record_save_error(&e));
-            }
+            let r = saver.writer.write(ticket, || crate::sync::save_record(&path, &record));
+            *saver.failure.lock() = r.err().map(|e| record_save_error(&e));
+            saver.busy.store(false, std::sync::atomic::Ordering::Release);
         });
         Ok(())
     }
@@ -284,7 +289,7 @@ impl Run {
         self.last_save = Instant::now();
         let (Some(path), Some(record)) = (&self.record_path, &self.record) else { return Ok(()) };
         let ticket = self.saver.writer.ticket();
-        self.saver.writer.write(ticket, || crate::sync::save_record(path, record)).map_err(|e| {
+        self.saver.writer.write(ticket, || crate::sync::save_record(path, record)).map(|()| *self.saver.failure.lock() = None).map_err(|e| {
             self.save_failed = true;
             record_save_error(&e)
         })
@@ -407,6 +412,8 @@ pub(crate) fn op_side(kind: &OpKind) -> (Direction, Kind) {
 struct RecordSaver {
     writer: crate::config::OrderedWriter,
     failure: parking_lot::Mutex<Option<String>>,
+    /// A background save is running.
+    busy: std::sync::atomic::AtomicBool,
 }
 
 fn record_save_error(e: &anyhow::Error) -> String {
@@ -746,6 +753,43 @@ mod tests {
         assert_eq!(run.save_if_due(t0 + RECORD_SAVE_EVERY * 2), Ok(()));
         let on_disk = crate::sync::load_record(&path).unwrap().unwrap();
         assert_eq!(on_disk.files.len(), 2, "{on_disk:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// An earlier background save failed: the run's end still writes the record (its folder
+    /// pair is unlocked right after), and the healed failure isn't reported.
+    #[test]
+    fn a_run_ends_with_its_record_saved_even_after_a_background_failure() {
+        let path = temp_dir().join("pair.json");
+        let local = tree(&[("a.txt", Node::File(st(5, 5))), ("b.txt", Node::File(st(2, 2)))]);
+        let prepared = prepare_at(Some(path.clone()), "ftp://u@h:21", SyncOptions { mode: SyncMode::TwoWay, delete: false }, local, Tree::new());
+        let mut q = TransferQueue::default();
+        let (mut run, _) = Run::start(&mut q, &params(), Path::new("C:/l"), "/r", &prepared, 1);
+        assert!(run.on_completed(&done(id_of(&run, "a.txt"), 1, true, Some(st(5, 6)))));
+        *run.saver.failure.lock() = Some("Could not save the sync record: locked".into());
+        assert!(run.on_completed(&done(id_of(&run, "b.txt"), 1, true, Some(st(2, 3)))));
+        assert!(run.finished());
+        assert_eq!(run.save_if_due(Instant::now()), Ok(()));
+        let on_disk = crate::sync::load_record(&path).unwrap().unwrap();
+        assert_eq!(on_disk.files.len(), 2, "{on_disk:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Nothing changed since a background save that may not have landed: the end still writes.
+    #[test]
+    fn a_run_ends_with_its_record_saved_while_a_background_save_may_be_running() {
+        let path = temp_dir().join("pair.json");
+        let local = tree(&[("a.txt", Node::File(st(5, 5)))]);
+        let prepared = prepare_at(Some(path.clone()), "ftp://u@h:21", SyncOptions { mode: SyncMode::TwoWay, delete: false }, local, Tree::new());
+        let mut q = TransferQueue::default();
+        let (mut run, _) = Run::start(&mut q, &params(), Path::new("C:/l"), "/r", &prepared, 1);
+        assert!(run.on_completed(&done(id_of(&run, "a.txt"), 1, true, Some(st(5, 6)))));
+        // A background save took the change and hasn't written it.
+        run.dirty = false;
+        let _ = run.saver.writer.ticket();
+        assert_eq!(run.save_if_due(Instant::now()), Ok(()));
+        let on_disk = crate::sync::load_record(&path).unwrap().unwrap();
+        assert_eq!(on_disk.files.len(), 1, "{on_disk:?}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
