@@ -1,4 +1,4 @@
-//! Checking the Gogs releases list for a newer SWftp.
+//! Checking the GitHub releases list for a newer SWftp.
 
 use std::time::Duration;
 
@@ -6,9 +6,9 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 /// The public releases list (no sign-in needed).
-pub const RELEASES_API: &str = "https://git.swtechsolutions.xyz/api/v1/repos/swtech/SWftp/releases";
+pub const RELEASES_API: &str = "https://api.github.com/repos/swtechsolutions/SWftp/releases";
 /// Where "Download page" goes: the newest release is at the top.
-pub const RELEASES_PAGE: &str = "https://git.swtechsolutions.xyz/swtech/SWftp/releases";
+pub const RELEASES_PAGE: &str = "https://github.com/swtechsolutions/SWftp/releases";
 
 /// Automatic checks run at most this often.
 const CHECK_EVERY_SECS: i64 = 86_400;
@@ -32,7 +32,7 @@ fn comparable(s: &str) -> Option<Vec<u64>> {
     Some(parts)
 }
 
-/// One release as the Gogs API lists it (other fields ignored).
+/// One release as the GitHub API lists it (other fields ignored).
 #[derive(Debug, Deserialize)]
 pub struct Release {
     pub tag_name: String,

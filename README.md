@@ -6,6 +6,10 @@ A modern, fast file-transfer client written in Rust: **FTP, FTPS (explicit & imp
 
 Built for Windows first; everything is pure Rust (rustls + ring, russh, egui), so there is **no OpenSSL, libssh2 or other C library to ship**, and the same code builds for Linux (and should build for macOS, though that is untested).
 
+**Download:** installers are on the [GitHub releases page](https://github.com/swtechsolutions/SWftp/releases).
+
+**Problems or ideas:** please [open an issue on GitHub](https://github.com/swtechsolutions/SWftp/issues). Say which SWftp version you use (*Help → About*), which kind of server (FTP, FTPS, SFTP or S3), and what happened. Copy the relevant lines from the log panel if you can, with passwords and server names left out. In the program, *Help → Report a problem* opens the same page.
+
 ## Features
 
 **Protocols**
@@ -158,11 +162,11 @@ Platform specifics are already handled in code: config lives in `~/.config/swftp
 
 Location: `%APPDATA%\Southwest Tech Solutions\SWftp\config` on Windows, `~/.config/swftp` on Linux. Override it with `SWFTP_CONFIG_DIR`. Settings and saved passwords from the earlier *SkyFTP* name are carried over automatically on first start. *Help → Open configuration folder* opens it.
 
-The update check reads the public releases list on `git.swtechsolutions.xyz` (no account, nothing sent but the request, through the proxy set in Settings). It stays silent when the server can't be reached.
+The update check reads the public releases list on GitHub (`github.com/swtechsolutions/SWftp`) (no account, nothing sent but the request, through the proxy set in Settings). It stays silent when the server can't be reached.
 
 ### Graphics in virtual machines
 
-In a virtual machine with no Direct3D 12 GPU, SWftp could only draw the window with Windows' software renderer (*Microsoft Basic Render Driver*), so the interface felt sluggish. VirtualBox is one example. VirtualBox's OpenGL driver (Mesa SVGA3D) is a hardware path, but the default OpenGL renderer draws only a black window with it. Since 0.1.12, *Automatic* detects this and uses egui's own OpenGL renderer (*OpenGL (glow)*), which works with that driver ([#1](https://git.swtechsolutions.xyz/swtech/SWftp/issues/1)).
+In a virtual machine with no Direct3D 12 GPU, SWftp could only draw the window with Windows' software renderer (*Microsoft Basic Render Driver*), so the interface felt sluggish. VirtualBox is one example. VirtualBox's OpenGL driver (Mesa SVGA3D) is a hardware path, but the default OpenGL renderer draws only a black window with it. Since 0.1.12, *Automatic* detects this and uses egui's own OpenGL renderer (*OpenGL (glow)*), which works with that driver ([#1](https://git.swtechsolutions.xyz/swtech/SWftp-old/issues/1)).
 
 - **VirtualBox settings:** use the *VBoxSVGA* graphics controller (VirtualBox rejects VMSVGA for Windows guests), enable 3D acceleration, give it 128–256 MB of video memory, and install the Guest Additions. Without 3D acceleration there is no hardware path and SWftp uses the software renderer.
 - **Which renderer is in use:** the second line of the message log, the About box and `graphics.log` all show it. The log also records why that renderer was picked, and the message log warns when every frame is drawn on the CPU.
