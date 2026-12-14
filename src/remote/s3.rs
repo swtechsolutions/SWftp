@@ -11,6 +11,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, Local};
+use s3::BucketConfiguration;
 use s3::bucket::Bucket;
 use s3::bucket_ops::ListBucketsResponse;
 use s3::command::Command;
@@ -18,13 +19,12 @@ use s3::creds::Credentials;
 use s3::region::Region;
 use s3::request::Request;
 use s3::request::tokio_backend::ReqwestRequest;
-use s3::BucketConfiguration;
 
 use super::proxy::ProxyConfig;
 use super::{Capabilities, ConnectParams, RemoteFs};
 use crate::backend::{Backend, LogLevel, ProgressReader, ProgressWriter, TransferCtl, stall_guard};
 use crate::model::{Entry, EntryKind, LogonType, rname};
-
+
 /// How long one upload request (one part of up to 8 MiB) may take: about 18 KB/s per file,
 /// with [`UPLOAD_PARTS_AT_ONCE`] parts sharing the line.
 const UPLOAD_PART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
@@ -52,10 +52,7 @@ fn split(path: &str) -> (String, String) {
 }
 
 fn parse_time(s: &str) -> Option<DateTime<Local>> {
-    DateTime::parse_from_rfc3339(s)
-        .or_else(|_| DateTime::parse_from_rfc2822(s))
-        .ok()
-        .map(|d| d.with_timezone(&Local))
+    DateTime::parse_from_rfc3339(s).or_else(|_| DateTime::parse_from_rfc2822(s)).ok().map(|d| d.with_timezone(&Local))
 }
 
 fn s3err(e: impl std::fmt::Display) -> anyhow::Error {
@@ -67,28 +64,16 @@ impl S3Fs {
         let site = &p.site;
         let label = p.label();
         let region_name = if site.s3_region.trim().is_empty() { "us-east-1".to_string() } else { site.s3_region.trim().to_string() };
-        let endpoint = if !site.s3_endpoint.trim().is_empty() {
-            site.s3_endpoint.trim().to_string()
-        } else {
-            site.host.trim().to_string()
-        };
+        let endpoint = if !site.s3_endpoint.trim().is_empty() { site.s3_endpoint.trim().to_string() } else { site.host.trim().to_string() };
         let region = if endpoint.is_empty() {
             region_name.parse::<Region>().map_err(s3err)?
         } else {
-            let ep = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
-                endpoint
-            } else {
-                format!("https://{endpoint}")
-            };
+            let ep = if endpoint.starts_with("http://") || endpoint.starts_with("https://") { endpoint } else { format!("https://{endpoint}") };
             // honour a custom port given in the site's port field
             let authority = ep.trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or("");
             // "host:port" or "[v6]:port" (a bare "[v6]" has colons but no port)
             let has_port = authority.rsplit_once(':').is_some_and(|(h, p)| p.parse::<u16>().is_ok() && (!h.contains(':') || h.ends_with(']')));
-            let ep = if site.port != 0 && site.port != 443 && !has_port {
-                format!("{ep}:{}", site.port)
-            } else {
-                ep
-            };
+            let ep = if site.port != 0 && site.port != 443 && !has_port { format!("{ep}:{}", site.port) } else { ep };
             Region::Custom { region: region_name, endpoint: ep }
         };
         let creds = if site.logon == LogonType::Anonymous {
@@ -100,16 +85,8 @@ impl S3Fs {
             let b = site.s3_bucket.trim().trim_matches('/');
             if b.is_empty() { None } else { Some(b.to_string()) }
         };
-        let mut me = Self {
-            region,
-            creds,
-            path_style: site.s3_path_style,
-            fixed_bucket,
-            buckets: HashMap::new(),
-            proxy: be.proxy_for(site),
-            be: be.clone(),
-            label,
-        };
+        let mut me =
+            Self { region, creds, path_style: site.s3_path_style, fixed_bucket, buckets: HashMap::new(), proxy: be.proxy_for(site), be: be.clone(), label };
         if let Some(px) = &me.proxy {
             be.log(LogLevel::Status, &me.label, format!("Using {}", px.describe()));
         }
@@ -124,9 +101,7 @@ impl S3Fs {
                     .with_context(|| format!("Cannot access bucket {b}"))?;
             }
             None => {
-                me.list_buckets()
-                    .await
-                    .context("Listing buckets failed (set a bucket in the site settings if your key cannot list all buckets)")?;
+                me.list_buckets().await.context("Listing buckets failed (set a bucket in the site settings if your key cannot list all buckets)")?;
             }
         }
         be.log(LogLevel::Status, &me.label, format!("S3 endpoint {} ready", me.region.endpoint()));
@@ -206,14 +181,7 @@ impl RemoteFs for S3Fs {
                 .buckets
                 .bucket
                 .iter()
-                .map(|b| Entry {
-                    name: b.name.clone(),
-                    kind: EntryKind::Dir,
-                    size: 0,
-                    modified: parse_time(&b.creation_date),
-                    perms: None,
-                    owner: None,
-                })
+                .map(|b| Entry { name: b.name.clone(), kind: EntryKind::Dir, size: 0, modified: parse_time(&b.creation_date), perms: None, owner: None })
                 .collect();
             return Ok(out);
         }

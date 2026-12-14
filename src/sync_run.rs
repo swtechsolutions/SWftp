@@ -64,11 +64,7 @@ pub(crate) fn prepare_at(record_path: Option<PathBuf>, endpoint: &str, opts: Syn
 /// (see [`crate::local::safe_name`]) becomes can't-sync, with nothing under it scanned,
 /// transferred or deleted. Uploads write nothing locally and keep such names.
 fn leave_out_unsafe_names(remote: &mut Tree) {
-    let bad: Vec<String> = remote
-        .keys()
-        .filter(|k| k.rsplit('/').next().is_some_and(|name| !crate::local::safe_name(name)))
-        .cloned()
-        .collect();
+    let bad: Vec<String> = remote.keys().filter(|k| k.rsplit('/').next().is_some_and(|name| !crate::local::safe_name(name))).cloned().collect();
     for key in bad {
         let prefix = format!("{key}/");
         remote.retain(|k, _| !k.starts_with(&prefix));
@@ -616,7 +612,17 @@ mod tests {
             ],
             ..Plan::default()
         };
-        let prepared = Prepared { plan, local: Tree::new(), remote: Tree::new(), record_path: None, record: None, record_problem: None, in_sync: false, endpoint: String::new(), read_as: None };
+        let prepared = Prepared {
+            plan,
+            local: Tree::new(),
+            remote: Tree::new(),
+            record_path: None,
+            record: None,
+            record_problem: None,
+            in_sync: false,
+            endpoint: String::new(),
+            read_as: None,
+        };
         let mut q = TransferQueue::default();
         let (mut run, saved) = Run::start(&mut q, &params(), Path::new("C:/l"), "/r", &prepared, 7);
         assert_eq!(saved, Ok(()));
@@ -647,7 +653,17 @@ mod tests {
     #[test]
     fn other_skips_are_listed_with_their_reason() {
         let plan = Plan { items: vec![plan_item("d", Action::DeleteRemote, true, None, Some(st(0, 0)))], ..Plan::default() };
-        let prepared = Prepared { plan, local: Tree::new(), remote: Tree::new(), record_path: None, record: None, record_problem: None, in_sync: false, endpoint: String::new(), read_as: None };
+        let prepared = Prepared {
+            plan,
+            local: Tree::new(),
+            remote: Tree::new(),
+            record_path: None,
+            record: None,
+            record_problem: None,
+            in_sync: false,
+            endpoint: String::new(),
+            read_as: None,
+        };
         let mut q = TransferQueue::default();
         let (mut run, _) = Run::start(&mut q, &params(), Path::new("C:/l"), "/r", &prepared, 1);
         let mut skipped = done(id_of(&run, "d"), 1, false, None);
@@ -663,7 +679,17 @@ mod tests {
             items: vec![plan_item("d", Action::DeleteRemote, true, None, Some(st(0, 0))), plan_item("d/f.txt", Action::DeleteRemote, false, None, s)],
             ..Plan::default()
         };
-        let prepared = Prepared { plan, local: Tree::new(), remote: Tree::new(), record_path: None, record: None, record_problem: None, in_sync: false, endpoint: String::new(), read_as: None };
+        let prepared = Prepared {
+            plan,
+            local: Tree::new(),
+            remote: Tree::new(),
+            record_path: None,
+            record: None,
+            record_problem: None,
+            in_sync: false,
+            endpoint: String::new(),
+            read_as: None,
+        };
         let mut q = TransferQueue::default();
         let (mut run, _) = Run::start(&mut q, &params(), Path::new("C:/l"), "/r", &prepared, 1);
         for rel in ["d", "d/f.txt"] {
@@ -701,7 +727,17 @@ mod tests {
     #[test]
     fn run_lists_failures() {
         let plan = Plan { items: vec![plan_item("up.txt", Action::Upload, false, Some(st(1, 1)), None)], ..Plan::default() };
-        let prepared = Prepared { plan, local: Tree::new(), remote: Tree::new(), record_path: None, record: None, record_problem: None, in_sync: false, endpoint: String::new(), read_as: None };
+        let prepared = Prepared {
+            plan,
+            local: Tree::new(),
+            remote: Tree::new(),
+            record_path: None,
+            record: None,
+            record_problem: None,
+            in_sync: false,
+            endpoint: String::new(),
+            read_as: None,
+        };
         let mut q = TransferQueue::default();
         let (mut run, _) = Run::start(&mut q, &params(), Path::new("C:/l"), "/r", &prepared, 1);
         let mut failed = done(id_of(&run, "up.txt"), 1, false, None);
@@ -924,12 +960,7 @@ mod tests {
 
     #[test]
     fn unsafe_server_names_are_left_out_only_where_written_locally() {
-        let remote = tree(&[
-            ("a:b", Node::File(st(1, 1))),
-            ("d:x", Node::Dir),
-            ("d:x/in.txt", Node::File(st(1, 1))),
-            ("ok.txt", Node::File(st(1, 1))),
-        ]);
+        let remote = tree(&[("a:b", Node::File(st(1, 1))), ("d:x", Node::Dir), ("d:x/in.txt", Node::File(st(1, 1))), ("ok.txt", Node::File(st(1, 1)))]);
         for mode in [SyncMode::Download, SyncMode::TwoWay] {
             let p = prepare_at(None, "h", SyncOptions { mode, delete: false }, Tree::new(), remote.clone());
             assert_eq!(p.remote["a:b"], Node::Unreadable);

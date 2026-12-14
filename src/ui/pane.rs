@@ -330,11 +330,7 @@ impl Pane {
                     self.tree.reload();
                     actions.push(PaneAction::Refresh);
                 }
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut self.filter)
-                        .hint_text(format!("{} Filter", ic::FUNNEL))
-                        .desired_width(120.0),
-                ).edit_menu();
+                let r = ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(format!("{} Filter", ic::FUNNEL)).desired_width(120.0)).edit_menu();
                 if r.changed() {
                     self.view_dirty = true;
                 }
@@ -342,12 +338,14 @@ impl Pane {
         });
 
         ui.horizontal(|ui| {
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.path_edit)
-                    .desired_width(ui.available_width())
-                    .hint_text(if is_local && cfg!(windows) { "This PC" } else { "/" })
-                    .font(egui::TextStyle::Monospace),
-            ).edit_menu();
+            let r = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.path_edit)
+                        .desired_width(ui.available_width())
+                        .hint_text(if is_local && cfg!(windows) { "This PC" } else { "/" })
+                        .font(egui::TextStyle::Monospace),
+                )
+                .edit_menu();
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 actions.push(PaneAction::Navigate(self.path_edit.trim().to_string()));
             }
@@ -427,11 +425,8 @@ impl Pane {
                     for (label, col) in &cols {
                         header.col(|ui| {
                             let arrow = if sort == *col { if asc { ic::CARET_UP } else { ic::CARET_DOWN } } else { "" };
-                            let r = ui.add(
-                                egui::Label::new(RichText::new(format!("{label} {arrow}")).strong().size(12.5))
-                                    .sense(Sense::click())
-                                    .selectable(false),
-                            );
+                            let r =
+                                ui.add(egui::Label::new(RichText::new(format!("{label} {arrow}")).strong().size(12.5)).sense(Sense::click()).selectable(false));
                             if r.clicked() {
                                 sort_clicked = Some(*col);
                             }
@@ -650,11 +645,7 @@ impl Pane {
             return;
         }
         let (down, up, home, end, pgdn, pgup, shift, text) = ui.input(|i| {
-            let text: String = i
-                .events
-                .iter()
-                .filter_map(|e| if let egui::Event::Text(t) = e { Some(t.clone()) } else { None })
-                .collect();
+            let text: String = i.events.iter().filter_map(|e| if let egui::Event::Text(t) = e { Some(t.clone()) } else { None }).collect();
             (
                 i.key_pressed(egui::Key::ArrowDown),
                 i.key_pressed(egui::Key::ArrowUp),
@@ -722,16 +713,7 @@ fn ui_modifiers(resp: &egui::Response) -> egui::Modifiers {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn row_menu(
-    ui: &mut egui::Ui,
-    is_local: bool,
-    connected: bool,
-    caps: Capabilities,
-    name: &str,
-    is_dir: bool,
-    sel: &[String],
-    out: &mut Vec<PaneAction>,
-) {
+fn row_menu(ui: &mut egui::Ui, is_local: bool, connected: bool, caps: Capabilities, name: &str, is_dir: bool, sel: &[String], out: &mut Vec<PaneAction>) {
     let mut item = |ui: &mut egui::Ui, enabled: bool, label: String, a: PaneAction| {
         if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
             out.push(a);
@@ -819,7 +801,6 @@ pub fn natord(a: &str, b: &str) -> std::cmp::Ordering {
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -953,10 +934,7 @@ mod tests {
     }
 
     fn click(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> Vec<egui::Event> {
-        vec![
-            egui::Event::PointerMoved(pos),
-            egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE },
-        ]
+        vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE }]
     }
 
     #[derive(Debug)]

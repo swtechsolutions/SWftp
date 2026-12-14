@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use super::theme;
 use crate::config::{FTP_CHARSETS, Site, SiteStore, SyncJob, charset_label};
-use crate::sync::SyncMode;
 use crate::model::{FtpEncryption, FtpMode, LogonType, Protocol};
+use crate::sync::SyncMode;
 
 pub enum SiteManagerAction {
     None,
@@ -34,7 +34,8 @@ pub struct SiteManager {
 }
 
 /// Explains the exclusion editors (here and in Settings).
-pub const EXCLUSIONS_HELP: &str = "One name per line. * and ? are wildcards. A matching folder is skipped with everything in it. Files you select yourself always transfer.";
+pub const EXCLUSIONS_HELP: &str =
+    "One name per line. * and ? are wildcards. A matching folder is skipped with everything in it. Files you select yourself always transfer.";
 
 fn sync_mode_label(m: SyncMode) -> &'static str {
     match m {
@@ -200,7 +201,11 @@ impl SiteManager {
                                 }
                             }
                             if ui
-                                .add_enabled(can, egui::Button::new(RichText::new(format!("{}  Connect", ic::PLUGS_CONNECTED)).strong()).fill(theme::accent().gamma_multiply(0.85)))
+                                .add_enabled(
+                                    can,
+                                    egui::Button::new(RichText::new(format!("{}  Connect", ic::PLUGS_CONNECTED)).strong())
+                                        .fill(theme::accent().gamma_multiply(0.85)),
+                                )
                                 .clicked()
                             {
                                 self.save_draft(store);
@@ -291,7 +296,8 @@ impl SiteManager {
                 self.new_folder.clear();
             }
         });
-        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(format!("{} Search sites", ic::MAGNIFYING_GLASS)).desired_width(f32::INFINITY)).edit_menu();
+        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(format!("{} Search sites", ic::MAGNIFYING_GLASS)).desired_width(f32::INFINITY))
+            .edit_menu();
         ui.separator();
         let mut clicked = None;
         let mut dbl = None;
@@ -393,14 +399,15 @@ impl SiteManager {
                     ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(f32::INFINITY)).edit_menu();
                     ui.end_row();
                     ui.label("Folder:");
-                    egui::ComboBox::from_id_salt("sm-folder")
-                        .selected_text(if d.folder.is_empty() { "(none)".to_string() } else { d.folder.clone() })
-                        .show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("sm-folder").selected_text(if d.folder.is_empty() { "(none)".to_string() } else { d.folder.clone() }).show_ui(
+                        ui,
+                        |ui| {
                             ui.selectable_value(&mut d.folder, String::new(), "(none)");
                             for f in &folders {
                                 ui.selectable_value(&mut d.folder, f.clone(), f);
                             }
-                        });
+                        },
+                    );
                     ui.end_row();
                     ui.label("Protocol:");
                     egui::ComboBox::from_id_salt("sm-proto").selected_text(d.protocol.label()).show_ui(ui, |ui| {
@@ -426,13 +433,15 @@ impl SiteManager {
                             });
                             ui.end_row();
                             ui.label("Endpoint:");
-                            ui.add(egui::TextEdit::singleline(&mut d.s3_endpoint).hint_text("empty = Amazon S3 (AWS)").desired_width(f32::INFINITY)).edit_menu();
+                            ui.add(egui::TextEdit::singleline(&mut d.s3_endpoint).hint_text("empty = Amazon S3 (AWS)").desired_width(f32::INFINITY))
+                                .edit_menu();
                             ui.end_row();
                             ui.label("Region:");
                             ui.add(egui::TextEdit::singleline(&mut d.s3_region).hint_text("us-east-1").desired_width(160.0)).edit_menu();
                             ui.end_row();
                             ui.label("Bucket:");
-                            ui.add(egui::TextEdit::singleline(&mut d.s3_bucket).hint_text("optional: open this bucket directly").desired_width(f32::INFINITY)).edit_menu();
+                            ui.add(egui::TextEdit::singleline(&mut d.s3_bucket).hint_text("optional: open this bucket directly").desired_width(f32::INFINITY))
+                                .edit_menu();
                             ui.end_row();
                             ui.label("");
                             ui.checkbox(&mut d.s3_path_style, "Use path-style addressing (MinIO, Ceph, R2...)");
@@ -444,7 +453,11 @@ impl SiteManager {
                                 ui.add(egui::TextEdit::singleline(&mut d.host).hint_text("example.com").desired_width(220.0)).edit_menu();
                                 ui.label("Port:");
                                 let mut port = if d.port == 0 { String::new() } else { d.port.to_string() };
-                                if ui.add(egui::TextEdit::singleline(&mut port).hint_text(d.protocol.default_port(d.encryption).to_string()).desired_width(56.0)).edit_menu().changed() {
+                                if ui
+                                    .add(egui::TextEdit::singleline(&mut port).hint_text(d.protocol.default_port(d.encryption).to_string()).desired_width(56.0))
+                                    .edit_menu()
+                                    .changed()
+                                {
                                     d.port = port.trim().parse().unwrap_or(0);
                                 }
                             });
@@ -520,7 +533,12 @@ impl SiteManager {
                     });
                     ui.end_row();
                     ui.label("Default remote directory:");
-                    ui.add(egui::TextEdit::singleline(&mut d.remote_dir).hint_text(if d.protocol == Protocol::S3 { "/bucket/prefix" } else { "/" }).desired_width(300.0)).edit_menu();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.remote_dir)
+                            .hint_text(if d.protocol == Protocol::S3 { "/bucket/prefix" } else { "/" })
+                            .desired_width(300.0),
+                    )
+                    .edit_menu();
                     ui.end_row();
                     ui.label("");
                     ui.checkbox(&mut d.sync_browsing, "Use synchronized browsing");
@@ -554,13 +572,15 @@ impl SiteManager {
                         ui.checkbox(&mut d.accept_invalid_certs, "Accept any TLS certificate without asking (insecure)");
                         ui.end_row();
                         ui.label("File name encoding:");
-                        egui::ComboBox::from_id_salt("sm-charset").selected_text(charset_label(&d.charset)).show_ui(ui, |ui| {
-                            for (name, label) in FTP_CHARSETS {
-                                ui.selectable_value(&mut d.charset, name.to_string(), *label);
-                            }
-                        })
-                        .response
-                        .on_hover_text("Use a legacy encoding only for servers whose non-English file names show up garbled");
+                        egui::ComboBox::from_id_salt("sm-charset")
+                            .selected_text(charset_label(&d.charset))
+                            .show_ui(ui, |ui| {
+                                for (name, label) in FTP_CHARSETS {
+                                    ui.selectable_value(&mut d.charset, name.to_string(), *label);
+                                }
+                            })
+                            .response
+                            .on_hover_text("Use a legacy encoding only for servers whose non-English file names show up garbled");
                         ui.end_row();
                     }
                     ui.label("");
@@ -601,11 +621,14 @@ impl SiteManager {
                             ui.text_edit_singleline(&mut j.remote).edit_menu();
                             ui.end_row();
                             ui.label("Mode:");
-                            egui::ComboBox::from_id_salt(("sj-mode", i)).selected_text(super::sync_view::arrows(sync_mode_label(j.options.mode))).show_ui(ui, |ui| {
-                                for m in [SyncMode::Upload, SyncMode::Download, SyncMode::TwoWay] {
-                                    ui.selectable_value(&mut j.options.mode, m, super::sync_view::arrows(sync_mode_label(m)));
-                                }
-                            });
+                            egui::ComboBox::from_id_salt(("sj-mode", i)).selected_text(super::sync_view::arrows(sync_mode_label(j.options.mode))).show_ui(
+                                ui,
+                                |ui| {
+                                    for m in [SyncMode::Upload, SyncMode::Download, SyncMode::TwoWay] {
+                                        ui.selectable_value(&mut j.options.mode, m, super::sync_view::arrows(sync_mode_label(m)));
+                                    }
+                                },
+                            );
                             ui.end_row();
                         });
                         let two_way = j.options.mode == SyncMode::TwoWay;

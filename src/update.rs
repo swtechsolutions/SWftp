@@ -107,21 +107,11 @@ pub fn after_check(last_check: &mut i64, seen: &mut String, result: &Result<Opti
 }
 /// Fetches the releases list and returns the newest final version (`None` if none parses).
 pub async fn fetch_newest(proxy: Option<crate::remote::proxy::ProxyConfig>) -> Result<Option<String>> {
-    let mut client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent(format!("SWftp/{}", current_version()));
+    let mut client = reqwest::Client::builder().timeout(Duration::from_secs(10)).user_agent(format!("SWftp/{}", current_version()));
     if let Some(p) = proxy {
         client = client.proxy(p.reqwest()?);
     }
-    let body = client
-        .build()?
-        .get(RELEASES_API)
-        .send()
-        .await
-        .context("Could not reach the releases page")?
-        .error_for_status()?
-        .text()
-        .await?;
+    let body = client.build()?.get(RELEASES_API).send().await.context("Could not reach the releases page")?.error_for_status()?.text().await?;
     let releases: Vec<Release> = serde_json::from_str(&body).context("The releases list could not be read")?;
     Ok(newest_version(&releases))
 }

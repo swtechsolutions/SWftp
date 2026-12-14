@@ -16,20 +16,50 @@ use crate::model::Entry;
 use crate::remote::{self, Capabilities, Conn, ConnectParams, TreeItem};
 
 pub enum SessionCmd {
-    List { path: String },
-    Mkdir { path: String },
-    Delete { items: Vec<(String, bool)> },
-    Rename { from: String, to: String, is_dir: bool },
-    Chmod { items: Vec<(String, bool)>, mode: u32, recursive: bool, apply_to: ChmodApply },
-    CreateFile { path: String },
+    List {
+        path: String,
+    },
+    Mkdir {
+        path: String,
+    },
+    Delete {
+        items: Vec<(String, bool)>,
+    },
+    Rename {
+        from: String,
+        to: String,
+        is_dir: bool,
+    },
+    Chmod {
+        items: Vec<(String, bool)>,
+        mode: u32,
+        recursive: bool,
+        apply_to: ChmodApply,
+    },
+    CreateFile {
+        path: String,
+    },
     Raw(String),
     /// Walk folders for download, skipping `exclusions` inside them. Setting `cancel` stops
     /// the walk after the folder being listed.
-    Tree { id: u64, roots: Vec<(String, bool)>, exclusions: Exclusions, cancel: Arc<AtomicBool> },
-    Find { root: String, pattern: String },
+    Tree {
+        id: u64,
+        roots: Vec<(String, bool)>,
+        exclusions: Exclusions,
+        cancel: Arc<AtomicBool>,
+    },
+    Find {
+        root: String,
+        pattern: String,
+    },
     /// Scan a remote folder for sync, skipping `exclusions`. Setting `cancel` stops the scan
     /// after the folder being listed.
-    SyncScan { id: u64, root: String, exclusions: Exclusions, cancel: Arc<AtomicBool> },
+    SyncScan {
+        id: u64,
+        root: String,
+        exclusions: Exclusions,
+        cancel: Arc<AtomicBool>,
+    },
     Disconnect,
 }
 
@@ -41,21 +71,45 @@ pub enum ChmodApply {
 }
 
 pub enum SessionEvent {
-    Connected { home: String, caps: Capabilities },
-    Listing { path: String, entries: Vec<Entry> },
-    ListFailed { path: String, error: String },
+    Connected {
+        home: String,
+        caps: Capabilities,
+    },
+    Listing {
+        path: String,
+        entries: Vec<Entry>,
+    },
+    ListFailed {
+        path: String,
+        error: String,
+    },
     Error(String),
     /// A directory's contents changed; refresh it if visible.
-    Changed { dir: String },
+    Changed {
+        dir: String,
+    },
     Busy(bool),
     /// Part of a `Tree` walk, sent as it goes so big folders queue up visibly. A walk
     /// that is retried after a lost connection sends items it already sent again.
-    Tree { id: u64, items: Vec<TreeItem>, done: bool },
-    Found { items: Vec<TreeItem>, done: bool },
+    Tree {
+        id: u64,
+        items: Vec<TreeItem>,
+        done: bool,
+    },
+    Found {
+        items: Vec<TreeItem>,
+        done: bool,
+    },
     /// Files found so far by a `SyncScan`.
-    SyncProgress { id: u64, files: usize },
+    SyncProgress {
+        id: u64,
+        files: usize,
+    },
     /// A `SyncScan` finished: the remote tree, or why it couldn't be made.
-    SyncScanned { id: u64, result: Result<crate::sync::Tree, String> },
+    SyncScanned {
+        id: u64,
+        result: Result<crate::sync::Tree, String>,
+    },
     RawReply(String),
     Disconnected(Option<String>),
 }
@@ -118,11 +172,8 @@ async fn run(
         }
     };
     let caps = conn.capabilities();
-    let home = if !params.site.remote_dir.trim().is_empty() {
-        params.site.remote_dir.trim().to_string()
-    } else {
-        conn.home().await.unwrap_or_else(|_| "/".into())
-    };
+    let home =
+        if !params.site.remote_dir.trim().is_empty() { params.site.remote_dir.trim().to_string() } else { conn.home().await.unwrap_or_else(|_| "/".into()) };
     cx.send(SessionEvent::Connected { home, caps });
 
     let mut ticker = tokio::time::interval(Duration::from_secs(45));

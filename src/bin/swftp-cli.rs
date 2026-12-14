@@ -127,11 +127,7 @@ fn open_log(job: &str) -> Result<(PathBuf, File), String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     cli::prune_logs(&dir, 30, SystemTime::now());
     let path = dir.join(cli::log_file_name(job, chrono::Local::now()));
-    let file = File::options()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|e| format!("could not open the log file {}: {e}", path.display()))?;
+    let file = File::options().create(true).append(true).open(&path).map_err(|e| format!("could not open the log file {}: {e}", path.display()))?;
     Ok((path, file))
 }
 
@@ -247,9 +243,7 @@ fn scan(
     let cancel = Arc::new(AtomicBool::new(false));
     let mut local_task = Some({
         let (root, ex, cancel) = (local_root.to_path_buf(), params.site.exclusions_or(&settings.exclusions), cancel.clone());
-        rt.spawn_blocking(move || {
-            local::scan_tree(&root, &ex, &cancel).map_err(|e| format!("Could not scan the local folder {}: {e}", root.display()))
-        })
+        rt.spawn_blocking(move || local::scan_tree(&root, &ex, &cancel).map_err(|e| format!("Could not scan the local folder {}: {e}", root.display())))
     });
     let mut remote_task = Some({
         let (p, be, root, ex, cancel) =
@@ -429,9 +423,7 @@ fn sync_job(
     }
     close_pool(rt, &queue);
 
-    let rels = |f: fn(&Action) -> bool| -> Vec<String> {
-        prepared.plan.items.iter().filter(|i| f(&i.action)).map(|i| i.rel.clone()).collect()
-    };
+    let rels = |f: fn(&Action) -> bool| -> Vec<String> { prepared.plan.items.iter().filter(|i| f(&i.action)).map(|i| i.rel.clone()).collect() };
     let conflicts = rels(|a| *a == Action::Conflict);
     let cant_sync = rels(|a| matches!(a, Action::CantSync(_)));
     out.say(&cli::summary(&run.tally, &conflicts, &cant_sync));

@@ -5,13 +5,13 @@
 use std::sync::Arc;
 
 use anyhow::Result;
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{
     self, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
     client::WebPkiServerVerifier,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::CryptoProvider,
 };
-use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 
 use crate::backend::{Backend, LogLevel, Prompt};
 use crate::config::TrustDecision;
@@ -126,21 +126,11 @@ impl ServerCertVerifier for PromptingVerifier {
         }
     }
 
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+    fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
         rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
     }
 
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+    fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
         rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
     }
 
@@ -152,13 +142,7 @@ impl ServerCertVerifier for PromptingVerifier {
 pub fn client_config(host_key: &str, accept_all: bool, be: &Backend) -> Result<Arc<ClientConfig>> {
     let provider = provider();
     let inner = WebPkiServerVerifier::builder_with_provider(root_store(), provider.clone()).build()?;
-    let verifier = PromptingVerifier {
-        inner,
-        host_key: host_key.to_string(),
-        accept_all,
-        be: BackendRef(be.clone()),
-        provider: provider.clone(),
-    };
+    let verifier = PromptingVerifier { inner, host_key: host_key.to_string(), accept_all, be: BackendRef(be.clone()), provider: provider.clone() };
     let cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .dangerous()

@@ -51,31 +51,10 @@ pub struct OverwriteReply {
 
 /// Requests from background tasks that need a decision from the user.
 pub enum Prompt {
-    HostKey {
-        host: String,
-        algorithm: String,
-        fingerprint: String,
-        changed_from: Option<String>,
-        reply: oneshot::Sender<TrustDecision>,
-    },
-    Certificate {
-        host: String,
-        fingerprint: String,
-        subject: String,
-        error: String,
-        reply: oneshot::Sender<TrustDecision>,
-    },
-    Overwrite {
-        download: bool,
-        source: FileInfo,
-        target: FileInfo,
-        reply: oneshot::Sender<OverwriteReply>,
-    },
-    Password {
-        site_name: String,
-        message: String,
-        reply: oneshot::Sender<Option<String>>,
-    },
+    HostKey { host: String, algorithm: String, fingerprint: String, changed_from: Option<String>, reply: oneshot::Sender<TrustDecision> },
+    Certificate { host: String, fingerprint: String, subject: String, error: String, reply: oneshot::Sender<TrustDecision> },
+    Overwrite { download: bool, source: FileInfo, target: FileInfo, reply: oneshot::Sender<OverwriteReply> },
+    Password { site_name: String, message: String, reply: oneshot::Sender<Option<String>> },
 }
 
 #[derive(Clone)]
@@ -246,8 +225,7 @@ impl std::fmt::Display for Cancelled {
 impl std::error::Error for Cancelled {}
 
 pub fn is_cancelled(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<Cancelled>().is_some()
-        || e.chain().any(|c| c.to_string().contains("Transfer cancelled"))
+    e.downcast_ref::<Cancelled>().is_some() || e.chain().any(|c| c.to_string().contains("Transfer cancelled"))
 }
 
 /// Progress/cancel handle passed into every transfer.
@@ -449,8 +427,8 @@ impl LazyFile {
     /// open would hand it to a blocking thread anyway.
     fn file(&mut self) -> std::io::Result<&mut tokio::fs::File> {
         if self.file.is_none() {
-            let f = open_for_download(&self.path, self.offset)
-                .map_err(|e| std::io::Error::new(e.kind(), format!("Cannot create {}: {e}", self.path.display())))?;
+            let f =
+                open_for_download(&self.path, self.offset).map_err(|e| std::io::Error::new(e.kind(), format!("Cannot create {}: {e}", self.path.display())))?;
             self.file = Some(tokio::fs::File::from_std(f));
         }
         Ok(self.file.as_mut().expect("just opened"))
@@ -474,29 +452,19 @@ fn open_for_download(path: &std::path::Path, offset: u64) -> std::io::Result<std
 }
 
 impl AsyncWrite for LazyFile {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
         match self.file() {
             Ok(f) => std::pin::Pin::new(f).poll_write(cx, buf),
             Err(e) => std::task::Poll::Ready(Err(e)),
         }
     }
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         match self.file.as_mut() {
             Some(f) => std::pin::Pin::new(f).poll_flush(cx),
             None => std::task::Poll::Ready(Ok(())),
         }
     }
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         match self.file.as_mut() {
             Some(f) => std::pin::Pin::new(f).poll_shutdown(cx),
             None => std::task::Poll::Ready(Ok(())),
@@ -519,11 +487,7 @@ impl<'a, W> ProgressWriter<'a, W> {
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for ProgressWriter<'_, W> {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
         if self.ctl.cancelled() {
             return std::task::Poll::Ready(Err(std::io::Error::other(Cancelled)));
         }
@@ -539,16 +503,10 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ProgressWriter<'_, W> {
         }
         r
     }
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
     }
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
     }
 }

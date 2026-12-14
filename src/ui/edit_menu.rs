@@ -8,10 +8,10 @@
 //! on the next frame (see [`inject_pending`]), so undo, password fields and single-line
 //! newline handling behave exactly as they do from the keyboard.
 
-use egui_phosphor::regular as ic;
 use egui::text::{CCursor, CCursorRange};
 use egui::text_edit::TextEditState;
 use egui::{Event, Id, Key, Modifiers, PointerButton, Response};
+use egui_phosphor::regular as ic;
 
 /// Where the events queued by the menu wait for the next frame.
 fn pending_id() -> Id {
@@ -137,7 +137,8 @@ mod tests {
 
     impl Harness {
         fn new(text: &str, password: bool) -> Self {
-            let mut h = Harness { ctx: Context::default(), text: text.into(), field: Rect::NOTHING, field_id: Id::NULL, password, copied: String::new(), time: 0.0 };
+            let mut h =
+                Harness { ctx: Context::default(), text: text.into(), field: Rect::NOTHING, field_id: Id::NULL, password, copied: String::new(), time: 0.0 };
             h.frame(vec![]);
             h.frame(vec![]);
             h
@@ -145,14 +146,19 @@ mod tests {
 
         fn frame(&mut self, events: Vec<Event>) {
             self.time += 0.05;
-            let mut input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(self.time), events, ..Default::default() };
+            let mut input =
+                RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(self.time), events, ..Default::default() };
             inject_pending(&self.ctx, &mut input);
             let (text, password) = (&mut self.text, self.password);
             let mut field = (Rect::NOTHING, Id::NULL);
             let mut out = self.ctx.run_ui(input, |ui| {
                 let r = ui.add(egui::TextEdit::singleline(text).password(password).desired_width(300.0));
                 field = (r.rect, r.id);
-                if password { r.password_menu() } else { r.edit_menu() };
+                if password {
+                    r.password_menu()
+                } else {
+                    r.edit_menu()
+                };
             });
             // No renderer here: discard the font-atlas updates, or epaint panics on drop in debug builds.
             out.textures_delta.clear();
@@ -198,7 +204,9 @@ mod tests {
         /// The menu's buttons, top to bottom: Cut, Copy, Paste, Delete, Select all.
         fn menu_items(&self) -> Vec<Rect> {
             let mut items: Vec<Rect> = self.ctx.viewport(|vp| {
-                vp.prev_pass.widgets.layers()
+                vp.prev_pass
+                    .widgets
+                    .layers()
                     .filter(|(l, _)| l.order == egui::Order::Foreground)
                     .flat_map(|(_, w)| w.iter().filter(|w| w.sense.senses_click() && w.rect.height() < 40.0).map(|w| w.rect).collect::<Vec<_>>())
                     .collect()

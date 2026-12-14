@@ -12,9 +12,7 @@ use crate::model::{Entry, EntryKind};
 pub const DRIVES: &str = "";
 
 pub fn home_dir() -> String {
-    directories::UserDirs::new()
-        .map(|u| u.home_dir().to_string_lossy().to_string())
-        .unwrap_or_else(|| if cfg!(windows) { "C:\\".into() } else { "/".into() })
+    directories::UserDirs::new().map(|u| u.home_dir().to_string_lossy().to_string()).unwrap_or_else(|| if cfg!(windows) { "C:\\".into() } else { "/".into() })
 }
 
 pub fn is_hidden(path: &Path, name: &str) -> bool {
@@ -41,11 +39,7 @@ fn list_drives() -> Vec<Entry> {
     (b'A'..=b'Z')
         .filter_map(|c| {
             let root = format!("{}:\\", c as char);
-            if Path::new(&root).exists() {
-                Some(Entry { name: root, kind: EntryKind::Dir, size: 0, modified: None, perms: None, owner: None })
-            } else {
-                None
-            }
+            if Path::new(&root).exists() { Some(Entry { name: root, kind: EntryKind::Dir, size: 0, modified: None, perms: None, owner: None }) } else { None }
         })
         .collect()
 }
@@ -131,8 +125,8 @@ pub fn join(dir: &str, name: &str) -> String {
 ///   write `a`), control characters, `<>"|?*`, and device names such as `CON` or `nul.txt`.
 pub fn safe_name(name: &str) -> bool {
     const DEVICES: [&str; 22] = [
-        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3",
-        "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6",
+        "lpt7", "lpt8", "lpt9",
     ];
     let stem = name.split('.').next().unwrap_or("").trim_end().to_lowercase();
     !name.trim_matches(['.', ' ']).is_empty()
@@ -220,11 +214,7 @@ fn check_entry(kind: std::io::Result<(bool, bool)>, stat: impl FnOnce() -> std::
     }
     match stat() {
         Ok(m) if m.is_dir => EntryCheck::Link,
-        Ok(m) => EntryCheck::File(crate::sync::FileState {
-            size: m.size,
-            mtime: m.mtime,
-            precision: crate::sync::TimePrecision::Seconds,
-        }),
+        Ok(m) => EntryCheck::File(crate::sync::FileState { size: m.size, mtime: m.mtime, precision: crate::sync::TimePrecision::Seconds }),
         // A link whose target is gone is reported, not left out: absent, the other side's copy
         // would be deleted. A real file we can't stat must not look deleted either.
         Err(_) if is_symlink => EntryCheck::Link,
@@ -235,11 +225,7 @@ fn check_entry(kind: std::io::Result<(bool, bool)>, stat: impl FnOnce() -> std::
 /// Everything under `root` as a sync tree, keys relative to `root`. Hidden files are included;
 /// entries matching `ex` are skipped (`root` itself is never checked). Folder links (and
 /// junctions) are not followed, and links whose target is gone are not skipped: each is `Unreadable`. A subfolder that can't be read is `Unreadable`; `root` failing is an error.
-pub fn scan_tree(
-    root: &Path,
-    ex: &Exclusions,
-    cancel: &std::sync::atomic::AtomicBool,
-) -> std::io::Result<crate::sync::Tree> {
+pub fn scan_tree(root: &Path, ex: &Exclusions, cancel: &std::sync::atomic::AtomicBool) -> std::io::Result<crate::sync::Tree> {
     use crate::sync::Node;
     let mut tree = crate::sync::Tree::new();
     let mut stack = vec![(root.to_path_buf(), String::new())];
@@ -312,12 +298,7 @@ pub fn delete_reporting(path: &Path, to_trash: bool, on_fallback: impl FnOnce(St
     delete_with(path, to_trash, |p| trash::delete(p).map_err(|e| e.to_string()), on_fallback)
 }
 
-fn delete_with(
-    path: &Path,
-    to_trash: bool,
-    trash: impl FnOnce(&Path) -> std::result::Result<(), String>,
-    on_fallback: impl FnOnce(String),
-) -> Result<()> {
+fn delete_with(path: &Path, to_trash: bool, trash: impl FnOnce(&Path) -> std::result::Result<(), String>, on_fallback: impl FnOnce(String)) -> Result<()> {
     if to_trash {
         match trash(path) {
             Ok(()) => return Ok(()),
@@ -560,12 +541,8 @@ mod copy_tests {
         let tmp = scratch("scan-junction");
         std::fs::create_dir_all(tmp.join("real")).unwrap();
         std::fs::write(tmp.join("real/f.txt"), b"x").unwrap();
-        let ok = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(tmp.join("j"))
-            .arg(tmp.join("real"))
-            .output()
-            .is_ok_and(|o| o.status.success());
+        let ok =
+            std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(tmp.join("j")).arg(tmp.join("real")).output().is_ok_and(|o| o.status.success());
         if !ok {
             eprintln!("can't create a junction here; skipped");
             return;

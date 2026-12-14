@@ -95,13 +95,7 @@ pub fn apply(ctx: &egui::Context, palette: Palette, scale: f32) {
     v.hyperlink_color = if palette == Palette::Southwest { Color32::from_rgb(247, 144, 7) } else { accent };
     v.window_corner_radius = CornerRadius::same(10);
     v.menu_corner_radius = CornerRadius::same(8);
-    for w in [
-        &mut v.widgets.noninteractive,
-        &mut v.widgets.inactive,
-        &mut v.widgets.hovered,
-        &mut v.widgets.active,
-        &mut v.widgets.open,
-    ] {
+    for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
         w.corner_radius = r;
     }
     v.widgets.inactive.bg_stroke = Stroke::NONE;
@@ -128,8 +122,7 @@ pub fn apply(ctx: &egui::Context, palette: Palette, scale: f32) {
 
 /// A frameless icon button with tooltip.
 pub fn icon_button(ui: &mut egui::Ui, icon: &str, tip: &str) -> egui::Response {
-    ui.add(egui::Button::new(egui::RichText::new(icon).size(16.0)).frame(false).min_size(egui::vec2(26.0, 26.0)))
-        .on_hover_text(tip)
+    ui.add(egui::Button::new(egui::RichText::new(icon).size(16.0)).frame(false).min_size(egui::vec2(26.0, 26.0))).on_hover_text(tip)
 }
 
 /// A "card" frame used for panes.

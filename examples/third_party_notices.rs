@@ -17,10 +17,7 @@ fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| "THIRD-PARTY-NOTICES.txt".into());
     let target = host_target();
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let meta = Command::new(cargo)
-        .args(["metadata", "--format-version", "1", "--locked", "--filter-platform", &target])
-        .output()
-        .expect("run cargo metadata");
+    let meta = Command::new(cargo).args(["metadata", "--format-version", "1", "--locked", "--filter-platform", &target]).output().expect("run cargo metadata");
     assert!(meta.status.success(), "cargo metadata failed: {}", String::from_utf8_lossy(&meta.stderr));
     let meta: Value = serde_json::from_slice(&meta.stdout).expect("parse cargo metadata");
 
@@ -38,11 +35,7 @@ fn main() {
         for dep in nodes[id]["deps"].as_array().unwrap() {
             let runtime = dep["dep_kinds"].as_array().unwrap().iter().any(|k| k["kind"].is_null());
             let dep_id = dep["pkg"].as_str().unwrap();
-            let proc_macro = packages[dep_id]["targets"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t["kind"].as_array().unwrap().iter().any(|k| k == "proc-macro"));
+            let proc_macro = packages[dep_id]["targets"].as_array().unwrap().iter().any(|t| t["kind"].as_array().unwrap().iter().any(|k| k == "proc-macro"));
             if runtime && !proc_macro {
                 stack.push(dep_id);
             }
@@ -145,10 +138,7 @@ fn main() {
 fn host_target() -> String {
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
     let out = Command::new(rustc).arg("-vV").output().expect("run rustc -vV");
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .find_map(|l| l.strip_prefix("host: ").map(str::to_string))
-        .expect("host target")
+    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| l.strip_prefix("host: ").map(str::to_string)).expect("host target")
 }
 
 fn license_of(p: &Value) -> String {

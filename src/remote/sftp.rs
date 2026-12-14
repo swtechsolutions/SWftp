@@ -40,13 +40,7 @@ impl client::Handler for SshHandler {
         self.be.log(LogLevel::Status, &self.label, format!("Server host key: {algo} {fp}"));
         let decision = self
             .be
-            .ask(|reply| Prompt::HostKey {
-                host: self.host_key.clone(),
-                algorithm: algo.clone(),
-                fingerprint: fp.clone(),
-                changed_from,
-                reply,
-            })
+            .ask(|reply| Prompt::HostKey { host: self.host_key.clone(), algorithm: algo.clone(), fingerprint: fp.clone(), changed_from, reply })
             .await
             .unwrap_or(TrustDecision::Reject);
         match decision {
@@ -106,12 +100,7 @@ impl SftpFs {
             bail!("No host given");
         }
         let port = site.effective_port();
-        let config = client::Config {
-            inactivity_timeout: None,
-            keepalive_interval: Some(Duration::from_secs(30)),
-            keepalive_max: 3,
-            ..Default::default()
-        };
+        let config = client::Config { inactivity_timeout: None, keepalive_interval: Some(Duration::from_secs(30)), keepalive_max: 3, ..Default::default() };
         let handler = SshHandler { host_key: format!("{host}:{port}"), be: be.clone(), label: label.clone() };
         // Only the TCP connect + handshake is bounded here; the host-key prompt may wait on the user.
         let mut handle = match be.proxy_for(site) {
@@ -133,16 +122,14 @@ impl SftpFs {
                 }
                 let key = match load_secret_key(path, None) {
                     Ok(k) => k,
-                    Err(_) if !p.password.is_empty() => load_secret_key(path, Some(&p.password))
-                        .with_context(|| format!("Could not decrypt key file {path}"))?,
+                    Err(_) if !p.password.is_empty() => {
+                        load_secret_key(path, Some(&p.password)).with_context(|| format!("Could not decrypt key file {path}"))?
+                    }
                     Err(e) => return Err(anyhow!("Could not load key file {path}: {e}")),
                 };
                 let hash = handle.best_supported_rsa_hash().await?.flatten();
                 be.log(LogLevel::Command, &label, format!("Authenticating with public key ({path})"));
-                handle
-                    .authenticate_publickey(user.clone(), PrivateKeyWithHashAlg::new(Arc::new(key), hash))
-                    .await?
-                    .success()
+                handle.authenticate_publickey(user.clone(), PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await?.success()
             }
             LogonType::Agent => Self::auth_agent(&mut handle, &user, be, &label).await?,
             _ => {
@@ -178,11 +165,7 @@ impl SftpFs {
                         } else {
                             // e.g. OTP / verification code: ask the user
                             let a = be
-                                .ask(|reply| Prompt::Password {
-                                    site_name: label.to_string(),
-                                    message: pr.prompt.clone(),
-                                    reply,
-                                })
+                                .ask(|reply| Prompt::Password { site_name: label.to_string(), message: pr.prompt.clone(), reply })
                                 .await
                                 .flatten()
                                 .unwrap_or_default();
@@ -202,9 +185,10 @@ impl SftpFs {
         #[cfg(windows)]
         {
             if let Ok(mut agent) = AgentClient::connect_pageant().await
-                && Self::try_agent(handle, user, &mut agent).await? {
-                    return Ok(true);
-                }
+                && Self::try_agent(handle, user, &mut agent).await?
+            {
+                return Ok(true);
+            }
             if let Ok(mut agent) = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
                 return Self::try_agent(handle, user, &mut agent).await;
             }
@@ -225,10 +209,7 @@ impl SftpFs {
         let hash = handle.best_supported_rsa_hash().await?.flatten();
         for id in ids {
             let pk = id.public_key().into_owned();
-            let r = handle
-                .authenticate_publickey_with(user.to_string(), pk, hash, agent)
-                .await
-                .map_err(|e| anyhow!("Agent auth error: {e:?}"))?;
+            let r = handle.authenticate_publickey_with(user.to_string(), pk, hash, agent).await.map_err(|e| anyhow!("Agent auth error: {e:?}"))?;
             if r.success() {
                 return Ok(true);
             }

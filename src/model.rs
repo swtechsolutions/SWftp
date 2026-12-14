@@ -60,12 +60,7 @@ pub enum FtpEncryption {
 }
 
 impl FtpEncryption {
-    pub const ALL: [FtpEncryption; 4] = [
-        FtpEncryption::ExplicitIfAvailable,
-        FtpEncryption::RequireExplicit,
-        FtpEncryption::Implicit,
-        FtpEncryption::Plain,
-    ];
+    pub const ALL: [FtpEncryption; 4] = [FtpEncryption::ExplicitIfAvailable, FtpEncryption::RequireExplicit, FtpEncryption::Implicit, FtpEncryption::Plain];
     pub fn label(self) -> &'static str {
         match self {
             FtpEncryption::ExplicitIfAvailable => "Use explicit FTP over TLS if available",
@@ -122,12 +117,7 @@ impl LogonType {
     pub fn available(proto: Protocol) -> &'static [LogonType] {
         match proto {
             Protocol::Ftp => &[LogonType::Anonymous, LogonType::Normal, LogonType::AskPassword],
-            Protocol::Sftp => &[
-                LogonType::Normal,
-                LogonType::AskPassword,
-                LogonType::KeyFile,
-                LogonType::Agent,
-            ],
+            Protocol::Sftp => &[LogonType::Normal, LogonType::AskPassword, LogonType::KeyFile, LogonType::Agent],
             Protocol::S3 => &[LogonType::Normal, LogonType::AskPassword, LogonType::Anonymous],
         }
     }
@@ -142,7 +132,9 @@ pub enum EntryKind {
     File,
     Dir,
     /// A symbolic link; `to_dir` tells whether it resolves to a directory.
-    Link { to_dir: bool },
+    Link {
+        to_dir: bool,
+    },
 }
 
 /// One row of a directory listing (local or remote).
@@ -252,11 +244,7 @@ pub fn human_duration(secs: f64) -> String {
         return "--:--".into();
     }
     let s = secs as u64;
-    if s >= 3600 {
-        format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
-    } else {
-        format!("{:02}:{:02}", s / 60, s % 60)
-    }
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60) } else { format!("{:02}:{:02}", s / 60, s % 60) }
 }
 
 /// Simple case-insensitive wildcard match supporting `*` and `?`.
@@ -294,11 +282,7 @@ pub fn filter_match(filter: &str, name: &str) -> bool {
     if f.is_empty() {
         return true;
     }
-    if f.contains('*') || f.contains('?') {
-        wildcard_match(f, name)
-    } else {
-        name.to_lowercase().contains(&f.to_lowercase())
-    }
+    if f.contains('*') || f.contains('?') { wildcard_match(f, name) } else { name.to_lowercase().contains(&f.to_lowercase()) }
 }
 
 /// What the Quickconnect host field (a bare host or a URL) asks for.
@@ -340,9 +324,7 @@ fn percent_decode(s: &str) -> String {
 /// Whether `h` reads as "host", "host:port", "[IPv6]..." or a bare IPv6 address, rather than
 /// the start of a password that contains a '/'.
 fn looks_like_host(h: &str) -> bool {
-    h.starts_with('[')
-        || h.parse::<std::net::Ipv6Addr>().is_ok()
-        || h.split_once(':').is_none_or(|(_, p)| p.parse::<u16>().is_ok())
+    h.starts_with('[') || h.parse::<std::net::Ipv6Addr>().is_ok() || h.split_once(':').is_none_or(|(_, p)| p.parse::<u16>().is_ok())
 }
 
 /// Parse the Quickconnect host field, e.g. `sftp://user:pa/ss@[2001:db8::1]:2222/srv/www`,

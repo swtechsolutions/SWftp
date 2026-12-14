@@ -19,11 +19,8 @@ const MIRROR: &str = "CLI mirror job";
 const TWO_WAY: &str = "CLI two-way job";
 
 fn run_cli(config: &Path, args: &[&str]) -> (i32, String) {
-    let Output { status, stdout, stderr } = Command::new(env!("CARGO_BIN_EXE_swftp-cli"))
-        .env("SWFTP_CONFIG_DIR", config)
-        .args(args)
-        .output()
-        .expect("run swftp-cli");
+    let Output { status, stdout, stderr } =
+        Command::new(env!("CARGO_BIN_EXE_swftp-cli")).env("SWFTP_CONFIG_DIR", config).args(args).output().expect("run swftp-cli");
     let text = format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
     println!("swftp-cli {args:?} -> {:?}\n{text}", status.code());
     (status.code().unwrap_or(-1), text)
@@ -159,8 +156,11 @@ fn cli_runs_a_saved_upload_job() {
     // A dry run that trips the guard still shows the plan, then refuses; nothing changes.
     let (code, out) = run_cli(&config, &["sync", MIRROR, "--dry-run"]);
     assert_eq!(code, 2, "{out}");
-    assert!(out.contains("Delete on the server: a.txt"), "the planned deletes are listed:
-{out}");
+    assert!(
+        out.contains("Delete on the server: a.txt"),
+        "the planned deletes are listed:
+{out}"
+    );
     assert!(out.contains("add --allow-mass-delete"), "{out}");
     let (code, out) = run_cli(&config, &["sync", MIRROR]);
     assert_eq!(code, 2, "{out}");
