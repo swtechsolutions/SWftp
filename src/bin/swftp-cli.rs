@@ -342,7 +342,7 @@ fn sync_job(
     };
 
     // Plan, as the app does: two-way never deletes by the "delete" option.
-    let prepared = sync_run::prepare(site.id, &local_root, remote_root, job.options.effective(), local, remote);
+    let prepared = sync_run::prepare(site, &local_root, remote_root, job.options.effective(), local, remote);
     if let (Some(path), Some(why)) = (&prepared.record_path, &prepared.record_problem) {
         out.error(&cli::unreadable_record_warning(&path.display().to_string(), why, dry_run));
     }

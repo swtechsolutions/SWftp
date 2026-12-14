@@ -272,6 +272,26 @@ impl Site {
         crate::exclude::Exclusions::new(self.exclusions.as_deref().unwrap_or(global))
     }
 
+    /// The server a two-way sync record belongs to: protocol, user, host and port (for S3 also
+    /// endpoint, region and bucket). Host names are matched ignoring case. A record made
+    /// with another server isn't trusted, so editing a site never turns "missing on the new
+    /// server" into "deleted on the server".
+    pub fn endpoint(&self) -> String {
+        let host = self.host.trim().to_lowercase();
+        let user = self.user.trim();
+        match self.protocol {
+            Protocol::Ftp => format!("ftp://{user}@{host}:{}", self.effective_port()),
+            Protocol::Sftp => format!("sftp://{user}@{host}:{}", self.effective_port()),
+            Protocol::S3 => format!(
+                "s3://{user}@{host}:{}/{}/{}/{}",
+                self.effective_port(),
+                self.s3_endpoint.trim().to_lowercase(),
+                self.s3_region.trim(),
+                self.s3_bucket.trim()
+            ),
+        }
+    }
+
     pub fn effective_port(&self) -> u16 {
         if self.port == 0 {
             self.protocol.default_port(self.encryption)

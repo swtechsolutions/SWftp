@@ -1145,7 +1145,7 @@ impl SwApp {
         let Some(SyncState::Scanning(s)) = self.sync.take() else { return };
         let Scan { req, site, local, remote, .. } = s;
         let (local, remote) = (local.unwrap_or_default(), remote.unwrap_or_default());
-        let prepared = sync_run::prepare(site.site.id, &req.local_root, &req.remote_root, req.effective_options(), local, remote);
+        let prepared = sync_run::prepare(&site.site, &req.local_root, &req.remote_root, req.effective_options(), local, remote);
         if let (Some(path), Some(why)) = (&prepared.record_path, &prepared.record_problem) {
             self.be.log(LogLevel::Error, "SWftp", format!("Sync record {}: {why}", path.display()));
         }

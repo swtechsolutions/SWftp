@@ -65,6 +65,10 @@ pub struct Record {
     /// Folders present on both sides.
     #[serde(default)]
     pub dirs: BTreeSet<String>,
+    /// The server the record was made with ([`crate::config::Site::endpoint`]); empty in
+    /// records from before it was noted.
+    #[serde(default)]
+    pub endpoint: String,
 }
 
 impl Record {
@@ -283,10 +287,8 @@ pub fn record_at_start(old: Option<&Record>, plan: &Plan, local: &Tree, remote: 
             dirs.insert(fold(k), k.clone());
         }
     }
-    Record {
-        files: files.into_values().collect(),
-        dirs: dirs.into_values().collect(),
-    }
+    // The run notes its server (`Run::start`).
+    Record { files: files.into_values().collect(), dirs: dirs.into_values().collect(), endpoint: String::new() }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1437,6 +1439,7 @@ mod tests {
                 .map(|(k, l, r)| (k.to_string(), (*l, *r)))
                 .collect(),
             dirs: BTreeSet::new(),
+            endpoint: String::new(),
         }
     }
 
