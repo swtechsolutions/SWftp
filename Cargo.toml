@@ -8,6 +8,39 @@ homepage = "https://swtechsolutions.ca"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/swtechsolutions/SWftp"
 
+# Debian/Ubuntu package: bash packaging/linux/build-deb.sh (in Linux or WSL; needs cargo-deb).
+[package.metadata.deb]
+name = "swftp"
+maintainer = "Southwest Tech Solutions <195008553+swtechsolutions@users.noreply.github.com>"
+copyright = "2026 Southwest Tech Solutions"
+license-file = ["LICENSE", "0"]
+section = "net"
+priority = "optional"
+extended-description = """\
+A modern file-transfer client with a dual-pane window: FTP, FTPS (explicit and \
+implicit), SFTP and Amazon S3 / S3-compatible storage. It has a site manager, a \
+transfer queue with resume, folder sync and a command-line tool (swftp-cli) for \
+running saved sync jobs unattended. Passwords are kept in the Secret Service \
+(GNOME Keyring or KWallet)."""
+# $auto covers the libraries the programs link to. The window system libraries are
+# loaded at run time, so they are listed by hand.
+depends = "$auto, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-cursor0, libwayland-egl1, libx11-6, libxcursor1, libxrandr2, libxi6, libegl1, libgl1"
+recommends = "gnome-keyring | kwalletmanager, xdg-desktop-portal"
+assets = [
+    ["target/release/swftp", "usr/bin/", "755"],
+    ["target/release/swftp-cli", "usr/bin/", "755"],
+    ["packaging/linux/swftp.desktop", "usr/share/applications/", "644"],
+    ["target/deb-icons/16x16/swftp.png", "usr/share/icons/hicolor/16x16/apps/", "644"],
+    ["target/deb-icons/24x24/swftp.png", "usr/share/icons/hicolor/24x24/apps/", "644"],
+    ["target/deb-icons/32x32/swftp.png", "usr/share/icons/hicolor/32x32/apps/", "644"],
+    ["target/deb-icons/48x48/swftp.png", "usr/share/icons/hicolor/48x48/apps/", "644"],
+    ["target/deb-icons/64x64/swftp.png", "usr/share/icons/hicolor/64x64/apps/", "644"],
+    ["target/deb-icons/128x128/swftp.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
+    ["target/deb-icons/256x256/swftp.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["README.md", "usr/share/doc/swftp/", "644"],
+    ["THIRD-PARTY-NOTICES.txt", "usr/share/doc/swftp/", "644"],
+]
+
 [dependencies]
 # GUI
 eframe = { version = "0.36", features = ["glow"] }
