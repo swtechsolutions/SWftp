@@ -246,7 +246,7 @@ impl Pool {
             };
             match candidate {
                 Some((mut c, since)) => {
-                    if since.elapsed().as_secs() < 20 || c.keepalive().await.is_ok() {
+                    if c.usable() && (since.elapsed().as_secs() < 20 || c.keepalive().await.is_ok()) {
                         return Ok(c);
                     }
                     c.close().await; // stale; try the next one
@@ -256,7 +256,11 @@ impl Pool {
         }
     }
 
-    async fn put(&self, id: Uuid, c: Conn) {
+    async fn put(&self, id: Uuid, mut c: Conn) {
+        if !c.usable() {
+            c.close().await;
+            return;
+        }
         let mut idle = self.idle.lock().await;
         let v = idle.entry(id).or_default();
         if v.len() < 10 {
@@ -1321,6 +1325,8 @@ mod tests {
         /// Seconds `stat` adds to a file's time: FTP's MDTM (true UTC) against a LIST in the
         /// server's local time.
         stat_shift: i64,
+        /// Stands for an FTP connection that stopped answering.
+        dead: bool,
     }
 
     impl MemFs {
@@ -1394,7 +1400,19 @@ mod tests {
         async fn keepalive(&mut self) -> Result<()> {
             Ok(())
         }
+        fn usable(&self) -> bool {
+            !self.dead
+        }
         async fn close(&mut self) {}
+    }
+
+    #[test]
+    fn a_connection_that_stopped_answering_is_never_pooled() {
+        let pool = Pool::default();
+        let id = Uuid::nil();
+        block_on(pool.put(id, Box::new(MemFs { dead: true, ..Default::default() })));
+        block_on(pool.put(id, Box::<MemFs>::default()));
+        assert_eq!(block_on(pool.idle.lock())[&id].len(), 1, "only the working one");
     }
 
     fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
