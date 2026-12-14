@@ -18,18 +18,22 @@ pub fn home_dir() -> String {
 }
 
 pub fn is_hidden(path: &Path, name: &str) -> bool {
-    if name.starts_with('.') {
-        return true;
-    }
+    name.starts_with('.') || std::fs::symlink_metadata(path).is_ok_and(|m| hidden_attr(&m))
+}
+
+/// The Windows "hidden" attribute (never set elsewhere). `m` is the entry's own details,
+/// not its link target's.
+fn hidden_attr(m: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if let Ok(m) = std::fs::symlink_metadata(path) {
-            return m.file_attributes() & 0x2 != 0; // FILE_ATTRIBUTE_HIDDEN
-        }
+        m.file_attributes() & 0x2 != 0 // FILE_ATTRIBUTE_HIDDEN
     }
-    let _ = path;
-    false
+    #[cfg(not(windows))]
+    {
+        let _ = m;
+        false
+    }
 }
 
 #[cfg(windows)]
@@ -68,13 +72,14 @@ pub fn list(path: &str, show_hidden: bool) -> Result<Vec<Entry>> {
     for item in std::fs::read_dir(dir).with_context(|| format!("Cannot read {}", dir.display()))? {
         let Ok(item) = item else { continue };
         let name = item.file_name().to_string_lossy().to_string();
-        let full = item.path();
-        if !show_hidden && is_hidden(&full, &name) {
+        // The entry's own details: on Windows they come with the folder listing, so no file
+        // is opened for them (it was, two or three times per entry).
+        let Ok(lmeta) = item.metadata() else { continue };
+        if !show_hidden && (name.starts_with('.') || hidden_attr(&lmeta)) {
             continue;
         }
-        let Ok(lmeta) = std::fs::symlink_metadata(&full) else { continue };
         let is_link = lmeta.file_type().is_symlink();
-        let meta = if is_link { std::fs::metadata(&full).unwrap_or(lmeta.clone()) } else { lmeta.clone() };
+        let meta = if is_link { std::fs::metadata(item.path()).unwrap_or(lmeta) } else { lmeta };
         let kind = if is_link {
             EntryKind::Link { to_dir: meta.is_dir() }
         } else if meta.is_dir() {
@@ -462,6 +467,35 @@ mod copy_tests {
         let mut r: Vec<String> = items.iter().map(|i| i.rel.clone()).collect();
         r.sort();
         r
+    }
+
+    #[test]
+    fn a_folder_listing_shows_kinds_sizes_and_hides_hidden_files() {
+        let tmp = scratch("list-kinds");
+        std::fs::create_dir_all(tmp.join("sub")).unwrap();
+        std::fs::write(tmp.join("five.txt"), b"12345").unwrap();
+        std::fs::write(tmp.join(".dot"), b"x").unwrap();
+        std::fs::write(tmp.join("attr"), b"x").unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("attrib").arg("+h").arg(tmp.join("attr")).status().unwrap().success());
+        let path = tmp.to_string_lossy().to_string();
+        let names = |show: bool| {
+            let mut n: Vec<String> = list(&path, show).unwrap().into_iter().map(|e| e.name).collect();
+            n.sort();
+            n
+        };
+        assert_eq!(names(true), [".dot", "attr", "five.txt", "sub"]);
+        #[cfg(windows)]
+        assert_eq!(names(false), ["five.txt", "sub"]);
+        let all = list(&path, true).unwrap();
+        let five = all.iter().find(|e| e.name == "five.txt").unwrap();
+        assert_eq!((five.kind, five.size), (EntryKind::File, 5));
+        assert!(five.modified.is_some());
+        let sub = all.iter().find(|e| e.name == "sub").unwrap();
+        assert_eq!((sub.kind, sub.size), (EntryKind::Dir, 0));
+        #[cfg(windows)]
+        assert!(std::process::Command::new("attrib").arg("-h").arg(tmp.join("attr")).status().unwrap().success());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

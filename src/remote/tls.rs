@@ -20,15 +20,20 @@ fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-fn root_store() -> RootCertStore {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    // Also trust the OS store (corporate / private CAs).
-    let native = rustls_native_certs::load_native_certs();
-    for cert in native.certs {
-        let _ = roots.add(cert);
-    }
-    roots
+/// The trusted roots: the built-in list plus the OS store (corporate / private CAs). Read
+/// once per session: loading the OS store for every FTPS connection was slow.
+fn root_store() -> Arc<RootCertStore> {
+    static ROOTS: std::sync::OnceLock<Arc<RootCertStore>> = std::sync::OnceLock::new();
+    ROOTS
+        .get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            for cert in rustls_native_certs::load_native_certs().certs {
+                let _ = roots.add(cert);
+            }
+            Arc::new(roots)
+        })
+        .clone()
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -146,7 +151,7 @@ impl ServerCertVerifier for PromptingVerifier {
 
 pub fn client_config(host_key: &str, accept_all: bool, be: &Backend) -> Result<Arc<ClientConfig>> {
     let provider = provider();
-    let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(root_store()), provider.clone()).build()?;
+    let inner = WebPkiServerVerifier::builder_with_provider(root_store(), provider.clone()).build()?;
     let verifier = PromptingVerifier {
         inner,
         host_key: host_key.to_string(),
@@ -160,4 +165,17 @@ pub fn client_config(host_key: &str, accept_all: bool, be: &Backend) -> Result<A
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
     Ok(Arc::new(cfg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The OS store is read once, not for every FTPS connection.
+    #[test]
+    fn the_trusted_roots_are_loaded_once() {
+        let first = root_store();
+        assert!(!first.is_empty());
+        assert!(Arc::ptr_eq(&first, &root_store()));
+    }
 }
