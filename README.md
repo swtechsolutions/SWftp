@@ -6,105 +6,28 @@ A modern, fast file-transfer client written in Rust: **FTP, FTPS (explicit & imp
 
 Built for Windows first; everything is pure Rust (rustls + ring, russh, egui), so there is **no OpenSSL, libssh2 or other C library to ship**, and the same code builds for Linux (and should build for macOS, though that is untested).
 
-**Download:** installers are on the [GitHub releases page](https://github.com/swtechsolutions/SWftp/releases).
+**Download:** the Windows installer and the Linux packages (`.deb` and `.rpm`) are on the [GitHub releases page](https://github.com/swtechsolutions/SWftp/releases).
+
+**User guide:** [swftp.swtechsolutions.ca](https://swftp.swtechsolutions.ca) explains every feature and setting. In the program, *Help → User guide* (F1) opens it.
 
 **Problems or ideas:** please [open an issue on GitHub](https://github.com/swtechsolutions/SWftp/issues). Say which SWftp version you use (*Help → About*), which kind of server (FTP, FTPS, SFTP or S3), and what happened. Copy the relevant lines from the log panel if you can, with passwords and server names left out. In the program, *Help → Report a problem* opens the same page. To send changes, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Features
 
-**Protocols**
-- FTP with *Use explicit TLS if available* (default, like FileZilla), *Require explicit TLS*, *Implicit TLS (990)* or *Plain*.
-  Passive (PASV + NAT workaround), extended passive (EPSV) and active (PORT) modes. MLSD with LIST fallback (Unix and DOS listings), UTF-8, MFMT timestamps, `SITE CHMOD`, custom raw commands.
-  Per-site **file name encoding** for older servers (Windows-1252/ISO-8859-x, Cyrillic, Greek, Shift_JIS, GBK, Big5, EUC-KR, ...).
-  **ASCII / binary transfer type**: *Auto* (FileZilla's list of text file types, editable), *ASCII* or *Binary*. ASCII transfers convert line endings and restart instead of resuming.
-- SFTP with password, keyboard-interactive (incl. OTP prompts), private key file (OpenSSH/PEM, passphrase supported) or SSH agent (Pageant / Windows OpenSSH agent / `$SSH_AUTH_SOCK`).
-- Amazon S3 and compatible services (MinIO, Cloudflare R2, Backblaze B2, Wasabi, DigitalOcean Spaces, GCS HMAC, Ceph...). Provider presets, path-style addressing, browse all buckets or pin one, create/delete buckets and folders, rename (copy + delete, including whole folders), multipart uploads for large files.
-- **Proxy** (Settings → Connection): HTTP CONNECT, SOCKS 4/4a or SOCKS 5, with optional user/password (kept in the OS keyring). Used for FTP control *and* data connections, SFTP and S3; individual sites can bypass it. FTP through a proxy uses passive mode (active mode can't work through one).
+- **Protocols:** FTP (plain, explicit or implicit TLS; passive, EPSV and active modes; file name encodings for older servers; ASCII or binary transfers), SFTP (password, keyboard-interactive, key files, SSH agent) and Amazon S3 and compatible services (MinIO, R2, B2, Wasabi, Spaces, GCS HMAC, Ceph...). HTTP and SOCKS proxies.
+- **Security:** new and changed SSH host keys and untrusted TLS certificates are shown before trusting them; *TLS if available* never silently downgrades after a failed handshake; passwords live in the OS keyring.
+- **Site Manager** with folders, bookmarks, per-site options, and import from FileZilla.
+- **Dual-pane browsing** with folder trees, tabs, drag and drop (including from Explorer), filters, directory comparison, synchronized browsing, remote search and View/Edit.
+- **Transfer queue** with parallel transfers, resume, retries, overwrite rules, speed limits, exclusions, and a queue that survives restarts.
+- **Folder sync** (upload, download or two-way) with a full preview, conflict handling, a mass-deletion guard and saved jobs.
+- **`swftp-cli`** runs saved sync jobs unattended, for example from Task Scheduler or cron.
+- **Themes** (Dark, Light, System, Southwest), interface scaling, an update check, and a choice of graphics renderer for virtual machines.
 
-**Security**
-- Unknown SSH host keys are shown (algorithm + SHA-256 fingerprint) for *trust once / always*; changed keys raise a prominent man-in-the-middle warning.
-- TLS certificates that fail validation are shown with fingerprint and reason for *trust once / always*. Trusts are stored in `trust.json`.
-- *TLS if available* only falls back to plain FTP when the server **refuses** `AUTH TLS`. A failed handshake or rejected certificate never silently downgrades.
-- Passwords are stored in the OS credential store (Windows Credential Manager, macOS Keychain, Secret Service on Linux), never in the config file (unless the keyring is unavailable, which is logged).
-
-**Site Manager**
-- Folders (drag sites between them), search, duplicate, per-site protocol options, default local/remote directories, synchronized browsing, max connections, colour tag, comments and bookmarks.
-- **Import from FileZilla** (`sitemanager.xml`, including folders and stored passwords) and export (without passwords).
-- Quickconnect bar that accepts URLs like `sftp://user@host:2222/path`, plus a recent-connections history.
-
-**File browsing**
-- Dual local/remote panes with sortable, resizable columns (name, size, type, modified, permissions, owner), natural sort, folders-first, filename filter (`*.log` wildcards or substring), hidden-file toggle, back/forward/up/home, editable path bar, Windows drive list.
-- **Folder trees** above both file lists (resizable, toggle with *View → Directory trees*). They load lazily, follow the current folder, and accept drops: drag files onto a folder to transfer them there, onto another folder on the same side to move them, or from Explorer to upload or copy them into it.
-- Multiple connections in **tabs**.
-- Drag and drop between panes; double-click to transfer or open.
-- **Drag and drop from Explorer / the desktop** (files and whole folders): drop on the remote list (or a remote folder in the tree) to upload, or on the local list (or a local folder in the tree) to copy. While you drag, the target is outlined with a hint such as *Upload to /public_html*. Local copies run in the background with a status-bar spinner, never overwrite (a clash becomes `name (1).ext`), and are written under a temporary name until complete. A drop on the Site Manager or an open dialog is ignored, never passed to the list underneath.
-- Context menus: upload/download, View/Edit, open, show in file manager, create directory/file, rename/move, delete (local deletes go to the recycle bin), chmod (with recursion and files/dirs filter), copy path/URL.
-- **Folder sync**: synchronizes the open local and remote folders, from the toolbar button (circular arrows), *Sync → Synchronize these folders…* or a saved job under *Sync → job name*.
-  - Modes: *Upload* (mirror local to server), *Download* (mirror server to local) or *Two-way*. In the one-way modes, *Delete files that don't exist on the source side* is **off by default**.
-  - Both sides are scanned first, then a **preview** lists what would happen, in groups: Upload, Download, Delete on server, Delete locally, Conflicts and Can't sync (type or case clashes, unreadable folders). Every item has a checkbox. Nothing changes until you press Start, and a second run on unchanged folders says *Already in sync*.
-  - Two-way keeps a record of the last sync per folder pair and only deletes what was deleted on the other side. When both sides changed, the item is a **conflict**: *Keep local*, *Keep server* or *Skip* (the default), with *Keep all local / Keep all server / Skip all* buttons.
-  - The first two-way sync of a pair has no record, so it never deletes. Same-size files with different times are listed collapsed under *Assumed identical (same size)* (servers often can't keep modification times); *Make conflict* turns chosen ones into conflicts.
-  - **Mass-deletion guard**: when a sync would delete more than half of a side's files (and more than 10), or the source side is empty (in two-way, either side), Start stays disabled until you tick *I understand this deletes N files*.
-  - Work goes through the normal transfer queue. Before each item runs, its target is re-checked; anything changed since the preview is skipped as *changed since preview*. Folders are removed only when empty, so excluded or newly added files keep their folder. Local deletes use the recycle bin when that setting is on.
-  - **Saved jobs**: *Save as job* in the preview stores the folders, mode and delete setting for the site. Rename, edit or delete jobs in Site Manager → *Sync jobs*.
-  - Hidden files always take part, whatever the hidden-file toggle says; exclusions are respected on both sides, so add patterns such as `.env` there to leave files out.
-- **Directory comparison** (highlights files that are only on one side, differ in size, or are newer).
-- **Synchronized browsing**.
-- **Remote file search** (recursive, wildcard) with download / go-to-folder.
-- **View/Edit**: remote files open in your default (or configured) editor; saving prompts to upload the changes back.
-- Keyboard: arrows/PgUp/PgDn/Home/End, type-ahead, Enter, Backspace (up), Delete, F2 (rename), F5 (refresh), Ctrl+A, Ctrl+S (Site Manager), Ctrl+T / Ctrl+W (tabs).
-
-**Transfer queue**
-- Concurrent transfers over pooled connections (separate from the browsing connection, so browsing stays responsive), with global and per-site connection limits.
-- Recursive folder upload/download (including empty folders), progress, speed, ETA. Big remote folders fill the queue while they are still being scanned.
-- **Exclusions**: name patterns (`Thumbs.db`, `node_modules`, `*.tmp`, `~$*`) left out of folder transfers. Excluded folders are skipped while scanning, so their contents are never listed; files you select yourself always transfer. A global list (Settings → Transfers) is the starting point for new sites, and each site keeps its own copy (Site Manager → Exclusions). Changing the global list asks whether to apply the change to all sites, selected sites or new sites only, and keeps each site's own extra patterns. *View → Show excluded files* shows them dimmed with a ⊘ mark instead of hiding them; while hidden, the list's status line says how many were excluded.
-- Overwrite handling: ask (with *apply to all*), overwrite, overwrite if newer, overwrite if size differs, resume, rename (automatic or custom name), skip. Separate defaults for uploads and downloads.
-- Resume for FTP (REST/APPE), SFTP (offset) and S3 downloads (ranged GET). Automatic retries resume where they stopped.
-- Speed limits (download/upload, KiB/s), pause/resume the queue, cancel, move to top/bottom, retry failed, failed/successful lists.
-- Timestamps preserved in both directions (where the server allows).
-- The queue survives restarts: queued and failed transfers are saved and come back paused at the next start (interrupted transfers resume). Passwords are never written to the queue file; if one isn't stored, it is asked for when the queue resumes.
-- Message log with command/response/error colouring.
-- **Command line**: `swftp-cli.exe` runs saved sync jobs without the app, for example from Task Scheduler. See [Command line](#command-line).
-
-**Interface**
-- Dark, Light, System and Southwest themes, plus an interface scale setting.
-- **Right-click menu in every text field**: Cut, Copy, Paste, Delete and Select all, keeping the selection you right-clicked. It behaves like Ctrl+X / C / V / A, including undo; password fields offer no Cut or Copy.
-- **Update check**: tells you when a newer version is on the releases page, with a button that opens it. It checks at startup at most once a day (*Settings → Interface → Check for updates at startup*), or any time with *Help → Check for updates*. *Skip this version* hides the notice until the next release.
-- **Graphics renderer** (Settings → Interface, applies after a restart): *Automatic*, *Direct3D 12*, *Vulkan*, *OpenGL*, *OpenGL (glow)* or *Software (CPU)*. Automatic uses a hardware GPU through Direct3D 12 or Vulkan. Where OpenGL is the only hardware option, as in VirtualBox, it uses OpenGL (glow). Otherwise it uses Windows' software renderer. See [Graphics in virtual machines](#graphics-in-virtual-machines).
+The [user guide](https://swftp.swtechsolutions.ca) covers each of these in detail.
 
 ## Command line
 
-`swftp-cli.exe` runs the sync jobs you saved in the app without opening the app, so a scheduled task can run them unattended. The installer puts it next to `swftp.exe`. It is not added to your PATH, so use its full path (or `cd` to the install folder).
-
-```
-swftp-cli list                      List the saved sync jobs
-swftp-cli sync <job> [options]      Run a sync job
-swftp-cli --help                    Show help
-```
-
-- `<job>` is the job's name. If more than one site has a job with that name, write `"<site>/<job>"`. Names ignore case.
-- `--dry-run` shows what would happen and changes nothing.
-- `--allow-mass-delete` lets a sync run even when the mass-deletion check would stop it.
-
-**Exit codes**
-- `0`: everything is done, or there was nothing to do.
-- `1`: the sync finished, but something needs a look: an item failed, a conflict was skipped, an item can't be synced, the sync record could not be read, or the record could not be saved.
-- `2`: the run did not start, or was stopped. This covers bad arguments, an unknown job, the mass-deletion check, a folder pair that is already syncing, a password or server-trust problem, a connection or scan failure, and Ctrl+C. A dry run also exits 2 when the mass-deletion check would stop the real run.
-
-**Logs**: each run writes one file to the `logs` folder inside the configuration folder (see Configuration below). Logs older than 30 days are deleted.
-
-**Unattended rules**
-- Conflicts are skipped and listed in the summary.
-- The mass-deletion check stops the run unless you pass `--allow-mass-delete`.
-- Sites set to *Ask for password* can't run, because nobody is there to type it.
-- A server whose identity (host key or certificate) hasn't been accepted yet is refused. Connect to it once in the app first.
-- Only one sync runs per folder pair at a time, whether it was started by the app or by the tool.
-
-**Task Scheduler example**
-- Program: `"C:\Program Files\SWftp\swftp-cli.exe"` (for a per-user install: `"%LOCALAPPDATA%\Programs\SWftp\swftp-cli.exe"`)
-- Arguments: `sync "Nightly backup"`
-- Run the task as the Windows user who saved the site's password in the app, because stored passwords belong to that user.
-- Choose *Run whether user is logged on or not* so the job runs out of sight, and leave *Do not store password* unticked. With *Run only when user is logged on*, a console window is shown while the job runs.
+`swftp-cli` runs the sync jobs saved in the app, without opening it (`swftp-cli list`, `swftp-cli sync <job> [--dry-run] [--allow-mass-delete]`). See [Command line](https://swftp.swtechsolutions.ca/command-line/) in the user guide for exit codes, logs and scheduling.
 
 ## Building
 
@@ -138,22 +61,7 @@ Uninstalling keeps settings, saved sites and stored passwords, as FileZilla does
 
 ### Linux
 
-**Debian / Ubuntu:** download `SWftp-<version>-x64.deb` from the [releases page](https://github.com/swtechsolutions/SWftp/releases) and install it with apt, which also installs what it needs:
-
-```bash
-sudo apt install ./SWftp-*-x64.deb
-```
-
-It works on Ubuntu 22.04 and later, Debian 12 and later, and distributions based on them. It adds SWftp to the applications menu and puts `swftp` and `swftp-cli` on the path. To remove it: `sudo apt remove swftp`. To build the package yourself, run `bash packaging/linux/build-deb.sh` after installing the build dependencies below.
-
-**Fedora / RHEL / openSUSE:** download `SWftp-<version>-x64.rpm` from the [releases page](https://github.com/swtechsolutions/SWftp/releases) and install it, which also installs what it needs:
-
-```bash
-sudo dnf install ./SWftp-*-x64.rpm                               # Fedora, RHEL, Rocky, AlmaLinux
-sudo zypper install --allow-unsigned-rpm ./SWftp-*-x64.rpm       # openSUSE Tumbleweed
-```
-
-It works on Fedora, RHEL 9 and later (and Rocky, AlmaLinux), and openSUSE Tumbleweed. To remove it: `sudo dnf remove swftp` or `sudo zypper remove swftp`. To build it yourself: `bash packaging/linux/build-rpm.sh`.
+To install the `.deb` or `.rpm` packages from the releases page, see [Installing](https://swftp.swtechsolutions.ca/install/) in the user guide. To build them yourself, run `bash packaging/linux/build-deb.sh` or `bash packaging/linux/build-rpm.sh` after installing the build dependencies below.
 
 **Building from source:**
 
@@ -170,27 +78,16 @@ Platform specifics are already handled in code: config lives in `~/.config/swftp
 
 ## Configuration
 
-| File | Contents |
-|---|---|
-| `sites.json` | Site Manager entries and folders (no passwords) |
-| `settings.json` | Preferences, recent connections |
-| `trust.json` | Trusted SSH host keys and TLS certificate fingerprints |
-| `queue.json` | Pending and failed transfers from the last session (no passwords) |
-| `graphics.log` | The graphics adapters found at the last start and the one chosen |
-| `crash.log` | Details of crashes and unexpected errors (`crash.old.log` holds older entries) |
+Settings, sites and trusted keys are in `%APPDATA%\Southwest Tech Solutions\SWftp\config` on Windows and `~/.config/swftp` on Linux (override with `SWFTP_CONFIG_DIR`). Passwords are in the OS keyring. See [Files and folders](https://swftp.swtechsolutions.ca/configuration/) and, for virtual machines and graphics problems, [Troubleshooting](https://swftp.swtechsolutions.ca/troubleshooting/) in the user guide.
 
-Location: `%APPDATA%\Southwest Tech Solutions\SWftp\config` on Windows, `~/.config/swftp` on Linux. Override it with `SWFTP_CONFIG_DIR`. Settings and saved passwords from the earlier *SkyFTP* name are carried over automatically on first start. *Help → Open configuration folder* opens it.
+## User guide
 
-The update check reads the public releases list on GitHub (`github.com/swtechsolutions/SWftp`) (no account, nothing sent but the request, through the proxy set in Settings). It stays silent when the server can't be reached.
+The user guide's pages are Markdown files in `guide/`, built with [Material for MkDocs](https://squidfunk.github.io/mkdocs-material/) (`mkdocs.yml`). The *User guide* workflow publishes it to [swftp.swtechsolutions.ca](https://swftp.swtechsolutions.ca) whenever a change to it reaches `main`. To preview it while editing:
 
-### Graphics in virtual machines
-
-In a virtual machine with no Direct3D 12 GPU, SWftp could only draw the window with Windows' software renderer (*Microsoft Basic Render Driver*), so the interface felt sluggish. VirtualBox is one example. VirtualBox's OpenGL driver (Mesa SVGA3D) is a hardware path, but the default OpenGL renderer draws only a black window with it. Since 0.1.12, *Automatic* detects this and uses egui's own OpenGL renderer (*OpenGL (glow)*), which works with that driver ([#1](https://git.swtechsolutions.xyz/swtech/SWftp-old/issues/1)).
-
-- **VirtualBox settings:** use the *VBoxSVGA* graphics controller (VirtualBox rejects VMSVGA for Windows guests), enable 3D acceleration, give it 128–256 MB of video memory, and install the Guest Additions. Without 3D acceleration there is no hardware path and SWftp uses the software renderer.
-- **Which renderer is in use:** the second line of the message log, the About box and `graphics.log` all show it. The log also records why that renderer was picked, and the message log warns when every frame is drawn on the CPU.
-- **Black or broken window:** close SWftp, set `"renderer"` to `"Software"` in `settings.json`, and start it again. Software rendering always draws correctly. If OpenGL (glow) can't start at all, SWftp falls back to the other renderers by itself and notes it in `graphics.log`. An unknown `"renderer"` value counts as `"Auto"`. The `WGPU_BACKEND` environment variable (`dx12`, `vulkan` or `gl`) also limits which APIs the non-glow renderers try.
-- **Host slowdowns:** if Hyper-V, WSL2 or memory integrity is turned on in the host's Windows, VirtualBox runs in a slower mode and shows a green turtle icon in the VM's status bar. Everything in the VM is slower then, not just SWftp.
+```bash
+pip install -r guide/requirements.txt
+mkdocs serve          # then open http://127.0.0.1:8000
+```
 
 ## Testing
 

@@ -2,3 +2,6 @@
 /dist
 /installer/swftp.ico
 /.claude/settings.local.json
+
+# User guide build output (mkdocs build)
+/site/

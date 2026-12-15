@@ -42,7 +42,8 @@ For anything bigger than a small fix, open an issue first, so we can agree on th
    ```
    Tests and clippy must pass with no warnings, and `cargo fmt --check` must report nothing.
    GitHub runs the same checks on every pull request (formatting, plus tests and clippy on Windows and tests on Linux), and shows the result on the pull request.
-4. Open a pull request against `main`. Describe what changes for someone using SWftp, how you tested it, and anything you couldn't test (for example a server type you don't have).
+4. If you changed something a user sees (a feature, a setting, a menu item or a message), update its page in the [user guide](guide/). The pages are Markdown; `mkdocs serve` previews them (see [User guide](README.md#user-guide) in the README).
+5. Open a pull request against `main`. Describe what changes for someone using SWftp, how you tested it, and anything you couldn't test (for example a server type you don't have).
 
 ### Tests
 

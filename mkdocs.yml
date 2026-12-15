@@ -1,0 +1,72 @@
+# The SWftp user guide, published at https://swftp.swtechsolutions.ca by the "User guide"
+# workflow. The pages are in guide/. Preview locally:
+#   pip install -r guide/requirements.txt
+#   mkdocs serve        (then open http://127.0.0.1:8000)
+site_name: SWftp user guide
+site_url: https://swftp.swtechsolutions.ca/
+site_description: How to install and use SWftp, a file-transfer client for FTP, FTPS, SFTP and Amazon S3.
+site_author: Southwest Tech Solutions
+copyright: Copyright © 2026 Southwest Tech Solutions. SWftp is free software under the GNU GPL v3 or later.
+repo_url: https://github.com/swtechsolutions/SWftp
+repo_name: swtechsolutions/SWftp
+edit_uri: edit/main/guide/
+docs_dir: guide
+
+theme:
+  name: material
+  logo: images/icon.png
+  # System fonts: nothing is loaded from Google Fonts, and text never waits for a download.
+  font: false
+  favicon: images/icon.png
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: teal
+      accent: deep orange
+      toggle:
+        icon: material/weather-night
+        name: Dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: teal
+      accent: deep orange
+      toggle:
+        icon: material/weather-sunny
+        name: Light mode
+  features:
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+    - toc.follow
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.keys
+
+nav:
+  - Home: index.md
+  - Getting started:
+      - Installing: install.md
+      - Your first connection: first-connection.md
+  - Using SWftp:
+      - Connecting to servers: connecting.md
+      - Browsing files: browsing.md
+      - Transfers and the queue: transfers.md
+      - Folder sync: sync.md
+      - Command line: command-line.md
+  - Reference:
+      - Settings: settings.md
+      - Files and folders: configuration.md
+      - Troubleshooting: troubleshooting.md
