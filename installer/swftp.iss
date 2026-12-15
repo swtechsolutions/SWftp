@@ -43,7 +43,7 @@ WizardStyle=modern
 Compression=lzma2/max
 SolidCompression=yes
 OutputDir=..\dist
-OutputBaseFilename=SWftp-{#AppVersion}-setup
+OutputBaseFilename=SWftp-{#AppVersion}-x64
 ; Close a running SWftp before replacing it, and restart it afterwards if it was open.
 CloseApplications=yes
 RestartApplications=yes
