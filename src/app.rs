@@ -2145,6 +2145,11 @@ impl SwApp {
                 }
             });
             ui.menu_button("Help", |ui| {
+                if ui.button(format!("{}  User guide    F1", ic::BOOK_OPEN)).clicked() {
+                    let _ = open::that_detached(crate::about::DOCS_URL);
+                    ui.close();
+                }
+                ui.separator();
                 if ui.button(format!("{}  About SWftp", ic::INFO)).clicked() {
                     self.dialog = Some(Dialog::About);
                     ui.close();
@@ -2863,6 +2868,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.",
                         ui.weak("SWftp is free software: you can redistribute it and/or modify it under the terms");
                         ui.weak("of that license. It comes with ABSOLUTELY NO WARRANTY.");
                         ui.hyperlink_to(format!("{}  Source code: {}", ic::CODE, crate::about::SOURCE_LABEL), crate::about::SOURCE_URL);
+                        ui.hyperlink_to(format!("{}  User guide: swftp.swtechsolutions.ca", ic::BOOK_OPEN), crate::about::DOCS_URL);
                         ui.hyperlink_to(format!("{}  Report a problem or suggest a feature on GitHub", ic::INFO), crate::about::ISSUES_URL);
                         ui.add_space(4.0);
                         ui.weak("Built with Rust, egui, suppaftp, russh and rust-s3.");
@@ -3365,14 +3371,18 @@ In a URL, write '@' in a password as %40 and '/' as %2F.",
         if self.dialog.is_some() || self.prompt.is_some() {
             return;
         }
-        let (ctrl_s, ctrl_t, ctrl_w, f5) = ctx.input_mut(|i| {
+        let (ctrl_s, ctrl_t, ctrl_w, f5, f1) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::S),
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::T),
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::W),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::F5),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::F1),
             )
         });
+        if f1 {
+            let _ = open::that_detached(crate::about::DOCS_URL);
+        }
         if ctrl_s {
             self.open_site_manager();
         }
