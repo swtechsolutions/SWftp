@@ -499,7 +499,7 @@ impl SwApp {
         let mut cache: HashMap<Uuid, Arc<ConnectParams>> = HashMap::new();
         let mut needs = HashSet::new();
         let sites = &self.sites;
-        self.queue.restore(saved, |s| {
+        let left_out = self.queue.restore(saved, |s| {
             cache
                 .entry(s.id)
                 .or_insert_with(|| {
@@ -530,6 +530,14 @@ impl SwApp {
             self.notify(msg, false);
         } else if failed > 0 {
             self.be.log(LogLevel::Status, "SWftp", format!("Restored {failed} failed transfer(s) from the last session"));
+        }
+        if left_out > 0 {
+            let msg = format!("{left_out} transfer(s) from the last session couldn't be restored: the saved queue was missing their server's details");
+            self.be.log(LogLevel::Error, "SWftp", msg.clone());
+            self.bottom = BottomTab::Queue;
+            // Shown together with the "press Resume" notice, which this would otherwise replace.
+            let msg = if queued > 0 { format!("Restored {queued} queued transfer(s) — press Resume to start them. {msg}") } else { msg };
+            self.notify(msg, true);
         }
     }
 
