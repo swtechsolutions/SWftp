@@ -6,6 +6,8 @@ A modern, fast file-transfer client written in Rust: **FTP, FTPS (explicit & imp
 
 Built for Windows first; everything is pure Rust (rustls + ring, russh, egui), so there is **no OpenSSL, libssh2 or other C library to ship**, and the same code builds for Linux (and should build for macOS, though that is untested).
 
+**Home page:** [www.swtechsolutions.ca/swftp](https://www.swtechsolutions.ca/swftp/)
+
 **Download:** the Windows installer and the Linux packages (`.deb` and `.rpm`) are on the [GitHub releases page](https://github.com/swtechsolutions/SWftp/releases).
 
 **User guide:** [swftp.swtechsolutions.ca](https://swftp.swtechsolutions.ca) explains every feature and setting. In the program, *Help → User guide* (F1) opens it.
