@@ -78,6 +78,14 @@ fn perms_of(m: &std::fs::Metadata) -> Option<String> {
     (m.is_file() && m.permissions().readonly()).then(|| "read-only".into())
 }
 
+/// Whether a file's details from the folder listing may be out of date. Windows updates a
+/// folder's copy of a file's size late while the file is open for writing (a copy or download
+/// shows 0 B), so a file that's empty or changed in the last few minutes is looked at directly.
+/// Checking every file would make big folders slow, which is why the listing's copy is used.
+fn maybe_growing(m: &std::fs::Metadata) -> bool {
+    m.is_file() && (m.len() == 0 || m.modified().ok().and_then(|t| t.elapsed().ok()).is_none_or(|age| age < std::time::Duration::from_secs(600)))
+}
+
 pub fn list(path: &str, show_hidden: bool) -> Result<Vec<Entry>> {
     #[cfg(windows)]
     if path == DRIVES {
@@ -95,7 +103,7 @@ pub fn list(path: &str, show_hidden: bool) -> Result<Vec<Entry>> {
             continue;
         }
         let is_link = lmeta.file_type().is_symlink();
-        let meta = if is_link { std::fs::metadata(item.path()).unwrap_or(lmeta) } else { lmeta };
+        let meta = if is_link || maybe_growing(&lmeta) { std::fs::metadata(item.path()).unwrap_or(lmeta) } else { lmeta };
         let kind = if is_link {
             EntryKind::Link { to_dir: meta.is_dir() }
         } else if meta.is_dir() {
@@ -460,6 +468,23 @@ mod name_tests {
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), 7);
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(woke.load(std::sync::atomic::Ordering::SeqCst), "the window is woken when the result arrives");
+    }
+
+    #[test]
+    fn a_file_still_being_written_shows_its_current_size() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("swftp-growing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut f = std::fs::File::create(dir.join("growing.bin")).unwrap();
+        f.write_all(&vec![7u8; 300_000]).unwrap();
+        f.flush().unwrap();
+        // Still open, as during a copy or download.
+        let listed = list(dir.to_str().unwrap(), true).unwrap();
+        let size = listed.iter().find(|e| e.name == "growing.bin").map(|e| e.size);
+        drop(f);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(size, Some(300_000));
     }
 
     #[test]
