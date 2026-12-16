@@ -66,4 +66,6 @@ The **Search remote files** button (magnifier) searches the server's current fol
 | <kbd>Ctrl</kbd>+<kbd>S</kbd> | Site Manager |
 | <kbd>Ctrl</kbd>+<kbd>T</kbd> / <kbd>Ctrl</kbd>+<kbd>W</kbd> | New tab / close tab |
 
+The keys that act on files (<kbd>Backspace</kbd>, <kbd>Delete</kbd>, <kbd>F2</kbd> and <kbd>Ctrl</kbd>+<kbd>A</kbd>) work in the pane you last clicked. When you open the Site Manager, Settings, Sync or Search window, or click in one, they stay in that window; click a pane to use them there again.
+
 Every text box has a right-click menu with Cut, Copy, Paste, Delete and Select all. Password boxes leave out Cut and Copy.

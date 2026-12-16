@@ -313,11 +313,13 @@ impl Site {
         crate::exclude::Exclusions::new(self.exclusions.as_deref().unwrap_or(global))
     }
 
-    /// Where a two-way sync record's files live: the host (FTP and SFTP), or the endpoint and
-    /// bucket (S3), ignoring case, scheme and a trailing `/`. A record made with another
-    /// server isn't trusted, so pointing a site elsewhere never turns "missing on the new
-    /// server" into "deleted on the server". User, port, protocol, keys and region are left
-    /// out: changing those still reaches the same files.
+    /// Where a two-way sync record's files live: the host (FTP and SFTP), or the endpoint with
+    /// its port and the bucket (S3), ignoring case, scheme and a trailing `/`. A record made
+    /// with another server isn't trusted, so pointing a site elsewhere never turns "missing on
+    /// the new server" into "deleted on the server". User, protocol, keys and region are left
+    /// out, and so is the port for FTP and SFTP: changing those still reaches the same files.
+    /// An S3 port given in the Port box counts (two S3 servers on one machine differ only by
+    /// port); the default 443 adds nothing, so records made before this still match.
     pub fn endpoint(&self) -> String {
         let norm = |s: &str| {
             let s = s.trim().to_lowercase();
@@ -326,11 +328,23 @@ impl Site {
         };
         match self.protocol {
             Protocol::Ftp | Protocol::Sftp => norm(&self.host),
-            Protocol::S3 => {
-                let endpoint = if self.s3_endpoint.trim().is_empty() { &self.host } else { &self.s3_endpoint };
-                format!("s3://{}/{}", norm(endpoint), self.s3_bucket.trim())
-            }
+            Protocol::S3 => format!("s3://{}/{}", norm(&self.s3_url()), self.s3_bucket.trim()),
         }
+    }
+
+    /// The S3 endpoint URL connections use: the endpoint (or host), with `https://` when no
+    /// scheme is given and the Port box's port when the address has none (443 adds nothing).
+    /// Empty for Amazon's own endpoint.
+    pub fn s3_url(&self) -> String {
+        let endpoint = if self.s3_endpoint.trim().is_empty() { self.host.trim() } else { self.s3_endpoint.trim() };
+        if endpoint.is_empty() {
+            return String::new();
+        }
+        let url = if endpoint.starts_with("http://") || endpoint.starts_with("https://") { endpoint.to_string() } else { format!("https://{endpoint}") };
+        let authority = url.trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or("");
+        // "host:port" or "[v6]:port" (a bare "[v6]" has colons but no port)
+        let has_port = authority.rsplit_once(':').is_some_and(|(h, p)| p.parse::<u16>().is_ok() && (!h.contains(':') || h.ends_with(']')));
+        if self.port != 0 && self.port != 443 && !has_port { format!("{url}:{}", self.port) } else { url }
     }
 
     pub fn effective_port(&self) -> u16 {
@@ -1283,6 +1297,23 @@ mod file_tests {
         assert_eq!(s3.endpoint(), rotated.endpoint());
         assert_ne!(s3.endpoint(), Site { s3_bucket: "backup".into(), ..s3.clone() }.endpoint());
         assert_ne!(s3.endpoint(), ftp.endpoint());
+    }
+
+    #[test]
+    fn s3_endpoint_includes_the_port_the_connection_uses() {
+        let s3 = |ep: &str, port: u16| Site { protocol: Protocol::S3, s3_endpoint: ep.into(), port, s3_bucket: "web".into(), ..Site::default() };
+        // Two servers on one machine, told apart only by the Port box.
+        assert_ne!(s3("minio.local", 9000).endpoint(), s3("minio.local", 9001).endpoint());
+        // A port written in the address wins over the Port box, as when connecting.
+        assert_eq!(s3("http://minio.local:9000", 9001).s3_url(), "http://minio.local:9000");
+        assert_eq!(s3("http://minio.local:9000", 9001).endpoint(), s3("minio.local:9000", 0).endpoint());
+        assert_eq!(s3("minio.local", 9000).s3_url(), "https://minio.local:9000");
+        assert_eq!(s3("[::1]", 9000).s3_url(), "https://[::1]:9000");
+        assert_eq!(s3("", 0).s3_url(), "", "AWS's own endpoint");
+        // Unchanged for ordinary sites, so records already saved still match.
+        assert_eq!(s3("https://S3.example.com/", 0).endpoint(), "s3://s3.example.com/web");
+        assert_eq!(s3("s3.example.com", 443).endpoint(), "s3://s3.example.com/web");
+        assert_eq!(s3("http://minio.local:9000", 0).endpoint(), "s3://minio.local:9000/web");
     }
 
     #[test]

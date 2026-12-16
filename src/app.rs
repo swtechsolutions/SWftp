@@ -77,7 +77,38 @@ pub struct Tab {
     refresh_remote_at: Option<Instant>,
     refresh_local_at: Option<Instant>,
     home: String,
+    /// The local folder listing still on its way, if it took too long to wait for.
+    local_pending: Option<PendingLocal>,
+    /// Folder-tree listings of local folders still on their way.
+    local_tree_pending: Vec<(String, std::sync::mpsc::Receiver<anyhow::Result<Vec<Entry>>>)>,
 }
+
+/// A local folder listing that took too long to wait for; `finish_local_lists` shows it when it
+/// arrives. A newer listing for the same pane replaces it.
+struct PendingLocal {
+    path: String,
+    rx: std::sync::mpsc::Receiver<anyhow::Result<Vec<Entry>>>,
+    push: bool,
+    sync: bool,
+    /// The name to select once it's shown.
+    select: Option<String>,
+    on_fail: OnFail,
+}
+
+/// What to do when a local folder can't be listed.
+#[derive(Clone, PartialEq, Debug)]
+enum OnFail {
+    /// Show the error in the pane.
+    ShowError,
+    /// Keep showing the folder that was there (a site's local folder that isn't available).
+    KeepCurrent,
+    /// Open this folder instead (the home folder, when the last one isn't there any more).
+    Open(String),
+}
+
+/// How long to wait for a local listing before showing the pane as loading and carrying on.
+/// Long enough that ordinary folders appear at once, short enough not to feel like a freeze.
+const LOCAL_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
 
 impl Tab {
     fn title(&self) -> String {
@@ -271,6 +302,13 @@ pub struct SwApp {
     dialog: Option<Dialog>,
     prompt: Option<PromptUi>,
     search: Option<SearchState>,
+    /// The last click was on one of the windows (Site Manager, Settings, Sync, Search), so keys
+    /// like Delete are meant for it, not for the file panes behind it.
+    keys_in_window: bool,
+    /// Which of those windows were open last frame, to notice one opening.
+    windows_open: [bool; 4],
+    /// Where this frame's mouse press landed (see `clicked_window`).
+    frame_click: Option<bool>,
     edits: Vec<EditedFile>,
     last_edit_check: Instant,
     bottom: BottomTab,
@@ -331,11 +369,10 @@ impl SwApp {
         if sites.adopt_global_exclusions(&settings.exclusions) {
             let _ = sites.save();
         }
-        let local_start = if !settings.last_local_dir.is_empty() && Path::new(&settings.last_local_dir).is_dir() {
-            settings.last_local_dir.clone()
-        } else {
-            local::home_dir()
-        };
+        // Not checked here: the last folder may be on a network drive that takes many seconds
+        // to answer, and the window would wait for it. It's opened like any listing, falling
+        // back to the home folder if it's gone.
+        let local_start = if settings.last_local_dir.is_empty() { local::home_dir() } else { settings.last_local_dir.clone() };
         let temp_root = std::env::temp_dir().join("swftp-edit");
         let adapter = cc.wgpu_render_state.as_ref().map(|r| r.adapter.get_info());
         let mut app = Self {
@@ -355,6 +392,9 @@ impl SwApp {
             quick: Quick { protocol: Protocol::Ftp, host: String::new(), user: String::new(), pass: String::new(), port: String::new() },
             site_manager: None,
             settings_draft: None,
+            keys_in_window: false,
+            windows_open: [false; 4],
+            frame_click: None,
             dialog: None,
             prompt: None,
             search: None,
@@ -403,7 +443,7 @@ impl SwApp {
             }
         }
         app.apply_limits();
-        app.new_tab(local_start);
+        app.new_tab_or(local_start, OnFail::Open(local::home_dir()));
         app.be.log(LogLevel::Status, "SWftp", format!("SWftp {} ready", env!("CARGO_PKG_VERSION")));
         app.be.log(LogLevel::Status, "SWftp", format!("Graphics: {}", app.graphics));
         let software = match &adapter {
@@ -469,7 +509,7 @@ impl SwApp {
         let mut cache: HashMap<Uuid, Arc<ConnectParams>> = HashMap::new();
         let mut needs = HashSet::new();
         let sites = &self.sites;
-        self.queue.restore(saved, |s| {
+        let left_out = self.queue.restore(saved, |s| {
             cache
                 .entry(s.id)
                 .or_insert_with(|| {
@@ -500,6 +540,14 @@ impl SwApp {
             self.notify(msg, false);
         } else if failed > 0 {
             self.be.log(LogLevel::Status, "SWftp", format!("Restored {failed} failed transfer(s) from the last session"));
+        }
+        if left_out > 0 {
+            let msg = format!("{left_out} transfer(s) from the last session couldn't be restored: the saved queue was missing their server's details");
+            self.be.log(LogLevel::Error, "SWftp", msg.clone());
+            self.bottom = BottomTab::Queue;
+            // Shown together with the "press Resume" notice, which this would otherwise replace.
+            let msg = if queued > 0 { format!("Restored {queued} queued transfer(s) — press Resume to start them. {msg}") } else { msg };
+            self.notify(msg, true);
         }
     }
 
@@ -638,9 +686,13 @@ impl SwApp {
     }
 
     fn new_tab(&mut self, local_dir: String) -> usize {
+        self.new_tab_or(local_dir, OnFail::ShowError)
+    }
+
+    fn new_tab_or(&mut self, local_dir: String, on_fail: OnFail) -> usize {
         let id = self.next_tab;
         self.next_tab += 1;
-        let mut tab = Tab {
+        let tab = Tab {
             id,
             site: None,
             session: None,
@@ -658,11 +710,14 @@ impl SwApp {
             refresh_remote_at: None,
             refresh_local_at: None,
             home: String::new(),
+            local_pending: None,
+            local_tree_pending: Vec::new(),
         };
-        Self::load_local(&mut tab.local, &local_dir);
         self.tabs.push(tab);
-        self.active = self.tabs.len() - 1;
-        self.active
+        let idx = self.tabs.len() - 1;
+        self.list_local_or(idx, local_dir, false, false, on_fail);
+        self.active = idx;
+        idx
     }
 
     /// Whether an error notice is still fresh enough that progress or summaries shouldn't replace it.
@@ -721,9 +776,10 @@ impl SwApp {
         tab.remote.error = None;
         tab.sync_browse = false;
         tab.sync_base = None;
-        if !site.local_dir.trim().is_empty() && Path::new(site.local_dir.trim()).is_dir() {
+        // Not checked first: a folder on a network drive can take many seconds to answer.
+        if !site.local_dir.trim().is_empty() {
             let d = site.local_dir.trim().to_string();
-            Self::navigate_local_pane(tab, d, true);
+            self.list_local_or(idx, d, true, false, OnFail::KeepCurrent);
         }
         self.active = idx;
     }
@@ -805,38 +861,63 @@ impl SwApp {
 
     // ------------------------------------------------------------ navigation
 
-    fn load_local(pane: &mut Pane, path: &str) -> bool {
-        match local::list(path, pane.show_hidden) {
-            Ok(entries) => {
-                pane.set_entries(path.to_string(), entries, true);
-                true
+    /// Lists local folder `path` into tab `idx`'s pane. Almost every listing is quick and shows
+    /// straight away; a slow one (a network drive, a huge folder) finishes in the background
+    /// while the window stays usable. `push` puts the folder being left on the Back list; `sync`
+    /// follows along in the remote pane when synchronized browsing is on.
+    fn list_local(&mut self, idx: usize, path: String, push: bool, sync: bool) {
+        self.list_local_or(idx, path, push, sync, OnFail::ShowError);
+    }
+
+    fn list_local_or(&mut self, idx: usize, path: String, push: bool, sync: bool, on_fail: OnFail) {
+        let path = if path.is_empty() && !cfg!(windows) { "/".to_string() } else { path };
+        let hidden = self.tabs[idx].local.show_hidden;
+        let (ctx, p) = (self.be.ctx.clone(), path.clone());
+        match local::run_bounded(move || local::list(&p, hidden), LOCAL_WAIT, move || ctx.request_repaint()) {
+            Ok(r) => {
+                self.tabs[idx].local_pending = None;
+                self.apply_local(idx, path, r, push, sync, None, on_fail);
             }
-            Err(e) => {
-                pane.error = Some(format!("{e:#}"));
-                pane.path_edit = pane.path.clone();
-                false
+            Err(rx) => {
+                let tab = &mut self.tabs[idx];
+                tab.local.loading = true;
+                tab.local.error = None;
+                tab.local_pending = Some(PendingLocal { path, rx, push, sync, select: None, on_fail });
             }
         }
     }
 
-    fn navigate_local_pane(tab: &mut Tab, path: String, push: bool) -> bool {
-        let path = if path.is_empty() && !cfg!(windows) { "/".to_string() } else { path };
+    /// Shows a finished local listing (see `list_local`), then selects `select` in it.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_local(&mut self, idx: usize, path: String, listing: anyhow::Result<Vec<Entry>>, push: bool, sync: bool, select: Option<String>, on_fail: OnFail) {
+        let tab = &mut self.tabs[idx];
         let old = tab.local.path.clone();
-        let ok = Self::load_local(&mut tab.local, &path);
-        if ok && push && old != path {
+        let entries = match listing {
+            Ok(e) => e,
+            Err(e) => {
+                tab.local.loading = false;
+                tab.local.path_edit = old;
+                tab.local.tree.failed(&path);
+                match on_fail {
+                    OnFail::ShowError => tab.local.error = Some(format!("{e:#}")),
+                    OnFail::KeepCurrent => {}
+                    OnFail::Open(other) => self.list_local(idx, other, false, false),
+                }
+                return;
+            }
+        };
+        tab.local.set_entries(path.clone(), entries, true);
+        if push && old != path {
             tab.local.back.push(old);
             tab.local.fwd.clear();
         }
-        ok
-    }
-
-    fn navigate_local(&mut self, idx: usize, path: String, push: bool, sync: bool) {
-        let tab = &mut self.tabs[idx];
-        if Self::navigate_local_pane(tab, path.clone(), push)
-            && sync
+        if let Some(name) = select {
+            tab.local.select_only(&name);
+        }
+        if sync
             && tab.sync_browse
             && let Some((lb, rb)) = tab.sync_base.clone()
-            && let Ok(rel) = Path::new(&tab.local.path).strip_prefix(&lb)
+            && let Ok(rel) = Path::new(&path).strip_prefix(&lb)
         {
             let mut r = rb.clone();
             for c in rel.components() {
@@ -844,6 +925,62 @@ impl SwApp {
             }
             self.navigate_remote(idx, r, push, false);
         }
+    }
+
+    /// Selects `name` in the local pane, or once the listing on its way arrives.
+    fn select_local(&mut self, idx: usize, name: &str) {
+        match &mut self.tabs[idx].local_pending {
+            Some(p) => p.select = Some(name.to_string()),
+            None => self.tabs[idx].local.select_only(name),
+        }
+    }
+
+    /// Lists a local folder for the folder tree, like `list_local` does for the pane.
+    fn list_local_tree(&mut self, idx: usize, path: String) {
+        let hidden = self.tabs[idx].local.show_hidden;
+        let (ctx, p) = (self.be.ctx.clone(), path.clone());
+        match local::run_bounded(move || local::list(&p, hidden), LOCAL_WAIT, move || ctx.request_repaint()) {
+            Ok(r) => Self::apply_local_tree(&mut self.tabs[idx].local, &path, r),
+            Err(rx) => self.tabs[idx].local_tree_pending.push((path, rx)),
+        }
+    }
+
+    fn apply_local_tree(pane: &mut Pane, path: &str, listing: anyhow::Result<Vec<Entry>>) {
+        match listing {
+            Ok(entries) => {
+                let hidden = pane.show_hidden;
+                pane.tree.loaded(path, &entries, hidden);
+            }
+            Err(_) => pane.tree.failed(path),
+        }
+    }
+
+    /// Shows local listings (pane and folder tree) that finished in the background.
+    fn finish_local_lists(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        for idx in 0..self.tabs.len() {
+            let done = match self.tabs[idx].local_pending.as_ref().map(|p| p.rx.try_recv()) {
+                Some(Ok(r)) => Some(r),
+                Some(Err(TryRecvError::Disconnected)) => Some(Err(anyhow::anyhow!("Listing the folder stopped unexpectedly"))),
+                Some(Err(TryRecvError::Empty)) | None => None,
+            };
+            if let Some(r) = done
+                && let Some(p) = self.tabs[idx].local_pending.take()
+            {
+                self.apply_local(idx, p.path, r, p.push, p.sync, p.select, p.on_fail);
+            }
+            for (path, rx) in std::mem::take(&mut self.tabs[idx].local_tree_pending) {
+                match rx.try_recv() {
+                    Ok(r) => Self::apply_local_tree(&mut self.tabs[idx].local, &path, r),
+                    Err(TryRecvError::Empty) => self.tabs[idx].local_tree_pending.push((path, rx)),
+                    Err(TryRecvError::Disconnected) => self.tabs[idx].local.tree.failed(&path),
+                }
+            }
+        }
+    }
+
+    fn navigate_local(&mut self, idx: usize, path: String, push: bool, sync: bool) {
+        self.list_local(idx, path, push, sync);
     }
 
     fn navigate_remote(&mut self, idx: usize, path: String, push: bool, sync: bool) {
@@ -871,7 +1008,7 @@ impl SwApp {
                 for part in rel.split('/').filter(|p| !p.is_empty()) {
                     l.push(part);
                 }
-                Self::navigate_local_pane(tab, l.to_string_lossy().to_string(), push);
+                self.list_local(idx, l.to_string_lossy().to_string(), push, false);
             }
         }
     }
@@ -889,9 +1026,13 @@ impl SwApp {
     }
 
     fn refresh_local(&mut self, idx: usize) {
-        let tab = &mut self.tabs[idx];
-        let p = tab.local.path.clone();
-        Self::load_local(&mut tab.local, &p);
+        // A listing still on its way shows the folder as it is now anyway. Starting over would
+        // keep a slow folder that's being downloaded into from ever appearing.
+        if self.tabs[idx].local_pending.is_some() {
+            return;
+        }
+        let p = self.tabs[idx].local.path.clone();
+        self.list_local(idx, p, false, false);
     }
 
     // ------------------------------------------------------------ transfers
@@ -1586,7 +1727,7 @@ impl SwApp {
                     let child = Path::new(&cur).file_name().map(|n| n.to_string_lossy().to_string());
                     self.navigate_local(idx, p, true, true);
                     if let Some(c) = child {
-                        self.tabs[idx].local.select_only(&c);
+                        self.select_local(idx, &c);
                     }
                 }
             }
@@ -1669,7 +1810,7 @@ impl SwApp {
             }
             PaneAction::OsDropped(paths, dir) => self.copy_dropped(idx, paths, dir.unwrap_or(cur)),
             PaneAction::AddBookmark => self.add_bookmark(idx),
-            PaneAction::TreeLoad(_) => {}
+            PaneAction::TreeLoad(path) => self.list_local_tree(idx, path),
             PaneAction::DroppedInto(dir, p) => {
                 if p.tab != tab_id {
                     return;
@@ -3037,7 +3178,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.",
                     self.notify(format!("Could not create directory: {e}"), true);
                 }
                 self.refresh_local(idx);
-                self.tabs[idx].local.select_only(&value);
+                self.select_local(idx, &value);
             }
             InputKind::NewFileLocal => {
                 let p = Path::new(&lcur).join(&value);
@@ -3047,7 +3188,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.",
                     self.notify(format!("Could not create file: {e}"), true);
                 }
                 self.refresh_local(idx);
-                self.tabs[idx].local.select_only(&value);
+                self.select_local(idx, &value);
             }
             InputKind::RenameLocal(old) => {
                 if old != value {
@@ -3069,7 +3210,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.",
                         self.notify(format!("Rename failed: {e}"), true);
                     }
                     self.refresh_local(idx);
-                    self.tabs[idx].local.select_only(&value);
+                    self.select_local(idx, &value);
                 }
             }
             InputKind::MkdirRemote => {
@@ -3368,6 +3509,9 @@ In a URL, write '@' in a password as %40 and '/' as %2F.",
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        let open = [self.site_manager.is_some(), self.settings_draft.is_some(), self.search.is_some(), self.sync.is_some()];
+        self.keys_in_window = keys_stay_in_window(self.keys_in_window, self.windows_open, open, self.frame_click);
+        self.windows_open = open;
         if self.dialog.is_some() || self.prompt.is_some() {
             return;
         }
@@ -3401,7 +3545,9 @@ In a URL, write '@' in a password as %40 and '/' as %2F.",
                 Side::Remote => self.refresh_remote(idx),
             }
         }
-        if ctx.egui_wants_keyboard_input() {
+        // Keys that act on the files in a pane: not while typing, and not while working in a
+        // window (Delete in the Site Manager must never reach the files behind it).
+        if ctx.egui_wants_keyboard_input() || self.keys_in_window {
             return;
         }
         let (del, f2, back, sel_all) = ctx.input_mut(|i| {
@@ -3507,6 +3653,7 @@ impl eframe::App for SwApp {
         self.process_completed();
         self.finish_local_copies();
         self.finish_upload_scans();
+        self.finish_local_lists();
         self.poll_sync_scan();
         if os_drop::hovering(ctx) {
             // No mouse moves reach the window during the drag; keep the drop hint following it.
@@ -3540,6 +3687,8 @@ impl eframe::App for SwApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Before drawing anything (see `clicked_window`); used by `shortcuts`.
+        self.frame_click = clicked_window(&ctx);
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::top("toolbar")
             .frame(egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(egui::Margin::symmetric(8, 6)))
@@ -3691,8 +3840,95 @@ fn lock_notice(taken: std::io::Result<Option<sync_run::PairLock>>) -> Result<syn
     }
 }
 
+/// Whether the keys that act on files (Delete, F2, ...) stay away from the panes: while one of
+/// the windows (Site Manager, Settings, Search, Sync; open `before` and `now`) has just been
+/// opened or was the last thing clicked. `clicked` is where this frame's click landed.
+fn keys_stay_in_window(current: bool, before: [bool; 4], now: [bool; 4], clicked: Option<bool>) -> bool {
+    if !now.contains(&true) {
+        return false;
+    }
+    // A window that just opened gets the keys, even when the click that opened it (the Sites
+    // button) was outside it.
+    if now.iter().zip(before).any(|(&n, b)| n && !b) {
+        return true;
+    }
+    clicked.unwrap_or(current)
+}
+
+/// Whether a mouse press this frame landed on a window (Site Manager, Settings, ...) rather
+/// than on the main area; `None` when nothing was pressed. Call it before anything is drawn:
+/// egui only puts its layers back in order at the end of a frame.
+fn clicked_window(ctx: &egui::Context) -> Option<bool> {
+    let pos = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None })?;
+    Some(ctx.layer_id_at(pos).is_some_and(|l| l.order == egui::Order::Middle))
+}
+
 #[cfg(test)]
 mod tests {
+    /// Runs three frames with a window at about (150, 150) - (450, 210) and presses the mouse
+    /// at `click` (if any) in the last; returns what `clicked_window` said then. (A window is
+    /// laid out unseen in its first frame.)
+    fn click_with_window(click: Option<egui::Pos2>) -> Option<bool> {
+        let ctx = egui::Context::default();
+        let mut seen = None;
+        for i in 0..3 {
+            let mut events = Vec::new();
+            if i == 2
+                && let Some(pos) = click
+            {
+                events.push(egui::Event::PointerMoved(pos));
+                events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 500.0))),
+                time: Some(i as f64 * 0.05),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                // Asked first, as the app does: the windows' order is settled until drawing starts.
+                seen = clicked_window(ui.ctx());
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.label("file pane");
+                });
+                egui::Window::new("Site Manager").fixed_pos(egui::pos2(150.0, 150.0)).fixed_size(egui::vec2(300.0, 200.0)).show(ui.ctx(), |ui| {
+                    ui.label("a site");
+                });
+            });
+            output.textures_delta.clear();
+        }
+        seen
+    }
+
+    #[test]
+    fn file_keys_stay_with_a_window_just_opened_or_clicked() {
+        let none = [false; 4];
+        let site_manager = [true, false, false, false];
+        let both = [true, true, false, false];
+        // Opening a window gives it the keys, even before it's clicked.
+        assert!(keys_stay_in_window(false, none, site_manager, None));
+        // Opened by clicking the Sites button: that click is on the toolbar, but opening wins.
+        assert!(keys_stay_in_window(false, none, site_manager, Some(false)));
+        // Opening a second one does too.
+        assert!(keys_stay_in_window(false, site_manager, both, None));
+        // A click on a pane gives them back, and they stay there.
+        assert!(!keys_stay_in_window(true, site_manager, site_manager, Some(false)));
+        assert!(!keys_stay_in_window(false, site_manager, site_manager, None));
+        // A click in the window takes them again.
+        assert!(keys_stay_in_window(false, site_manager, site_manager, Some(true)));
+        // Closing the last window gives them back.
+        assert!(!keys_stay_in_window(true, site_manager, none, None));
+        // Closing one of two keeps them with the other.
+        assert!(keys_stay_in_window(true, both, site_manager, None));
+    }
+
+    #[test]
+    fn a_click_says_whether_it_landed_on_a_window() {
+        assert_eq!(click_with_window(Some(egui::pos2(300.0, 190.0))), Some(true), "inside the window");
+        assert_eq!(click_with_window(Some(egui::pos2(50.0, 450.0))), Some(false), "on the main area");
+        assert_eq!(click_with_window(None), None, "no click this frame");
+    }
+
     use super::*;
 
     #[test]

@@ -542,10 +542,13 @@ impl TransferQueue {
 
     /// Re-add transfers saved by a previous session. `params` supplies the connection
     /// details (with the password resolved) for each saved site.
-    pub fn restore(&mut self, saved: SavedQueue, mut params: impl FnMut(&Site) -> Arc<ConnectParams>) {
+    /// Returns how many saved items were left out because the file is missing their site.
+    pub fn restore(&mut self, saved: SavedQueue, mut params: impl FnMut(&Site) -> Arc<ConnectParams>) -> usize {
+        let mut left_out = 0;
         for s in saved.items {
             let Some(site) = saved.sites.iter().find(|x| x.id == s.site) else {
                 log::warn!("A saved transfer of {} names a site the queue file doesn't have; left out", s.remote);
+                left_out += 1;
                 continue;
             };
             let site = params(site);
@@ -571,6 +574,7 @@ impl TransferQueue {
                 self.failed.push(t);
             }
         }
+        left_out
     }
 
     /// Supply connection details (e.g. a password typed in later) for every queued or
@@ -2024,6 +2028,21 @@ mod tests {
         let c = params("C");
         r.set_site_params(b.site.id, c.clone());
         assert!(r.active.iter().chain(&r.failed).all(|t| Arc::ptr_eq(&t.site, &c)));
+    }
+
+    #[test]
+    fn restore_counts_items_whose_site_details_are_missing() {
+        let a = params("A");
+        let mut q = TransferQueue::default();
+        item(&mut q, &a, "/one", After::Nothing);
+        item(&mut q, &a, "/two", After::Nothing);
+        let mut saved = q.snapshot();
+        saved.items[1].site = Uuid::new_v4(); // a damaged file: this item's site isn't in it
+        let mut r = TransferQueue::default();
+        let left_out = r.restore(saved, |_| a.clone());
+        assert_eq!(left_out, 1);
+        assert_eq!(r.queued(), 1);
+        assert_eq!(r.active[0].remote, "/one");
     }
 
     /// A failed or cancelled attempt that never wrote anything must not turn into a

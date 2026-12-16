@@ -140,27 +140,20 @@ impl DirTree {
     }
 
     /// Make sure a visible, expanded folder has (or is getting) its children.
-    fn ensure_loaded(&mut self, path: &str, current: &str, show_hidden: bool, actions: &mut Vec<PaneAction>) {
+    fn ensure_loaded(&mut self, path: &str, current: &str, actions: &mut Vec<PaneAction>) {
         if self.children.contains_key(path) || self.requested.contains(path) {
             return;
         }
-        match self.side {
-            Side::Local => {
-                let entries = local::list(path, show_hidden).unwrap_or_default();
-                self.loaded(path, &entries, show_hidden);
-            }
-            Side::Remote => {
-                self.requested.insert(path.to_string());
-                // the file pane is already listing its own folder; that listing feeds the tree
-                if path != current {
-                    actions.push(PaneAction::TreeLoad(path.to_string()));
-                }
-            }
+        // Listed by the app off the window's thread (a local folder can be on a slow drive too).
+        self.requested.insert(path.to_string());
+        // the file pane is already listing its own folder; that listing feeds the tree
+        if path != current {
+            actions.push(PaneAction::TreeLoad(path.to_string()));
         }
     }
 
     /// Draw the tree. `current` is the folder shown in the file list.
-    pub fn show(&mut self, ui: &mut egui::Ui, id_salt: (u64, bool), current: &str, tab_id: u64, show_hidden: bool) -> Vec<PaneAction> {
+    pub fn show(&mut self, ui: &mut egui::Ui, id_salt: (u64, bool), current: &str, tab_id: u64) -> Vec<PaneAction> {
         let mut actions = Vec::new();
         if current.is_empty() && self.side == Side::Remote {
             return actions;
@@ -189,7 +182,7 @@ impl DirTree {
         let mut stack = vec![(self.root(), 0usize)];
         while let Some((p, depth)) = stack.pop() {
             if self.expanded.contains(&p) {
-                self.ensure_loaded(&p, &current, show_hidden, &mut actions);
+                self.ensure_loaded(&p, &current, &mut actions);
                 let mut kids = self.children.get(&p).cloned().unwrap_or_default();
                 if let Some(c) = chain.get(&p)
                     && !kids.contains(c)
