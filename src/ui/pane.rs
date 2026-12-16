@@ -108,6 +108,9 @@ pub struct Pane {
     show_excluded: bool,
     /// Excluded items in the listing that would otherwise be shown (counted with the view).
     excluded: usize,
+    /// Files, folders and the files' total size, counted when the listing changes rather than
+    /// on every redraw.
+    totals: (usize, usize, u64),
 }
 
 impl Pane {
@@ -135,6 +138,7 @@ impl Pane {
             exclusions: Exclusions::default(),
             show_excluded: false,
             excluded: 0,
+            totals: (0, 0, 0),
         }
     }
 
@@ -162,6 +166,9 @@ impl Pane {
         self.path = path.clone();
         self.path_edit = path;
         self.entries = entries;
+        let files = self.entries.iter().filter(|e| !e.is_dir()).count();
+        let bytes = self.entries.iter().filter(|e| !e.is_dir()).map(|e| e.size).sum();
+        self.totals = (files, self.entries.len() - files, bytes);
         // `view` holds indices into the old entries; drop it so nothing reads it before rebuild.
         self.view.clear();
         self.loading = false;
@@ -178,6 +185,7 @@ impl Pane {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.totals = (0, 0, 0);
         self.view.clear();
         self.selected.clear();
         self.anchor = None;
@@ -258,18 +266,22 @@ impl Pane {
     }
 
     pub fn total_summary(&self) -> String {
-        let files = self.entries.iter().filter(|e| !e.is_dir()).count();
-        let dirs = self.entries.len() - files;
-        let bytes: u64 = self.entries.iter().filter(|e| !e.is_dir()).map(|e| e.size).sum();
-        let sel: Vec<&Entry> = self.entries.iter().filter(|e| self.selected.contains(&e.name)).collect();
-        if sel.is_empty() {
-            let hidden = if self.show_excluded { 0 } else { self.excluded_count() };
-            let excluded = if hidden > 0 { format!(" ({hidden} excluded)") } else { String::new() };
-            format!("{files} files and {dirs} directories. Total size: {}{excluded}", human_size(bytes))
-        } else {
-            let sb: u64 = sel.iter().filter(|e| !e.is_dir()).map(|e| e.size).sum();
-            format!("Selected {} items. Total size: {}", sel.len(), human_size(sb))
+        if !self.selected.is_empty() {
+            let (mut n, mut sb) = (0, 0u64);
+            for e in self.entries.iter().filter(|e| self.selected.contains(&e.name)) {
+                n += 1;
+                if !e.is_dir() {
+                    sb += e.size;
+                }
+            }
+            if n > 0 {
+                return format!("Selected {n} items. Total size: {}", human_size(sb));
+            }
         }
+        let (files, dirs, bytes) = self.totals;
+        let hidden = if self.show_excluded { 0 } else { self.excluded_count() };
+        let excluded = if hidden > 0 { format!(" ({hidden} excluded)") } else { String::new() };
+        format!("{files} files and {dirs} directories. Total size: {}{excluded}", human_size(bytes))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -852,6 +864,20 @@ mod tests {
     fn enter_opens_the_selected_row_only_without_a_dialog() {
         assert!(enter_with(false).iter().any(|a| matches!(a, PaneAction::Activate(_))));
         assert!(!enter_with(true).iter().any(|a| matches!(a, PaneAction::Activate(_))), "the dialog has the keyboard");
+    }
+
+    #[test]
+    fn summary_follows_each_new_listing() {
+        let mk = |name: &str, kind, size| Entry { name: name.into(), kind, size, modified: None, perms: None, owner: None };
+        let mut p = Pane::new(Side::Local, "C:/a".into(), true);
+        p.set_entries("C:/a".into(), vec![mk("x.bin", EntryKind::File, 2048), mk("d", EntryKind::Dir, 0)], false);
+        assert_eq!(p.total_summary(), "1 files and 1 directories. Total size: 2.0 KB");
+        p.set_entries("C:/b".into(), vec![mk("y", EntryKind::File, 10), mk("z", EntryKind::File, 20)], false);
+        assert_eq!(p.total_summary(), "2 files and 0 directories. Total size: 30 B");
+        p.selected.insert("z".into());
+        assert_eq!(p.total_summary(), "Selected 1 items. Total size: 20 B");
+        p.clear();
+        assert_eq!(p.total_summary(), "0 files and 0 directories. Total size: 0 B");
     }
 
     #[test]
