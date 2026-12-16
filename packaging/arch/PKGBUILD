@@ -1,0 +1,32 @@
+# Maintainer: Southwest Tech Solutions <195008553+swtechsolutions@users.noreply.github.com>
+#
+# Arch Linux package for SWftp. It repackages the programs from the release's .deb, which are
+# built on Ubuntu 22.04 and run on Arch's newer libraries. Named swftp-bin (the AUR convention
+# for ready-made programs) so the same recipe can go to the AUR, and a package installed from a
+# GitHub release upgrades cleanly to the AUR one.
+#
+# packaging/arch/build-arch.sh fills in pkgver and the checksum and builds it from a local .deb.
+pkgname=swftp-bin
+pkgver=0.5.4
+pkgrel=1
+pkgdesc="A modern FTP / FTPS / SFTP / S3 client"
+arch=('x86_64')
+url="https://www.swtechsolutions.ca/swftp/"
+license=('GPL-3.0-or-later')
+# The window system libraries are loaded at run time, so they're listed by hand.
+depends=('gcc-libs' 'glibc' 'dbus' 'hicolor-icon-theme'
+         'libxkbcommon' 'libxkbcommon-x11' 'wayland'
+         'libx11' 'libxcursor' 'libxrandr' 'libxi' 'libglvnd')
+optdepends=('gnome-keyring: save passwords (or KWallet)'
+            'kwallet: save passwords (or GNOME Keyring)'
+            'xdg-desktop-portal: Open and Save dialogs')
+provides=('swftp')
+conflicts=('swftp')
+source=("SWftp-${pkgver}-x64.deb::https://github.com/swtechsolutions/SWftp/releases/download/v${pkgver}/SWftp-${pkgver}-x64.deb")
+sha256sums=('SKIP')
+
+package() {
+    bsdtar -xf data.tar.* -C "$pkgdir"
+    # Arch ships the GPL text itself; the Debian copyright file isn't needed.
+    rm -f "$pkgdir/usr/share/doc/swftp/copyright"
+}

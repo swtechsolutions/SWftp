@@ -1,16 +1,17 @@
-# Builds every download: the Windows installer, the Debian/Ubuntu package (.deb) and the RPM
-# package (Fedora, RHEL, openSUSE), all named SWftp-<version>-x64 with only the extension
-# differing. Each Linux package is test-installed on several systems.
+# Builds every download: the Windows installer, the Debian/Ubuntu package (.deb), the RPM
+# package (Fedora, RHEL, openSUSE) and the Arch Linux package (.pkg.tar.zst), all named
+# SWftp-<version>-x64 with only the extension differing. Each Linux package is test-installed.
 #
-#   - Pushing a version tag (v0.5.3): builds all three, then puts them on a DRAFT release for
+#   - Pushing a version tag (v0.5.3): builds them all, then puts them on a DRAFT release for
 #     that tag, created if needed. Publish the draft with installer/publish-github.sh, or on
 #     GitHub, once you're happy with it; the files are already there when it goes public.
-#   - Actions → Build packages → Run workflow: builds all three from the chosen branch. They're
+#   - Actions → Build packages → Run workflow: builds them all from the chosen branch. They're
 #     downloadable from the run's page; no release is touched.
 #   - Pull requests that change the packaging: builds and tests, nothing else.
 #
 # The Linux packages are built on old releases (Ubuntu 22.04, AlmaLinux 9) so they also install
 # on older systems: a program built against an older glibc runs on newer ones, not the reverse.
+# The Arch package reuses the programs from the .deb, since Arch's libraries are always newer.
 name: Build packages
 
 on:
@@ -118,6 +119,61 @@ jobs:
           path: target/generate-rpm/*.rpm
           if-no-files-found: error
 
+  arch:
+    name: Build Arch package
+    needs: deb
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Build tools
+        run: |
+          pacman -Syu --noconfirm --needed base-devel pacman-contrib git
+          useradd -m builder
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: swftp-deb
+          path: deb
+      # makepkg refuses to run as root.
+      - name: Build
+        run: |
+          chown -R builder: .
+          su builder -c "bash packaging/arch/build-arch.sh deb/SWftp-*-x64.deb"
+      - name: The recipe for the AUR
+        run: cat target/arch/PKGBUILD target/arch/.SRCINFO
+      - uses: actions/upload-artifact@v4
+        with:
+          name: swftp-arch
+          path: target/arch/SWftp-*-x64.pkg.tar.zst
+          if-no-files-found: error
+
+  test-arch:
+    name: Install Arch package on archlinux:latest
+    needs: arch
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: swftp-arch
+      - name: Install with pacman (pulls in the dependencies)
+        run: |
+          pacman -Syu --noconfirm
+          pacman -U --noconfirm ./SWftp-*-x64.pkg.tar.zst
+      - name: Both programs find all their libraries and start
+        run: |
+          for p in /usr/bin/swftp /usr/bin/swftp-cli; do
+            if ldd "$p" | grep "not found"; then echo "$p is missing libraries"; exit 1; fi
+          done
+          swftp-cli --help
+          test -f /usr/share/applications/swftp.desktop
+          test -f /usr/share/icons/hicolor/256x256/apps/swftp.png
+          pacman -Qi swftp-bin
+      - name: Uninstall
+        run: |
+          pacman -R --noconfirm swftp-bin
+          test ! -e /usr/bin/swftp
+
   test-deb:
     name: Install .deb on ${{ matrix.image }}
     needs: deb
@@ -191,7 +247,7 @@ jobs:
 
   release:
     name: Put the files on a draft release
-    needs: [windows, test-deb, test-rpm]
+    needs: [windows, test-deb, test-rpm, test-arch]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
@@ -212,4 +268,4 @@ jobs:
               --title "SWftp ${TAG#v}" --notes "Release notes to follow."
           fi
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
-            SWftp-*-x64.exe SWftp-*-x64.deb SWftp-*-x64.rpm
+            SWftp-*-x64.exe SWftp-*-x64.deb SWftp-*-x64.rpm SWftp-*-x64.pkg.tar.zst

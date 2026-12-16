@@ -17,7 +17,7 @@ Its home page, with the downloads, is [www.swtechsolutions.ca/swftp](https://www
 
 ## Get started
 
-1. [Install SWftp](install.md) on Windows, Debian/Ubuntu or Fedora/RHEL/openSUSE.
+1. [Install SWftp](install.md) on Windows, Debian/Ubuntu, Fedora/RHEL/openSUSE or Arch.
 2. [Make your first connection](first-connection.md).
 3. Read about [folder sync](sync.md) or the [command line](command-line.md) when you need them.
 

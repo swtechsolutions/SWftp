@@ -8,7 +8,7 @@ Built for Windows first; everything is pure Rust (rustls + ring, russh, egui), s
 
 **Home page:** [www.swtechsolutions.ca/swftp](https://www.swtechsolutions.ca/swftp/)
 
-**Download:** the Windows installer and the Linux packages (`.deb` and `.rpm`) are on the [GitHub releases page](https://github.com/swtechsolutions/SWftp/releases).
+**Download:** the Windows installer and the Linux packages (`.deb`, `.rpm` and Arch `.pkg.tar.zst`) are on the [GitHub releases page](https://github.com/swtechsolutions/SWftp/releases).
 
 **User guide:** [swftp.swtechsolutions.ca](https://swftp.swtechsolutions.ca) explains every feature and setting. In the program, *Help → User guide* (F1) opens it.
 
@@ -63,7 +63,7 @@ Uninstalling keeps settings, saved sites and stored passwords, as FileZilla does
 
 ### Linux
 
-To install the `.deb` or `.rpm` packages from the releases page, see [Installing](https://swftp.swtechsolutions.ca/install/) in the user guide. To build them yourself, run `bash packaging/linux/build-deb.sh` or `bash packaging/linux/build-rpm.sh` after installing the build dependencies below.
+To install the Linux packages from the releases page, see [Installing](https://swftp.swtechsolutions.ca/install/) in the user guide. To build them yourself, run `bash packaging/linux/build-deb.sh` or `bash packaging/linux/build-rpm.sh` after installing the build dependencies below. The Arch package is made from the `.deb` on an Arch system: `bash packaging/arch/build-arch.sh target/debian/SWftp-<version>-x64.deb`.
 
 **Building from source:**
 
