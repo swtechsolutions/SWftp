@@ -2,6 +2,8 @@
 
 SWftp is a fast, modern file-transfer client for **FTP, FTPS, SFTP and Amazon S3** (and S3-compatible storage such as MinIO, Cloudflare R2, Backblaze B2 and Wasabi). It runs on Windows and Linux, and it's free and open source.
 
+Its home page, with the downloads, is [www.swtechsolutions.ca/swftp](https://www.swtechsolutions.ca/swftp/).
+
 ![The SWftp window: local files on the left, the server on the right, the transfer queue below](images/main-window.png)
 
 ## What it does
