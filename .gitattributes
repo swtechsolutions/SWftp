@@ -3,6 +3,7 @@
 
 # Shell scripts must keep LF even on Windows, or bash fails on the trailing \r.
 *.sh text eol=lf
+PKGBUILD text eol=lf
 
 # Windows-only files stay CRLF.
 *.ps1 text eol=crlf

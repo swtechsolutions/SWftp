@@ -1,12 +1,13 @@
 # Installing SWftp
 
-Download SWftp from the [releases page](https://github.com/swtechsolutions/SWftp/releases). Each release has three files, one per kind of system:
+Download SWftp from the [releases page](https://github.com/swtechsolutions/SWftp/releases). Each release has a file for each kind of system:
 
 | Your system | File |
 |---|---|
 | Windows 10 or 11 (64-bit) | `SWftp-<version>-x64.exe` |
 | Ubuntu, Debian, Linux Mint and others based on them | `SWftp-<version>-x64.deb` |
 | Fedora, RHEL, Rocky Linux, AlmaLinux, openSUSE | `SWftp-<version>-x64.rpm` |
+| Arch Linux, Manjaro, EndeavourOS | `SWftp-<version>-x64.pkg.tar.zst` (from 0.5.5) |
 
 !!! note "File names in 0.5.3 and earlier"
     Releases up to 0.5.3 used the names `SWftp-<version>-setup.exe`, `swftp_<version>-1_amd64.deb` and `swftp-<version>-1.x86_64.rpm`.
@@ -74,6 +75,18 @@ Download `SWftp-<version>-x64.rpm`, then install it:
     To remove it: `sudo zypper remove swftp`
 
 This works on **current Fedora, RHEL 9 and later** (and Rocky Linux and AlmaLinux 9 and later), and **openSUSE Tumbleweed**.
+
+## Arch Linux and similar
+
+Download `SWftp-<version>-x64.pkg.tar.zst`, then install it:
+
+```bash
+sudo pacman -U ./SWftp-*-x64.pkg.tar.zst
+```
+
+pacman also installs everything SWftp needs. This works on **Arch Linux** and distributions based on it, such as Manjaro and EndeavourOS. The package is called `swftp-bin`.
+
+To remove it: `sudo pacman -R swftp-bin`
 
 ## After installing on Linux
 
