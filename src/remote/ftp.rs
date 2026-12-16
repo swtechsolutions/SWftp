@@ -102,12 +102,30 @@ fn tls_error(e: FtpError) -> anyhow::Error {
     }
 }
 
-async fn resolve(host: &str, port: u16) -> Result<SocketAddr> {
-    tokio::net::lookup_host((host, port))
-        .await
-        .with_context(|| format!("Could not resolve host {host}"))?
-        .next()
-        .ok_or_else(|| anyhow!("Host {host} has no addresses"))
+/// All of `host`'s addresses, in the order the system prefers them.
+async fn resolve_all(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await.with_context(|| format!("Could not resolve host {host}"))?.collect();
+    if addrs.is_empty() {
+        bail!("Host {host} has no addresses");
+    }
+    Ok(addrs)
+}
+
+/// Connects to the first of `addrs` that answers, each with its own `timeout`, so a name with
+/// several addresses (`localhost` is ::1 and 127.0.0.1) still works when one isn't listening.
+/// Returns the stream and the address that worked.
+async fn connect_any(addrs: &[SocketAddr], timeout: Duration) -> Result<(tokio::net::TcpStream, SocketAddr)> {
+    let mut failures = Vec::new();
+    for &a in addrs {
+        match proxy::connect(None, &a.ip().to_string(), a.port(), timeout).await {
+            Ok(s) => return Ok((s, a)),
+            Err(e) => failures.push(format!("{e:#}")),
+        }
+    }
+    match failures.len() {
+        1 => Err(anyhow!("{}", failures.remove(0))),
+        _ => Err(anyhow!("No address answered:\n{}", failures.join("\n"))),
+    }
 }
 
 impl FtpFs {
@@ -127,11 +145,19 @@ impl FtpFs {
         }
         .filter(|e| *e != encoding_rs::UTF_8);
         let proxy = be.proxy_for(site);
-        // Direct connections resolve once up front; through a proxy the proxy resolves the name.
+        // Direct connections resolve once up front and keep the first address that answers;
+        // through a proxy the proxy resolves the name.
+        let mut first_tcp = None;
         let addr = match &proxy {
             None => {
-                let a = resolve(&host, port).await?;
-                be.log(LogLevel::Status, &label, format!("Resolved {host} to {a}"));
+                let addrs = resolve_all(&host, port).await?;
+                let (tcp, a) = connect_any(&addrs, timeout).await?;
+                if a == addrs[0] {
+                    be.log(LogLevel::Status, &label, format!("Resolved {host} to {a}"));
+                } else {
+                    be.log(LogLevel::Status, &label, format!("Resolved {host}; {} did not answer, using {a}", addrs[0]));
+                }
+                first_tcp = Some(tcp);
                 Some(a)
             }
             Some(px) => {
@@ -141,10 +167,15 @@ impl FtpFs {
         };
         // The proxy's address as seen on the control connection (EPSV replies get it substituted).
         let mut proxy_peer = None;
+        // The connection made while picking the address is used first; reconnects (such as the
+        // fallback to plain FTP) dial that address again.
+        let first_tcp = parking_lot::Mutex::new(first_tcp);
         let open_tcp = async |proxy_peer: &mut Option<std::net::IpAddr>| -> Result<tokio::net::TcpStream> {
-            let s = match addr {
-                Some(a) => proxy::connect(None, &a.ip().to_string(), a.port(), timeout).await?,
-                None => proxy::connect(proxy.as_ref(), &host, port, timeout).await?,
+            let reuse = first_tcp.lock().take();
+            let s = match (reuse, addr) {
+                (Some(s), _) => s,
+                (None, Some(a)) => proxy::connect(None, &a.ip().to_string(), a.port(), timeout).await?,
+                (None, None) => proxy::connect(proxy.as_ref(), &host, port, timeout).await?,
             };
             if proxy.is_some() {
                 *proxy_peer = s.peer_addr().ok().map(|a| a.ip());
@@ -165,7 +196,10 @@ impl FtpFs {
                 let c = connector(p, be, &host_key)?;
                 // The library dials the address itself; through a proxy, hand it a loopback relay.
                 let target = match addr {
-                    Some(a) => a,
+                    Some(a) => {
+                        drop(first_tcp.lock().take());
+                        a
+                    }
                     None => proxy::loopback_relay(open_tcp(&mut proxy_peer).await?).await?,
                 };
                 tokio::time::timeout(timeout, Stream::connect_secure_implicit(target, c, &host))
@@ -684,6 +718,32 @@ const NO_HIDDEN_LISTING: &str = "This FTP server can't list hidden files (no MLS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An address on this machine that refuses connections: a port that was just freed.
+    async fn refused_addr() -> SocketAddr {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        drop(l);
+        a
+    }
+
+    #[tokio::test]
+    async fn connect_any_skips_an_address_that_refuses() {
+        // "localhost" resolves to ::1 first; a server listening only on 127.0.0.1 refuses there.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good = listener.local_addr().unwrap();
+        let bad = refused_addr().await;
+        let (stream, used) = connect_any(&[bad, good], Duration::from_secs(5)).await.unwrap();
+        assert_eq!(used, good);
+        assert_eq!(stream.peer_addr().unwrap(), good);
+    }
+
+    #[tokio::test]
+    async fn connect_any_names_every_address_when_none_answer() {
+        let (a, b) = (refused_addr().await, refused_addr().await);
+        let err = format!("{:#}", connect_any(&[a, b], Duration::from_secs(5)).await.unwrap_err());
+        assert!(err.contains(&a.to_string()) && err.contains(&b.to_string()), "{err}");
+    }
 
     #[test]
     fn a_hidden_file_missing_from_its_own_listing_proves_nothing() {
