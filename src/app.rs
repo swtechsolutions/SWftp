@@ -302,6 +302,9 @@ pub struct SwApp {
     dialog: Option<Dialog>,
     prompt: Option<PromptUi>,
     search: Option<SearchState>,
+    /// The last click was on one of the windows (Site Manager, Settings, Sync, Search), so keys
+    /// like Delete are meant for it, not for the file panes behind it.
+    keys_in_window: bool,
     edits: Vec<EditedFile>,
     last_edit_check: Instant,
     bottom: BottomTab,
@@ -385,6 +388,7 @@ impl SwApp {
             quick: Quick { protocol: Protocol::Ftp, host: String::new(), user: String::new(), pass: String::new(), port: String::new() },
             site_manager: None,
             settings_draft: None,
+            keys_in_window: false,
             dialog: None,
             prompt: None,
             search: None,
@@ -3499,6 +3503,9 @@ In a URL, write '@' in a password as %40 and '/' as %2F.",
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        if self.site_manager.is_none() && self.settings_draft.is_none() && self.search.is_none() && self.sync.is_none() {
+            self.keys_in_window = false;
+        }
         if self.dialog.is_some() || self.prompt.is_some() {
             return;
         }
@@ -3532,7 +3539,9 @@ In a URL, write '@' in a password as %40 and '/' as %2F.",
                 Side::Remote => self.refresh_remote(idx),
             }
         }
-        if ctx.egui_wants_keyboard_input() {
+        // Keys that act on the files in a pane: not while typing, and not while working in a
+        // window (Delete in the Site Manager must never reach the files behind it).
+        if ctx.egui_wants_keyboard_input() || self.keys_in_window {
             return;
         }
         let (del, f2, back, sel_all) = ctx.input_mut(|i| {
@@ -3672,6 +3681,10 @@ impl eframe::App for SwApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Before drawing anything (see `clicked_window`); used by `shortcuts`.
+        if let Some(on_window) = clicked_window(&ctx) {
+            self.keys_in_window = on_window;
+        }
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::top("toolbar")
             .frame(egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(egui::Margin::symmetric(8, 6)))
@@ -3823,8 +3836,58 @@ fn lock_notice(taken: std::io::Result<Option<sync_run::PairLock>>) -> Result<syn
     }
 }
 
+/// Whether a mouse press this frame landed on a window (Site Manager, Settings, ...) rather
+/// than on the main area; `None` when nothing was pressed. Call it before anything is drawn:
+/// egui only puts its layers back in order at the end of a frame.
+fn clicked_window(ctx: &egui::Context) -> Option<bool> {
+    let pos = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None })?;
+    Some(ctx.layer_id_at(pos).is_some_and(|l| l.order == egui::Order::Middle))
+}
+
 #[cfg(test)]
 mod tests {
+    /// Runs three frames with a window at about (150, 150) - (450, 210) and presses the mouse
+    /// at `click` (if any) in the last; returns what `clicked_window` said then. (A window is
+    /// laid out unseen in its first frame.)
+    fn click_with_window(click: Option<egui::Pos2>) -> Option<bool> {
+        let ctx = egui::Context::default();
+        let mut seen = None;
+        for i in 0..3 {
+            let mut events = Vec::new();
+            if i == 2
+                && let Some(pos) = click
+            {
+                events.push(egui::Event::PointerMoved(pos));
+                events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 500.0))),
+                time: Some(i as f64 * 0.05),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                // Asked first, as the app does: the windows' order is settled until drawing starts.
+                seen = clicked_window(ui.ctx());
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.label("file pane");
+                });
+                egui::Window::new("Site Manager").fixed_pos(egui::pos2(150.0, 150.0)).fixed_size(egui::vec2(300.0, 200.0)).show(ui.ctx(), |ui| {
+                    ui.label("a site");
+                });
+            });
+            output.textures_delta.clear();
+        }
+        seen
+    }
+
+    #[test]
+    fn a_click_says_whether_it_landed_on_a_window() {
+        assert_eq!(click_with_window(Some(egui::pos2(300.0, 190.0))), Some(true), "inside the window");
+        assert_eq!(click_with_window(Some(egui::pos2(50.0, 450.0))), Some(false), "on the main area");
+        assert_eq!(click_with_window(None), None, "no click this frame");
+    }
+
     use super::*;
 
     #[test]
