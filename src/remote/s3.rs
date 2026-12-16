@@ -64,18 +64,9 @@ impl S3Fs {
         let site = &p.site;
         let label = p.label();
         let region_name = if site.s3_region.trim().is_empty() { "us-east-1".to_string() } else { site.s3_region.trim().to_string() };
-        let endpoint = if !site.s3_endpoint.trim().is_empty() { site.s3_endpoint.trim().to_string() } else { site.host.trim().to_string() };
-        let region = if endpoint.is_empty() {
-            region_name.parse::<Region>().map_err(s3err)?
-        } else {
-            let ep = if endpoint.starts_with("http://") || endpoint.starts_with("https://") { endpoint } else { format!("https://{endpoint}") };
-            // honour a custom port given in the site's port field
-            let authority = ep.trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or("");
-            // "host:port" or "[v6]:port" (a bare "[v6]" has colons but no port)
-            let has_port = authority.rsplit_once(':').is_some_and(|(h, p)| p.parse::<u16>().is_ok() && (!h.contains(':') || h.ends_with(']')));
-            let ep = if site.port != 0 && site.port != 443 && !has_port { format!("{ep}:{}", site.port) } else { ep };
-            Region::Custom { region: region_name, endpoint: ep }
-        };
+        // The same address a two-way sync record is checked against (Site::endpoint).
+        let endpoint = site.s3_url();
+        let region = if endpoint.is_empty() { region_name.parse::<Region>().map_err(s3err)? } else { Region::Custom { region: region_name, endpoint } };
         let creds = if site.logon == LogonType::Anonymous {
             Credentials::anonymous().map_err(s3err)?
         } else {
