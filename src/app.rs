@@ -305,6 +305,10 @@ pub struct SwApp {
     /// The last click was on one of the windows (Site Manager, Settings, Sync, Search), so keys
     /// like Delete are meant for it, not for the file panes behind it.
     keys_in_window: bool,
+    /// Which of those windows were open last frame, to notice one opening.
+    windows_open: [bool; 4],
+    /// Where this frame's mouse press landed (see `clicked_window`).
+    frame_click: Option<bool>,
     edits: Vec<EditedFile>,
     last_edit_check: Instant,
     bottom: BottomTab,
@@ -389,6 +393,8 @@ impl SwApp {
             site_manager: None,
             settings_draft: None,
             keys_in_window: false,
+            windows_open: [false; 4],
+            frame_click: None,
             dialog: None,
             prompt: None,
             search: None,
@@ -3503,9 +3509,9 @@ In a URL, write '@' in a password as %40 and '/' as %2F.",
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.site_manager.is_none() && self.settings_draft.is_none() && self.search.is_none() && self.sync.is_none() {
-            self.keys_in_window = false;
-        }
+        let open = [self.site_manager.is_some(), self.settings_draft.is_some(), self.search.is_some(), self.sync.is_some()];
+        self.keys_in_window = keys_stay_in_window(self.keys_in_window, self.windows_open, open, self.frame_click);
+        self.windows_open = open;
         if self.dialog.is_some() || self.prompt.is_some() {
             return;
         }
@@ -3682,9 +3688,7 @@ impl eframe::App for SwApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // Before drawing anything (see `clicked_window`); used by `shortcuts`.
-        if let Some(on_window) = clicked_window(&ctx) {
-            self.keys_in_window = on_window;
-        }
+        self.frame_click = clicked_window(&ctx);
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::top("toolbar")
             .frame(egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(egui::Margin::symmetric(8, 6)))
@@ -3836,6 +3840,21 @@ fn lock_notice(taken: std::io::Result<Option<sync_run::PairLock>>) -> Result<syn
     }
 }
 
+/// Whether the keys that act on files (Delete, F2, ...) stay away from the panes: while one of
+/// the windows (Site Manager, Settings, Search, Sync; open `before` and `now`) has just been
+/// opened or was the last thing clicked. `clicked` is where this frame's click landed.
+fn keys_stay_in_window(current: bool, before: [bool; 4], now: [bool; 4], clicked: Option<bool>) -> bool {
+    if !now.contains(&true) {
+        return false;
+    }
+    // A window that just opened gets the keys, even when the click that opened it (the Sites
+    // button) was outside it.
+    if now.iter().zip(before).any(|(&n, b)| n && !b) {
+        return true;
+    }
+    clicked.unwrap_or(current)
+}
+
 /// Whether a mouse press this frame landed on a window (Site Manager, Settings, ...) rather
 /// than on the main area; `None` when nothing was pressed. Call it before anything is drawn:
 /// egui only puts its layers back in order at the end of a frame.
@@ -3879,6 +3898,28 @@ mod tests {
             output.textures_delta.clear();
         }
         seen
+    }
+
+    #[test]
+    fn file_keys_stay_with_a_window_just_opened_or_clicked() {
+        let none = [false; 4];
+        let site_manager = [true, false, false, false];
+        let both = [true, true, false, false];
+        // Opening a window gives it the keys, even before it's clicked.
+        assert!(keys_stay_in_window(false, none, site_manager, None));
+        // Opened by clicking the Sites button: that click is on the toolbar, but opening wins.
+        assert!(keys_stay_in_window(false, none, site_manager, Some(false)));
+        // Opening a second one does too.
+        assert!(keys_stay_in_window(false, site_manager, both, None));
+        // A click on a pane gives them back, and they stay there.
+        assert!(!keys_stay_in_window(true, site_manager, site_manager, Some(false)));
+        assert!(!keys_stay_in_window(false, site_manager, site_manager, None));
+        // A click in the window takes them again.
+        assert!(keys_stay_in_window(false, site_manager, site_manager, Some(true)));
+        // Closing the last window gives them back.
+        assert!(!keys_stay_in_window(true, site_manager, none, None));
+        // Closing one of two keeps them with the other.
+        assert!(keys_stay_in_window(true, both, site_manager, None));
     }
 
     #[test]
