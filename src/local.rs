@@ -34,14 +34,36 @@ fn hidden_attr(m: &std::fs::Metadata) -> bool {
     }
 }
 
+/// Runs `job` on its own thread and waits up to `wait` for it. A quick result comes back as
+/// `Ok`; a slow one as `Err(receiver)`, to collect later, and `wake` is called when it arrives
+/// (to redraw the window). Keeps a slow disk or network drive from freezing the window.
+pub fn run_bounded<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+    wait: std::time::Duration,
+    wake: impl FnOnce() + Send + 'static,
+) -> std::result::Result<T, std::sync::mpsc::Receiver<T>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // Nobody may be listening any more (a newer listing replaced this one); that's fine.
+        let _ = tx.send(job());
+        wake();
+    });
+    rx.recv_timeout(wait).map_err(|_| rx)
+}
+
+/// The roots (`C:\\`) of the drive letters set in `mask`, as `GetLogicalDrives` returns it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn drive_roots(mask: u32) -> Vec<String> {
+    (0..26u8).filter(|i| mask & (1 << i) != 0).map(|i| format!("{}:\\", (b'A' + i) as char)).collect()
+}
+
+/// The drives Windows has letters for. Asked in one call: checking each letter in turn can hang
+/// for seconds on a disconnected network drive.
 #[cfg(windows)]
 fn list_drives() -> Vec<Entry> {
-    (b'A'..=b'Z')
-        .filter_map(|c| {
-            let root = format!("{}:\\", c as char);
-            if Path::new(&root).exists() { Some(Entry { name: root, kind: EntryKind::Dir, size: 0, modified: None, perms: None, owner: None }) } else { None }
-        })
-        .collect()
+    // SAFETY: takes no arguments and only returns a bitmask.
+    let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    drive_roots(mask).into_iter().map(|name| Entry { name, kind: EntryKind::Dir, size: 0, modified: None, perms: None, owner: None }).collect()
 }
 
 #[cfg(unix)]
@@ -411,6 +433,42 @@ pub fn reveal(path: &Path) {
 #[cfg(test)]
 mod name_tests {
     use super::*;
+
+    #[test]
+    fn run_bounded_returns_a_quick_result_directly() {
+        let woke = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let w = woke.clone();
+        let r = run_bounded(|| 7, std::time::Duration::from_secs(5), move || w.store(true, std::sync::atomic::Ordering::SeqCst));
+        assert!(matches!(r, Ok(7)));
+    }
+
+    #[test]
+    fn run_bounded_hands_back_a_slow_result_later_and_wakes_the_window() {
+        let woke = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let w = woke.clone();
+        let started = std::time::Instant::now();
+        let r = run_bounded(
+            || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                7
+            },
+            std::time::Duration::from_millis(50),
+            move || w.store(true, std::sync::atomic::Ordering::SeqCst),
+        );
+        assert!(started.elapsed() < std::time::Duration::from_millis(300), "waited for the slow job");
+        let Err(rx) = r else { panic!("a slow job must come back later") };
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), 7);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(woke.load(std::sync::atomic::Ordering::SeqCst), "the window is woken when the result arrives");
+    }
+
+    #[test]
+    fn drive_roots_come_from_the_bitmask_without_touching_the_drives() {
+        // A: and C: and Z:
+        assert_eq!(drive_roots(0b1 | 0b100 | (1 << 25)), vec!["A:\\".to_string(), "C:\\".to_string(), "Z:\\".to_string()]);
+        assert!(drive_roots(0).is_empty());
+        assert!(drive_roots(1 << 26).is_empty(), "bits past Z: are ignored");
+    }
 
     #[test]
     fn safe_names_stay_inside_their_folder() {

@@ -357,11 +357,10 @@ impl Pane {
 
         // ------------------------------------------------ folder tree + splitter
         if show_tree {
-            let hidden = self.show_hidden;
             let path = self.path.clone();
             let room = ui.available_height();
             self.tree.height = self.tree.height.clamp(50.0, (room - 150.0).max(50.0));
-            actions.extend(self.tree.show(ui, (tab_id, is_local), &path, tab_id, hidden));
+            actions.extend(self.tree.show(ui, (tab_id, is_local), &path, tab_id));
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), Sense::drag());
             let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
             if resp.dragged() {
