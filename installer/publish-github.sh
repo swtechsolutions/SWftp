@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Publishes the draft release that the "Build packages" workflow made for a tag, adding the
 # title and release notes. Pushing the tag starts that workflow; it builds the Windows
-# installer, the .deb and the .rpm and puts them on the draft. This script refuses to publish
-# until all three are there.
+# installer, the .deb, the .rpm and the Arch package and puts them on the draft with their
+# checksums (SHA256SUMS). This script refuses to publish until all five are there.
 #
 # Uses GitHub's API with the sign-in saved in Git Credential Manager (the one `git push` uses).
 # The token is never printed or put on a command line.
@@ -42,7 +42,14 @@ r = next(r for r in json.load(open(sys.argv[1])) if str(r['id']) == sys.argv[2])
 names = [a['name'] for a in r['assets']]
 for n in names:
     print("  " + n)
-missing = [k for k, ok in (("Windows installer", lambda n: n.endswith(".exe")), (".deb", lambda n: n.endswith(".deb")), (".rpm", lambda n: n.endswith(".rpm"))) if not any(ok(n) for n in names)]
+wanted = (
+    ("Windows installer", lambda n: n.endswith(".exe")),
+    (".deb", lambda n: n.endswith(".deb")),
+    (".rpm", lambda n: n.endswith(".rpm")),
+    ("Arch package", lambda n: n.endswith(".pkg.tar.zst")),
+    ("SHA256SUMS", lambda n: n == "SHA256SUMS"),
+)
+missing = [k for k, ok in wanted if not any(ok(n) for n in names)]
 if missing:
     print("Not published: missing " + ", ".join(missing) + " (the Build packages workflow may still be running)")
     sys.exit(1)
