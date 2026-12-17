@@ -9,7 +9,7 @@ Its home page, with the downloads, is [www.swtechsolutions.ca/swftp](https://www
 ## What it does
 
 - **One window for every kind of server.** Local files on one side, the server on the other, and a transfer queue below. Drag files between them, or double-click to transfer.
-- **Site Manager.** Save your servers in folders, with their settings and bookmarks. Passwords are kept in your system's password store, never in a plain file. You can import your sites from FileZilla.
+- **Site Manager.** Save your servers in folders, with their settings and bookmarks. Passwords are kept in your system's password store. You can import your sites from FileZilla.
 - **A queue that keeps going.** Several transfers at once, resume after interruptions, automatic retries, speed limits, and the queue is still there after a restart.
 - **Folder sync.** Make a local folder and a server folder match, one way or both ways, with a preview of every change before anything happens.
 - **Runs unattended.** `swftp-cli` runs saved sync jobs from Task Scheduler, cron or a script.

@@ -135,7 +135,7 @@ SWftp remembers which servers you've trusted, so it can tell you if one changes:
 
 ## Passwords
 
-Passwords are kept in your system's password store: **Windows Credential Manager**, or **GNOME Keyring / KWallet** on Linux. They're never written to SWftp's settings files. If the password store isn't available, SWftp stores the password in its configuration folder instead and says so in the message log.
+Passwords are kept in your system's password store: **Windows Credential Manager**, or **GNOME Keyring / KWallet** on Linux. They're only written to SWftp's settings files when the password store isn't available: SWftp then tells you, and on Linux those files are readable only by your user account.
 
 ## Importing from FileZilla
 

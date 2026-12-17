@@ -21,7 +21,19 @@ pub fn config_dir() -> PathBuf {
     }
     let dir = config_dir_path();
     migrate_legacy_config(&dir);
+    make_private_once(&dir);
     dir
+}
+
+/// The first time the config folder is asked for, it's made private along with its contents
+/// (see [`make_private`]): files written before 0.5.6 were readable by other users on Unix.
+fn make_private_once(dir: &Path) {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| {
+        if let Err(e) = make_private(dir) {
+            log::warn!("Could not make {} private: {e}", dir.display());
+        }
+    });
 }
 
 /// Where [`config_dir`] is, without migrating the old configuration into it (for the crash
@@ -141,7 +153,7 @@ pub(crate) fn load_json_at<T: for<'de> Deserialize<'de> + Default>(path: &Path, 
 
 pub(crate) fn save_json<T: Serialize + ?Sized>(name: &str, value: &T) -> Result<()> {
     let dir = config_dir();
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    private_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
     save_json_at(&dir.join(name), value)
 }
 
@@ -179,7 +191,7 @@ impl OrderedWriter {
 /// Saves bytes already made (compact JSON) to a file in the config folder.
 pub(crate) fn save_bytes(name: &str, bytes: &[u8]) -> Result<()> {
     let dir = config_dir();
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    private_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join(name);
     if UNSAVABLE.lock().is_ok_and(|u| u.iter().any(|p| p == &path)) {
         anyhow::bail!("{} could not be read when SWftp started, so it is not saved over", path.display());
@@ -194,6 +206,57 @@ pub(crate) fn save_json_at<T: Serialize + ?Sized>(path: &Path, value: &T) -> Res
     write_atomic(path, serde_json::to_string_pretty(value)?.as_bytes()).with_context(|| format!("saving {}", path.display()))
 }
 
+/// Creates `dir` if needed and, on Unix, makes it readable only by this user (0700). It holds
+/// saved sites, passwords that couldn't go in the system's password store, logs and edited
+/// files, none of which other users of the computer should see. Elsewhere it only creates it.
+pub fn private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// [`private_dir`] for `dir` and, on Unix, every folder (0700) and file (0600) inside it, for
+/// files written by versions that didn't make them private. Links aren't followed.
+pub fn make_private(dir: &Path) -> std::io::Result<()> {
+    private_dir(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d)?.flatten() {
+                let Ok(t) = e.file_type() else { continue };
+                let mode = if t.is_dir() {
+                    stack.push(e.path());
+                    0o700
+                } else if t.is_file() {
+                    0o600
+                } else {
+                    continue;
+                };
+                let _ = std::fs::set_permissions(e.path(), std::fs::Permissions::from_mode(mode));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where View/Edit puts downloaded files: the user's own temp folder on Windows, and on other
+/// systems the user's cache folder (made private with [`private_dir`] before use), never the
+/// shared /tmp where other users could read or swap them.
+pub fn edit_temp_root() -> PathBuf {
+    if cfg!(windows) {
+        return std::env::temp_dir().join("swftp-edit");
+    }
+    directories::ProjectDirs::from("ca", "Southwest Tech Solutions", "SWftp")
+        .map(|d| d.cache_dir().join("edit"))
+        .unwrap_or_else(|| config_dir_path().join("edit"))
+}
+
 /// Writes `bytes` to a temporary file beside `path`, flushes it to disk, then renames it over
 /// `path`: a crash or power cut leaves either the old file or the new one, never a torn one.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -202,6 +265,13 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     let mut f = std::fs::File::create(&tmp)?;
+    // Readable only by this user on Unix (the file may hold passwords); a leftover temporary
+    // file keeps its old mode when reopened, so it's set either way.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
@@ -1336,5 +1406,75 @@ mod file_tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod permission_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("swftp-perm-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn saved_files_are_readable_only_by_their_owner() {
+        let dir = temp_dir();
+        let path = dir.join("sites.json");
+        write_atomic(&path, b"{}").unwrap();
+        assert_eq!(mode(&path), 0o600);
+        // Replacing a file that was readable by others makes it private too.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic(&path, b"{}").unwrap();
+        assert_eq!(mode(&path), 0o600);
+    }
+
+    #[test]
+    fn the_config_folder_and_everything_in_it_become_private() {
+        let root = temp_dir();
+        let dir = root.join("swftp");
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        std::fs::write(dir.join("settings.json"), "{}").unwrap();
+        std::fs::write(dir.join("logs/sync.log"), "x").unwrap();
+        for p in [&dir, &dir.join("logs")] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for p in [dir.join("settings.json"), dir.join("logs/sync.log")] {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        // A link out of the folder is left alone, and so is what it points to.
+        let outside = root.join("outside.txt");
+        std::fs::write(&outside, "x").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+
+        make_private(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&dir.join("logs")), 0o700);
+        assert_eq!(mode(&dir.join("settings.json")), 0o600);
+        assert_eq!(mode(&dir.join("logs/sync.log")), 0o600);
+        assert_eq!(mode(&outside), 0o644);
+    }
+
+    #[test]
+    fn a_missing_config_folder_is_created_private() {
+        let dir = temp_dir().join("new").join("swftp");
+        make_private(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+    }
+
+    #[test]
+    fn view_edit_files_never_go_in_the_shared_temp_folder() {
+        let root = edit_temp_root();
+        assert!(!root.starts_with(std::env::temp_dir()), "{}", root.display());
+        private_dir(&root).unwrap();
+        assert_eq!(mode(&root), 0o700);
     }
 }
