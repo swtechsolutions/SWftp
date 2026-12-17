@@ -36,6 +36,10 @@ fn backend(rt: &tokio::runtime::Runtime) -> Backend {
                     Prompt::Password { reply, .. } => {
                         let _ = reply.send(None);
                     }
+                    // Test servers without TLS: allowed for the session, as a user would.
+                    Prompt::PlainFtp { reply, .. } => {
+                        let _ = reply.send(TrustDecision::AcceptOnce);
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

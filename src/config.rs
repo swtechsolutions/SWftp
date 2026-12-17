@@ -897,8 +897,27 @@ pub struct TrustStore {
     /// "host:port" -> list of trusted SHA-256 certificate fingerprints
     #[serde(default)]
     pub certs: HashMap<String, Vec<String>>,
+    /// "host:port" of FTP servers allowed without encryption when they say they don't do TLS
+    /// ("Use explicit FTP over TLS if available").
+    #[serde(default)]
+    pub plain_ftp_ok: HashSet<String>,
+    /// "host:port" of FTP servers that have used TLS: never downgraded to plain FTP, since a
+    /// sudden "no TLS here" may be someone on the network stripping it.
+    #[serde(default)]
+    pub ftp_tls_seen: HashSet<String>,
     #[serde(skip)]
     session: HashSet<String>,
+}
+
+/// Whether an FTP server that says it doesn't support TLS may be used without encryption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlainFtp {
+    /// The user allowed it (for this session or always).
+    Allowed,
+    /// Not decided yet: ask (the command line refuses).
+    Ask,
+    /// The server has used TLS before: refused.
+    Refuse,
 }
 
 pub enum HostKeyStatus {
@@ -937,6 +956,31 @@ impl TrustStore {
 
     pub fn cert_trusted(&self, host: &str, fingerprint: &str) -> bool {
         self.session.contains(&format!("tls|{host}|{fingerprint}")) || self.certs.get(host).is_some_and(|v| v.iter().any(|f| f == fingerprint))
+    }
+
+    pub fn plain_ftp(&self, host: &str) -> PlainFtp {
+        if self.ftp_tls_seen.contains(host) {
+            PlainFtp::Refuse
+        } else if self.plain_ftp_ok.contains(host) || self.session.contains(&format!("plainftp|{host}")) {
+            PlainFtp::Allowed
+        } else {
+            PlainFtp::Ask
+        }
+    }
+
+    /// Allows plain FTP for `host`. Returns true when the store changed and should be saved.
+    pub fn allow_plain_ftp(&mut self, host: &str, always: bool) -> bool {
+        if always {
+            self.plain_ftp_ok.insert(host.to_string())
+        } else {
+            self.session.insert(format!("plainftp|{host}"));
+            false
+        }
+    }
+
+    /// Notes that `host` used TLS. Returns true when the store changed and should be saved.
+    pub fn saw_tls(&mut self, host: &str) -> bool {
+        self.ftp_tls_seen.insert(host.to_string())
     }
 
     pub fn trust_cert(&mut self, host: &str, fingerprint: &str, always: bool) {
@@ -1406,6 +1450,52 @@ mod file_tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod plain_ftp_tests {
+    use super::*;
+
+    #[test]
+    fn a_new_server_without_tls_is_asked_about() {
+        let t = TrustStore::default();
+        assert_eq!(t.plain_ftp("h:21"), PlainFtp::Ask);
+    }
+
+    #[test]
+    fn allowing_plain_ftp_once_lasts_for_the_session_only() {
+        let mut t = TrustStore::default();
+        assert!(!t.allow_plain_ftp("h:21", false), "nothing to save");
+        assert_eq!(t.plain_ftp("h:21"), PlainFtp::Allowed);
+        assert_eq!(t.plain_ftp("other:21"), PlainFtp::Ask);
+        let saved: TrustStore = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert_eq!(saved.plain_ftp("h:21"), PlainFtp::Ask);
+    }
+
+    #[test]
+    fn allowing_plain_ftp_always_is_remembered() {
+        let mut t = TrustStore::default();
+        assert!(t.allow_plain_ftp("h:21", true), "needs saving");
+        let saved: TrustStore = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert_eq!(saved.plain_ftp("h:21"), PlainFtp::Allowed);
+    }
+
+    #[test]
+    fn a_server_that_used_tls_is_never_downgraded() {
+        let mut t = TrustStore::default();
+        t.allow_plain_ftp("h:21", true);
+        assert!(t.saw_tls("h:21"), "first time: needs saving");
+        assert!(!t.saw_tls("h:21"), "already known");
+        assert_eq!(t.plain_ftp("h:21"), PlainFtp::Refuse);
+        let saved: TrustStore = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert_eq!(saved.plain_ftp("h:21"), PlainFtp::Refuse);
+    }
+
+    #[test]
+    fn an_old_trust_file_still_loads() {
+        let t: TrustStore = serde_json::from_str(r#"{"ssh_hosts":{},"certs":{}}"#).unwrap();
+        assert_eq!(t.plain_ftp("h:21"), PlainFtp::Ask);
     }
 }
 

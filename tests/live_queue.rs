@@ -53,6 +53,10 @@ fn connect_setup(addr: &str, prompts: Arc<std::sync::atomic::AtomicUsize>) -> (t
                     Prompt::Password { reply, .. } => {
                         let _ = reply.send(None);
                     }
+                    // Test servers without TLS: allowed for the session, as a user would.
+                    Prompt::PlainFtp { reply, .. } => {
+                        let _ = reply.send(TrustDecision::AcceptOnce);
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

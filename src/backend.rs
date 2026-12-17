@@ -51,10 +51,37 @@ pub struct OverwriteReply {
 
 /// Requests from background tasks that need a decision from the user.
 pub enum Prompt {
-    HostKey { host: String, algorithm: String, fingerprint: String, changed_from: Option<String>, reply: oneshot::Sender<TrustDecision> },
-    Certificate { host: String, fingerprint: String, subject: String, error: String, reply: oneshot::Sender<TrustDecision> },
-    Overwrite { download: bool, source: FileInfo, target: FileInfo, reply: oneshot::Sender<OverwriteReply> },
-    Password { site_name: String, message: String, reply: oneshot::Sender<Option<String>> },
+    HostKey {
+        host: String,
+        algorithm: String,
+        fingerprint: String,
+        changed_from: Option<String>,
+        reply: oneshot::Sender<TrustDecision>,
+    },
+    Certificate {
+        host: String,
+        fingerprint: String,
+        subject: String,
+        error: String,
+        reply: oneshot::Sender<TrustDecision>,
+    },
+    /// An FTP server set to "explicit TLS if available" says it doesn't support TLS: connect
+    /// without encryption? `AcceptAlways` remembers the answer for this server.
+    PlainFtp {
+        host: String,
+        reply: oneshot::Sender<TrustDecision>,
+    },
+    Overwrite {
+        download: bool,
+        source: FileInfo,
+        target: FileInfo,
+        reply: oneshot::Sender<OverwriteReply>,
+    },
+    Password {
+        site_name: String,
+        message: String,
+        reply: oneshot::Sender<Option<String>>,
+    },
 }
 
 #[derive(Clone)]

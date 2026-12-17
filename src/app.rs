@@ -3364,6 +3364,34 @@ In a URL, write '@' in a password as %40 and '/' as %2F.",
                         }
                     });
                 }
+                Prompt::PlainFtp { host, .. } => {
+                    ui.heading(format!("{}  No encryption offered", ic::SHIELD_WARNING));
+                    ui.label(format!("{host} says it doesn't support encrypted FTP (TLS)."));
+                    ui.add_space(4.0);
+                    ui.colored_label(
+                        theme::WARN,
+                        "Connecting anyway sends your password and files unencrypted, readable by anyone on the network. If this server normally supports TLS, someone may be interfering with the connection.",
+                    );
+                    ui.checkbox(&mut pu.apply_all, "Always allow plain FTP for this server");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Connect without encryption").clicked() {
+                            let always = pu.apply_all;
+                            done = Some(Box::new(move |p, _, _, _| {
+                                if let Prompt::PlainFtp { reply, .. } = p {
+                                    let _ = reply.send(if always { TrustDecision::AcceptAlways } else { TrustDecision::AcceptOnce });
+                                }
+                            }));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            done = Some(Box::new(|p, _, _, _| {
+                                if let Prompt::PlainFtp { reply, .. } = p {
+                                    let _ = reply.send(TrustDecision::Reject);
+                                }
+                            }));
+                        }
+                    });
+                }
                 Prompt::Overwrite { download, source, target, .. } => {
                     ui.heading(format!("{}  Target file already exists", ic::COPY));
                     ui.add_space(4.0);
