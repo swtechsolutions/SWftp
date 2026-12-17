@@ -39,6 +39,8 @@ Right-click a file or folder for:
 
 **View/Edit** downloads a server file and opens it in your usual program for that kind of file, or in the editor set in [Settings → Interface](settings.md#file-editing). When you save it, SWftp notices and asks whether to upload the changes.
 
+Files that your system would *run* rather than open, such as scripts and programs (`.js`, `.vbs`, `.bat`, `.ps1`, `.exe` and similar), are never given to their usual program. Anyone who can put a file on the server could otherwise run code on your computer. Without an editor set, Windows opens them in Notepad; on Linux, set an editor to view them.
+
 ## Comparing folders
 
 **View → Directory comparison** highlights files that are only on one side, that differ in size, or that are newer on one side. For a full side-by-side update, use [folder sync](sync.md).

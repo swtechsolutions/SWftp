@@ -1172,6 +1172,26 @@ impl SwApp {
         self.queue_download(idx, &[name.to_string()], After::Edit, Some(dir));
     }
 
+    /// Opens a file downloaded from a server for viewing or editing. Unlike a local file, it's
+    /// never given to a default program that would run it (see [`local::downloaded_opener`]).
+    fn open_downloaded_file(&mut self, path: &Path) {
+        match local::downloaded_opener(&self.settings.external_editor, path, cfg!(windows)) {
+            local::Opener::Editor | local::Opener::Default => self.open_local_file(path),
+            local::Opener::Notepad => {
+                if let Err(e) = std::process::Command::new("notepad.exe").arg(path).spawn() {
+                    self.be.log(LogLevel::Error, "SWftp", format!("Could not open {}: {e}", path.display()));
+                }
+            }
+            local::Opener::Refuse => self.notify(
+                format!(
+                    "{} wasn't opened: its default program would run it. To view or edit files like this, set an editor in Settings.",
+                    path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+                ),
+                true,
+            ),
+        }
+    }
+
     fn open_local_file(&self, path: &Path) {
         let editor = self.settings.external_editor.trim();
         let r = if editor.is_empty() {
@@ -1208,7 +1228,7 @@ impl SwApp {
                 }
                 Direction::Download => {
                     if c.after == After::Edit {
-                        self.open_local_file(&c.local);
+                        self.open_downloaded_file(&c.local);
                         let mtime = std::fs::metadata(&c.local).and_then(|m| m.modified()).ok();
                         self.edits.push(EditedFile {
                             local: c.local.clone(),
