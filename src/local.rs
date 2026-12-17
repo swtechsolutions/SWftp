@@ -299,9 +299,10 @@ pub fn walk(root: &Path, show_hidden: bool, ex: &Exclusions) -> Vec<LocalItem> {
     walk_reporting(root, show_hidden, ex).0
 }
 
-/// An unfinished download or copy (see `copy_file`): never uploaded or synced.
+/// SWftp's own temporary files (an unfinished download or copy, see `copy_file`, or a
+/// [`folds_case`] probe left behind): never uploaded or synced.
 fn is_partial(name: &str) -> bool {
-    name.ends_with(".swftp-part")
+    name.ends_with(".swftp-part") || name.starts_with(".swftp-case-probe-")
 }
 
 /// A name that can't be shown or sent as text (Linux allows any bytes), as an error message.
@@ -575,7 +576,10 @@ pub fn unique_path(path: &Path) -> PathBuf {
     let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     for n in 1..10_000 {
         let cand = dir.join(format!("{stem} ({n}){ext}"));
-        if !cand.exists() {
+        // A name whose download is still running is taken too: only its partial file exists.
+        let mut part = cand.as_os_str().to_owned();
+        part.push(".swftp-part");
+        if !cand.exists() && !Path::new(&part).exists() {
             return cand;
         }
     }
@@ -804,12 +808,23 @@ mod copy_tests {
         assert_eq!(folds_case(&tmp.join("missing")), cfg!(windows));
     }
 
+    /// "Rename (keep both)" never picks a name another download is still writing: until it
+    /// finishes, only its `.swftp-part` file exists.
+    #[test]
+    fn a_new_name_is_not_one_being_downloaded() {
+        let tmp = scratch("unique-part");
+        std::fs::write(tmp.join("invoice.pdf"), b"x").unwrap();
+        std::fs::write(tmp.join("invoice (1).pdf.swftp-part"), b"partial").unwrap();
+        assert_eq!(unique_path(&tmp.join("invoice.pdf")), tmp.join("invoice (2).pdf"));
+    }
+
     /// An unfinished download's `.swftp-part` file is never uploaded or synced.
     #[test]
     fn partial_downloads_are_never_sent() {
         let tmp = scratch("part-skip");
         std::fs::create_dir_all(tmp.join("d")).unwrap();
         std::fs::write(tmp.join("d").join("big.iso.swftp-part"), b"x").unwrap();
+        std::fs::write(tmp.join("d").join(".swftp-case-probe-0123"), b"").unwrap();
         std::fs::write(tmp.join("d").join("ok.txt"), b"x").unwrap();
         let rels: Vec<String> = walk(&tmp.join("d"), true, &Exclusions::default()).into_iter().map(|i| i.rel).collect();
         assert_eq!(rels, vec!["d".to_string(), "d/ok.txt".to_string()]);

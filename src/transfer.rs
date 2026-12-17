@@ -664,7 +664,9 @@ impl TransferQueue {
     pub fn discard_failed(&mut self, id: Option<u64>) {
         let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.failed).into_iter().partition(|t| id.is_none_or(|id| t.id == id));
         self.failed = keep;
-        for t in gone.iter().filter(|t| t.dir == Direction::Download && t.kind == Kind::File) {
+        // Not while another download of the same file is queued or running: it's using it.
+        let in_use = |p: &Path| self.active.iter().chain(&self.failed).any(|a| a.dir == Direction::Download && a.local == p);
+        for t in gone.iter().filter(|t| t.dir == Direction::Download && t.kind == Kind::File && !in_use(&t.local)) {
             let _ = std::fs::remove_file(part_path(&t.local));
         }
     }
@@ -1807,6 +1809,18 @@ mod tests {
         q.discard_failed(None);
         assert!(!part_path(&dir.join("two")).exists());
         assert!(q.failed.is_empty());
+
+        // The same file queued again and downloading: its partial file is that item's now.
+        let old = item(&mut q, &a, "/three", After::Nothing);
+        let new = item(&mut q, &a, "/three", After::Nothing);
+        for t in q.active.iter_mut() {
+            t.local = dir.join("three");
+        }
+        std::fs::write(part_path(&dir.join("three")), b"partial").unwrap();
+        q.cancel(old);
+        assert!(q.active.iter().any(|t| t.id == new));
+        q.discard_failed(Some(old));
+        assert!(part_path(&dir.join("three")).exists(), "the queued download of the same file keeps it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

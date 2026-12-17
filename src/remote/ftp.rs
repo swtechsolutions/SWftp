@@ -612,9 +612,16 @@ impl RemoteFs for FtpFs {
                 Some(true) => Ok(None),
                 // SIZE not supported (or refused for another reason): the folder listing answers.
                 _ => {
-                    let name = crate::model::rname(path);
-                    let found = self.list(&crate::model::rparent(path)).await.with_context(|| format!("Cannot check whether {path} exists"))?;
-                    Ok(found.into_iter().find(|e| e.name == name))
+                    let (parent, name) = (crate::model::rparent(path), crate::model::rname(path));
+                    match self.list(&parent).await {
+                        Ok(found) => Ok(found.into_iter().find(|e| e.name == name)),
+                        // A folder that doesn't exist yet (an upload into a new folder) holds
+                        // nothing: only a definite "no such folder" says so.
+                        Err(e) => match ftp!(self, self.s.cwd(&parent)) {
+                            Err(c) if !self.dead && size_says_absent(&c) == Some(true) => Ok(None),
+                            _ => Err(e.context(format!("Cannot check whether {path} exists"))),
+                        },
+                    }
                 }
             },
         }
