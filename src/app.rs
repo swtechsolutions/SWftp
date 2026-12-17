@@ -1175,6 +1175,8 @@ impl SwApp {
     /// Opens a file downloaded from a server for viewing or editing. Unlike a local file, it's
     /// never given to a default program that would run it (see [`local::downloaded_opener`]).
     fn open_downloaded_file(&mut self, path: &Path) {
+        // Best effort: a drive without alternate streams (FAT, a network share) can't hold it.
+        let _ = local::mark_from_internet(path);
         match local::downloaded_opener(&self.settings.external_editor, path, cfg!(windows)) {
             local::Opener::Editor | local::Opener::Default => self.open_local_file(path),
             local::Opener::Notepad => {
@@ -3373,6 +3375,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.",
                         "Connecting anyway sends your password and files unencrypted, readable by anyone on the network. If this server normally supports TLS, someone may be interfering with the connection.",
                     );
                     ui.checkbox(&mut pu.apply_all, "Always allow plain FTP for this server");
+                    ui.weak("Scheduled swftp-cli jobs can only connect to this server once this is ticked.");
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Connect without encryption").clicked() {

@@ -209,12 +209,17 @@ pub(crate) fn save_json_at<T: Serialize + ?Sized>(path: &Path, value: &T) -> Res
 /// Creates `dir` if needed and, on Unix, makes it readable only by this user (0700). It holds
 /// saved sites, passwords that couldn't go in the system's password store, logs and edited
 /// files, none of which other users of the computer should see. Elsewhere it only creates it.
+///
+/// Only creating it can fail: a drive without Unix permissions (or a folder owned by someone
+/// else) can't be made private, and saving must still work there.
 pub fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        if let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
+            log::warn!("Could not make {} private: {e}", dir.display());
+        }
     }
     Ok(())
 }
@@ -270,7 +275,8 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        // Best effort, like private_dir: a drive without Unix permissions still saves.
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
     }
     f.write_all(bytes)?;
     f.sync_all()?;

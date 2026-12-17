@@ -197,16 +197,16 @@ pub async fn walk_each(
     Ok(())
 }
 
-/// Everything under `root` as a sync tree, keys relative to `root`. Entries matching `ex` are
-/// skipped (`root` itself is never checked). A folder that can't be listed is `Unreadable`,
-/// except `root`, whose failure is an error. `progress` gets the number of files found so far
-/// after each folder; returning false stops the scan with a "cancelled" error.
 /// A name a server may list as one entry of a folder: not empty, not "." or "..", and without
 /// '/' or NUL. Anything else would be read as a path.
 pub fn is_entry_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
 }
 
+/// Everything under `root` as a sync tree, keys relative to `root`. Entries matching `ex` are
+/// skipped (`root` itself is never checked). A folder that can't be listed is `Unreadable`,
+/// except `root`, whose failure is an error. `progress` gets the number of files found so far
+/// after each folder; returning false stops the scan with a "cancelled" error.
 pub async fn scan_tree(conn: &mut Conn, root: &str, ex: &Exclusions, follow_links: bool, progress: impl FnMut(usize) -> bool) -> Result<crate::sync::Tree> {
     scan_dyn(&mut **conn, root, ex, follow_links, progress).await
 }

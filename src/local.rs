@@ -228,7 +228,46 @@ const RUNS_WHEN_OPENED: &[&str] = &[
     "gadget",
     "settingcontent-ms",
     "desktop",
+    "sh",
+    "chm",
+    "wsc",
+    "sct",
+    "ws",
+    "pyz",
+    "pyzw",
+    "theme",
+    "themepack",
+    "diagcab",
+    "library-ms",
+    "search-ms",
+    "iso",
+    "img",
+    "vhd",
+    "vhdx",
+    "msix",
+    "msixbundle",
+    "appx",
+    "appxbundle",
+    "appinstaller",
+    "xll",
+    "rdp",
+    "jnlp",
 ];
+
+/// Marks a file as downloaded from the internet (the Mark of the Web that browsers add), so
+/// Windows warns before running it, as a second guard behind [`downloaded_opener`]. Does
+/// nothing on other systems.
+pub fn mark_from_internet(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        std::fs::write(PathBuf::from(stream), "[ZoneTransfer]\r\nZoneId=3\r\n")?;
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    Ok(())
+}
 
 /// How to open `path`, downloaded from a server, given the editor set in Settings.
 pub fn downloaded_opener(editor: &str, path: &Path, windows: bool) -> Opener {
@@ -846,9 +885,52 @@ mod opener_tests {
             "y.wsf",
             "z.jar",
             "q.py",
+            "deploy.sh",
+            "help.chm",
+            "c.wsc",
+            "c.sct",
+            "c.ws",
+            "z.pyz",
+            "z.pyzw",
+            "t.theme",
+            "t.themepack",
+            "d.diagcab",
+            "l.library-ms",
+            "s.search-ms",
+            "disk.iso",
+            "disk.img",
+            "disk.vhd",
+            "disk.vhdx",
+            "p.msix",
+            "p.appx",
+            "p.appinstaller",
+            "x.xll",
+            "r.rdp",
+            "j.jnlp",
+            "notes.txt.js",
         ] {
             assert_eq!(downloaded_opener("", Path::new(name), true), Opener::Notepad, "{name} on Windows");
             assert_eq!(downloaded_opener("", Path::new(name), false), Opener::Refuse, "{name} elsewhere");
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod zone_tests {
+    use super::*;
+
+    #[test]
+    fn a_downloaded_file_is_marked_as_coming_from_the_internet() {
+        let dir = std::env::temp_dir().join(format!("swftp-zone-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.js");
+        std::fs::write(&path, "x").unwrap();
+        mark_from_internet(&path).unwrap();
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let zone = std::fs::read_to_string(PathBuf::from(stream)).unwrap();
+        assert!(zone.contains("[ZoneTransfer]") && zone.contains("ZoneId=3"), "{zone}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "x", "the file itself is unchanged");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
