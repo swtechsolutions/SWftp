@@ -31,7 +31,8 @@ Right-click a file or folder for:
 - **Show in file manager** (local files)
 - **Create directory** and **Create new file**
 - **Rename** (<kbd>F2</kbd>). Renaming to a path in another folder moves the file.
-- **Delete** (<kbd>Delete</kbd>). Local files go to the recycle bin unless you turn that off in [Settings](settings.md#interface).
+- **Delete** (<kbd>Delete</kbd>). Local files go to the recycle bin unless you turn that off in [Settings](settings.md#interface). If the recycle bin can't take something (a USB stick or network drive without one, for example), nothing is deleted and SWftp asks whether to delete it permanently instead.
+- **Uploading a folder** leaves out files whose names aren't valid text (possible on Linux, from old systems), and names them in the message log.
 - **File permissions…** (servers that support it): set permissions, for folders also on everything inside them, with a choice of files only, folders only, or both.
 - **Copy path to clipboard:** the full path, or for FTP and SFTP servers a URL such as `sftp://user@example.com/var/www/index.html`
 

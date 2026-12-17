@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::time::{Instant, SystemTime};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -99,6 +99,9 @@ pub struct Transfer {
     /// An earlier attempt passed its checks and started writing its target, so the target
     /// is this transfer's own partial work, not a change made by someone else.
     acted: bool,
+    /// A download's last attempt wrote into its target itself (resuming it), not into a
+    /// partial file beside it: where a resumed attempt finds its data.
+    pub in_place: Arc<AtomicBool>,
 }
 
 impl Transfer {
@@ -119,10 +122,22 @@ impl Transfer {
         let resolved = self.resolved.lock().take();
         self.acted |= resolved.is_some();
         if self.progress.load(Ordering::Relaxed) == 0 {
-            if let Some((local, remote)) = resolved
-                && (local != self.local || remote != self.remote)
-            {
-                self.reuse = Some((local, remote));
+            match resolved {
+                Some((local, remote)) if local != self.local || remote != self.remote => self.reuse = Some((local, remote)),
+                // The attempt got past the overwrite decision on its own target, and opening
+                // it may have emptied it: keep the decision instead of deciding again against
+                // that empty file (which would say "up to date" and leave it empty). A download
+                // that wasn't resuming hasn't touched its target (it writes a partial file
+                // first), so it decides again.
+                Some(_) if self.forced != Some(OverwriteAction::Resume) => {
+                    let resuming = self.resumed_from.load(Ordering::Relaxed) > 0;
+                    if resuming {
+                        self.forced = Some(OverwriteAction::Resume);
+                    } else if self.dir == Direction::Upload {
+                        self.forced = Some(OverwriteAction::Overwrite);
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -199,6 +214,13 @@ pub struct SavedTransfer {
     pub state: SavedState,
     #[serde(default)]
     pub sync: Option<SyncInfo>,
+    /// See [`Transfer::in_place`]. Versions before 0.5.7 always downloaded in place.
+    #[serde(default = "yes")]
+    pub in_place: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// An item as earlier versions wrote it: a list of these, each with its whole site.
@@ -266,6 +288,7 @@ impl From<QueueFileIn> for SavedQueue {
                 forced: t.forced,
                 state: t.state,
                 sync: t.sync,
+                in_place: true,
             });
         }
         q
@@ -473,6 +496,7 @@ impl TransferQueue {
             reuse: None,
             sync: t.sync,
             acted: false,
+            in_place: Arc::new(AtomicBool::new(false)),
         });
         id
     }
@@ -510,6 +534,7 @@ impl TransferQueue {
                 state,
                 // Restored items still re-check their target, but belong to no live run.
                 sync: t.sync.as_ref().map(|s| SyncInfo { run: None, expect: s.expect }),
+                in_place: t.in_place.load(Ordering::Relaxed),
             }
         };
         let mut items = Vec::new();
@@ -564,6 +589,9 @@ impl TransferQueue {
                 remote_mtime: s.remote_mtime,
                 sync: s.sync.map(|s| SyncInfo { run: None, ..s }),
             });
+            if let Some(t) = self.active.last() {
+                t.in_place.store(s.in_place, Ordering::Relaxed);
+            }
             let status = match s.state {
                 SavedState::Queued => continue,
                 SavedState::Failed(m) => Status::Failed(m),
@@ -653,6 +681,18 @@ impl TransferQueue {
         }
     }
 
+    /// Removes one failed or cancelled item (`Some(id)`) or all of them from the queue, with
+    /// the partial file a download left behind for resuming.
+    pub fn discard_failed(&mut self, id: Option<u64>) {
+        let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.failed).into_iter().partition(|t| id.is_none_or(|id| t.id == id));
+        self.failed = keep;
+        // Not while another download of the same file is queued or running: it's using it.
+        let in_use = |p: &Path| self.active.iter().chain(&self.failed).any(|a| a.dir == Direction::Download && a.local == p);
+        for t in gone.iter().filter(|t| t.dir == Direction::Download && t.kind == Kind::File && !in_use(&t.local)) {
+            let _ = std::fs::remove_file(part_path(&t.local));
+        }
+    }
+
     pub fn retry_one(&mut self, id: u64) {
         if let Some(pos) = self.failed.iter().position(|t| t.id == id) {
             let mut t = self.failed.remove(pos);
@@ -685,6 +725,7 @@ impl TransferQueue {
         // directories) need no ordering guarantees. Folder deletes wait for everything
         // queued inside them (see `waits`).
         let mut index = self.take_wait_index();
+        let mut busy: HashSet<(Uuid, String)> = self.active.iter().filter(|t| t.status == Status::Running && t.kind == Kind::File).map(write_key).collect();
         for i in 0..self.active.len() {
             if running >= max {
                 break;
@@ -692,6 +733,10 @@ impl TransferQueue {
             let t = &self.active[i];
             let site_id = t.site.site.id;
             if t.status != Status::Queued || self.waits(i, &mut index) {
+                continue;
+            }
+            // Another item is writing the same file (perhaps under another case): wait for it.
+            if t.kind == Kind::File && !busy.insert(write_key(t)) {
                 continue;
             }
             let site_max = if t.site.site.max_connections > 0 { t.site.site.max_connections as usize } else { max };
@@ -809,6 +854,7 @@ impl TransferQueue {
             expect: t.recheck(),
             sync: t.sync.is_some(),
             delete_to_trash: settings.delete_to_trash,
+            in_place: t.in_place.clone(),
         };
         let pool = self.pool.clone();
         let tx = self.tx.clone();
@@ -983,6 +1029,7 @@ struct Job {
     /// A sync item: report the target's state after a successful file transfer.
     sync: bool,
     delete_to_trash: bool,
+    in_place: Arc<AtomicBool>,
 }
 
 /// A path as compared by [`TransferQueue::waits`]: the remote path, or the local one with
@@ -995,6 +1042,14 @@ fn side_key(t: &Transfer, server: bool) -> String {
         if cfg!(windows) { s.replace('\\', "/").to_lowercase() } else { s.into_owned() }
     };
     s.trim_end_matches('/').to_string()
+}
+
+/// The file an item writes, ignoring case: local files are shared by all sites, remote ones
+/// belong to their site. Two items with the same key may be writing one file (case-insensitive
+/// drives and servers), so they never run at once.
+fn write_key(t: &Transfer) -> (Uuid, String) {
+    let server = t.dir == Direction::Upload;
+    (if server { t.site.site.id } else { Uuid::nil() }, side_key(t, server).to_lowercase())
 }
 
 /// What a sync item finds at its target now.
@@ -1265,6 +1320,17 @@ async fn decide(
     Ok((reply.action, reply.new_name))
 }
 
+/// Where a download is written until it completes: beside its target, so a cancelled, failed
+/// or crashed download never leaves a cut-short file under the real name.
+use crate::local::part_path;
+
+/// Whether the server's file (`now_size`, `now_mtime`) is still the one a partial copy came
+/// from: the size listed when queued, and not changed after the partial copy was last written.
+fn source_unchanged(queued_size: u64, now_size: u64, now_mtime: Option<DateTime<Local>>, partial_mtime: Option<DateTime<Local>>) -> bool {
+    let changed_after = matches!((now_mtime, partial_mtime), (Some(_), Some(_)) if newer(now_mtime, partial_mtime));
+    now_size == queued_size && !changed_after
+}
+
 fn newer(a: Option<DateTime<Local>>, b: Option<DateTime<Local>>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => a.timestamp() > b.timestamp() + 1,
@@ -1298,8 +1364,30 @@ async fn run_with_conn(
             }
             let mut local = job.local.clone();
             let mut offset = 0u64;
+            // Resuming in place: the existing file at the target is continued (the Resume
+            // policy). Otherwise the download goes to a `.swftp-part` file beside it.
+            let mut in_place = false;
+            // A partial file that already holds the whole file: only the move into place is left.
+            let mut complete = false;
+            // Our own earlier attempt was interrupted: continue its data (in its partial file,
+            // or in the target itself if it was resuming that) if the server's file hasn't
+            // changed since, otherwise start over. The overwrite decision was made by that
+            // attempt.
+            let own_resume = job.forced && job.policy == OverwriteAction::Resume;
             if let Some((own, _)) = job.reuse.as_ref().filter(|(l, _)| reusable_local(l)) {
                 local = own.clone();
+            } else if own_resume {
+                let was_in_place = job.in_place.load(Ordering::Relaxed);
+                let data = if was_in_place { local.clone() } else { part_path(&local) };
+                if !job.ctl.ascii
+                    && let Some((psize, pmod)) = local_info(&data)
+                    && psize > 0
+                    && (psize < job.size || (psize == job.size && !was_in_place))
+                    && let Some(now) = conn.stat(&job.remote).await?
+                    && source_unchanged(job.size, now.size, now.modified, pmod)
+                {
+                    (offset, in_place, complete) = (psize, was_in_place, psize == job.size);
+                }
             } else if let Some((lsize, lmod)) = local_info(&local) {
                 let (action, new_name) = decide(
                     job,
@@ -1329,7 +1417,13 @@ async fn run_with_conn(
                         if job.size > 0 && lsize >= job.size {
                             return Ok(Outcome::Skipped("already complete".into()));
                         }
-                        offset = lsize;
+                        // Only onto the same file: one changed on the server since the local
+                        // copy was written is downloaded again instead.
+                        if let Some(now) = conn.stat(&job.remote).await?
+                            && source_unchanged(job.size, now.size, now.modified, lmod)
+                        {
+                            (offset, in_place) = (lsize, true);
+                        }
                     }
                     OverwriteAction::Rename => {
                         local = match new_name {
@@ -1340,8 +1434,30 @@ async fn run_with_conn(
                 }
             }
             job.resumed_from.store(offset, Ordering::Relaxed);
+            job.in_place.store(in_place, Ordering::Relaxed);
             *job.resolved.lock() = Some((local.clone(), job.remote.clone()));
-            conn.download(&job.remote, &local, offset, &job.ctl).await?;
+            let write_to = if in_place { local.clone() } else { part_path(&local) };
+            if !complete && let Err(e) = conn.download(&job.remote, &write_to, offset, &job.ctl).await {
+                // Nothing new arrived: don't leave an empty partial file behind.
+                if !in_place && job.ctl.progress.load(Ordering::Relaxed) == 0 && offset == 0 {
+                    let _ = std::fs::remove_file(&write_to);
+                }
+                return Err(e);
+            }
+            // A resumed download must add up to the file it continued.
+            if offset > 0
+                && !job.ctl.ascii
+                && let Ok(m) = std::fs::metadata(&write_to)
+                && m.len() != job.size
+            {
+                if !in_place {
+                    let _ = std::fs::remove_file(&write_to);
+                }
+                bail!("The resumed download of {} came to {} bytes instead of {}: download it again", job.remote, m.len(), job.size);
+            }
+            if !in_place {
+                crate::local::finish_part(&write_to, &local).with_context(|| format!("Cannot move the finished download to {}", local.display()))?;
+            }
             if job.preserve_times
                 && let Some(t) = job.remote_mtime
                 && let Ok(f) = std::fs::File::options().write(true).open(&local)
@@ -1410,7 +1526,9 @@ async fn run_with_conn(
                         if existing.size >= lmeta.len() {
                             return Ok(Outcome::Skipped("already complete".into()));
                         }
-                        if caps.resume_upload {
+                        // Only onto the same file: a local file changed after the partial copy
+                        // on the server was written is sent again from the start.
+                        if caps.resume_upload && source_unchanged(job.size, lmeta.len(), lmod, existing.modified) {
                             offset = existing.size;
                         }
                     }
@@ -1676,24 +1794,137 @@ mod tests {
         let got = block_on(remote_state_after(conn.as_mut(), "/b/f")).unwrap();
         assert_eq!(got.mtime, Some(t.timestamp() + 7));
     }
+    /// Two items writing names that differ only in case may be writing one file (Windows,
+    /// exFAT/NTFS/SMB drives on Linux, many servers): they must never run at the same time.
+    #[test]
+    fn case_twins_share_a_write_key() {
+        let (a, b) = (params("A"), params("B"));
+        let mut q = TransferQueue::default();
+        let one = item(&mut q, &a, "/Report.txt", After::Nothing);
+        let two = item(&mut q, &b, "/report.txt", After::Nothing);
+        let key = |q: &TransferQueue, id| write_key(q.active.iter().find(|t| t.id == id).unwrap());
+        assert_eq!(key(&q, one), key(&q, two), "downloads to one local file, from any site");
+        for t in q.active.iter_mut() {
+            t.dir = Direction::Upload;
+        }
+        assert_ne!(key(&q, one), key(&q, two), "uploads to different servers");
+        q.active[1].site = a.clone();
+        assert_eq!(key(&q, one), key(&q, two), "uploads to one server");
+    }
+
+    /// Removing a failed or cancelled download from the queue removes its partial file: it can
+    /// no longer be resumed.
+    #[test]
+    fn discarding_a_failed_download_removes_its_partial_file() {
+        let dir = std::env::temp_dir().join(format!("swftp-discard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = params("A");
+        let mut q = TransferQueue::default();
+        let (one, two) = (item(&mut q, &a, "/one", After::Nothing), item(&mut q, &a, "/two", After::Nothing));
+        for t in q.active.iter_mut() {
+            t.local = dir.join(t.remote.trim_start_matches('/'));
+            std::fs::write(part_path(&t.local), b"partial").unwrap();
+            std::fs::write(&t.local, b"the good copy").unwrap();
+        }
+        q.cancel(one);
+        q.cancel(two);
+        q.discard_failed(Some(one));
+        assert!(!part_path(&dir.join("one")).exists(), "its partial file is gone");
+        assert!(dir.join("one").exists(), "the real file is never touched");
+        assert!(part_path(&dir.join("two")).exists(), "another item's partial file stays");
+        q.discard_failed(None);
+        assert!(!part_path(&dir.join("two")).exists());
+        assert!(q.failed.is_empty());
+
+        // The same file queued again and downloading: its partial file is that item's now.
+        let old = item(&mut q, &a, "/three", After::Nothing);
+        let new = item(&mut q, &a, "/three", After::Nothing);
+        for t in q.active.iter_mut() {
+            t.local = dir.join("three");
+        }
+        std::fs::write(part_path(&dir.join("three")), b"partial").unwrap();
+        q.cancel(old);
+        assert!(q.active.iter().any(|t| t.id == new));
+        q.discard_failed(Some(old));
+        assert!(part_path(&dir.join("three")).exists(), "the queued download of the same file keeps it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A partial download is continued only while the server's file is the one it came from:
+    /// same size as when queued, and not changed after the partial file was last written.
+    #[test]
+    fn resume_only_from_an_unchanged_source() {
+        let t = |s: i64| Some(DateTime::<Local>::from(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s as u64)));
+        // Unchanged: same size, last changed before the partial file was written.
+        assert!(source_unchanged(1000, 1000, t(100), t(200)));
+        // Replaced overnight: same size by chance, but changed after the partial file.
+        assert!(!source_unchanged(1000, 1000, t(300), t(200)));
+        // A different size: a different file.
+        assert!(!source_unchanged(1000, 1200, t(100), t(200)));
+        // Times unknown: the size has to do.
+        assert!(source_unchanged(1000, 1000, None, t(200)));
+        assert!(source_unchanged(1000, 1000, t(100), None));
+    }
+
+    #[test]
+    fn a_download_is_written_beside_its_target_until_complete() {
+        assert_eq!(part_path(Path::new("C:/x/report.docx")), PathBuf::from("C:/x/report.docx.swftp-part"));
+    }
+
     fn params(name: &str) -> Arc<ConnectParams> {
         let site = Site { name: name.into(), host: "example.com".into(), fallback_password: Some("hunter2".into()), ..Site::default() };
         Arc::new(ConnectParams { site, password: "hunter2".into() })
     }
 
-    fn item(q: &mut TransferQueue, site: &Arc<ConnectParams>, remote: &str, after: After) -> u64 {
-        q.add(NewTransfer {
+    fn new_item(site: &Arc<ConnectParams>, remote: &str) -> NewTransfer {
+        NewTransfer {
             dir: Direction::Download,
             kind: Kind::File,
             local: PathBuf::from(format!("C:/tmp{remote}")),
             remote: remote.into(),
             size: 42,
             site: site.clone(),
-            after,
+            after: After::Nothing,
             forced: None,
             remote_mtime: None,
             sync: None,
-        })
+        }
+    }
+
+    fn item(q: &mut TransferQueue, site: &Arc<ConnectParams>, remote: &str, after: After) -> u64 {
+        q.add(NewTransfer { after, ..new_item(site, remote) })
+    }
+
+    /// Where an interrupted download's data is (its target itself, or a partial file beside
+    /// it) survives a restart. Queues saved by versions before partial files always wrote in
+    /// place, so their items continue the target itself.
+    #[test]
+    fn where_a_download_was_writing_survives_a_restart() {
+        let a = params("A");
+        let mut q = TransferQueue::default();
+        let in_place = item(&mut q, &a, "/in-place", After::Nothing);
+        let part = item(&mut q, &a, "/part", After::Nothing);
+        for t in q.active.iter_mut() {
+            t.status = Status::Running;
+            t.progress.store(10, Ordering::Relaxed);
+            t.in_place.store(t.id == in_place, Ordering::Relaxed);
+        }
+        let saved = q.snapshot();
+        let json = serde_json::to_string(&saved).unwrap();
+        let mut back = TransferQueue::default();
+        back.restore(serde_json::from_str(&json).unwrap(), |_| a.clone());
+        let flags: Vec<bool> = back.active.iter().map(|t| t.in_place.load(Ordering::Relaxed)).collect();
+        assert_eq!(flags, [true, false], "{json}");
+        let _ = part;
+
+        // An item saved by 0.5.6 or earlier has no such field.
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for i in v["items"].as_array_mut().unwrap() {
+            i.as_object_mut().unwrap().remove("in_place");
+        }
+        let mut old = TransferQueue::default();
+        old.restore(serde_json::from_value(v).unwrap(), |_| a.clone());
+        assert!(old.active.iter().all(|t| t.in_place.load(Ordering::Relaxed)));
     }
 
     fn sync_item(q: &mut TransferQueue, site: &Arc<ConnectParams>, dir: Direction, kind: Kind, paths: (&str, &str), expect: Expect) -> u64 {
@@ -2075,12 +2306,30 @@ mod tests {
         assert_eq!(t.reuse, Some((own, "/renamed".into())), "remembers its own renamed target");
         assert_eq!((&t.local, t.forced), (&original, None), "but doesn't force an overwrite of it");
 
-        // nothing written to the original target: unchanged
+        // Nothing written, but an upload had decided to overwrite its target (and may have
+        // emptied it): the retry keeps that decision. Deciding again against its own empty
+        // target would report "up to date" or "target exists" and leave the file empty.
+        let up = q.add(NewTransfer { dir: Direction::Upload, ..new_item(&a, "/plain-up") });
+        let t = q.active.iter_mut().find(|t| t.id == up).unwrap();
+        *t.resolved.lock() = Some((t.local.clone(), t.remote.clone()));
+        t.prepare_resume();
+        assert_eq!((t.forced, &t.reuse), (Some(OverwriteAction::Overwrite), &None));
+
+        // A download never touches its target before it completes, so the next attempt decides
+        // again: a file that appeared there meanwhile still gets the prompt or rules.
         let plain = item(&mut q, &a, "/plain", After::Nothing);
         let t = q.active.iter_mut().find(|t| t.id == plain).unwrap();
         *t.resolved.lock() = Some((t.local.clone(), t.remote.clone()));
         t.prepare_resume();
         assert_eq!((t.forced, &t.reuse), (None, &None));
+
+        // An attempt that was resuming (from an offset) keeps resuming.
+        let resuming = item(&mut q, &a, "/resuming", After::Nothing);
+        let t = q.active.iter_mut().find(|t| t.id == resuming).unwrap();
+        *t.resolved.lock() = Some((t.local.clone(), t.remote.clone()));
+        t.resumed_from.store(500, Ordering::Relaxed);
+        t.prepare_resume();
+        assert_eq!(t.forced, Some(OverwriteAction::Resume));
     }
 
     /// A renamed target from a failed attempt is only reused while nobody has put data in it.

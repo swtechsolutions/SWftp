@@ -336,7 +336,7 @@ fn sync_job(
     };
 
     // Plan, as the app does: two-way never deletes by the "delete" option.
-    let prepared = sync_run::prepare(site, &local_root, remote_root, job.options.effective(), local, remote);
+    let prepared = sync_run::prepare(site, &local_root, remote_root, job.options.effective(), local, remote, !dry_run);
     if let (Some(path), Some(why)) = (&prepared.record_path, &prepared.record_problem) {
         out.error(&cli::unreadable_record_warning(&path.display().to_string(), why, dry_run));
     }
@@ -400,6 +400,8 @@ fn sync_job(
             if let Err(e) = run.save_now() {
                 out.error(&e);
             }
+            // A later run starts these over, so their partial files would only take up room.
+            queue.discard_failed(None);
             close_pool(rt, &queue);
             out.say(&format!("Stopped after {} of {} item(s)", run.done(), run.total()));
             return 2;
@@ -421,6 +423,7 @@ fn sync_job(
         out.error(&e);
         save_error = true;
     }
+    queue.discard_failed(None);
     close_pool(rt, &queue);
 
     let rels = |f: fn(&Action) -> bool| -> Vec<String> { prepared.plan.items.iter().filter(|i| f(&i.action)).map(|i| i.rel.clone()).collect() };

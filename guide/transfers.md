@@ -37,6 +37,15 @@ Uploads and downloads each have their own default, set in [Settings → Transfer
 
 Interrupted transfers can continue where they stopped instead of starting over: uploads and downloads over FTP and SFTP, and downloads from S3. (FTP [ASCII transfers](connecting.md#ascii-and-binary-transfers) always start over.)
 
+- **A download is written to a `.swftp-part` file** beside its target, and only replaces the real file once it's complete. A cancelled, failed or interrupted download never leaves a cut-short file under the real name, and an existing file stays as it was until then. (Very long file names get a short partial name starting with a dot instead.)
+- **The finished file takes the old one's place as if it had been written into it:** a link keeps pointing at the updated file, and the file keeps its permissions on Linux (so a script stays executable) and its hidden attribute on Windows. If another program has the file open, SWftp tries again for a moment, and a retry moves the finished download into place without downloading it again.
+- **A transfer only resumes onto the same file.** If the file being transferred has changed since the partial copy was made, it starts again from the beginning.
+- **Removing a failed or cancelled download** from the queue also removes its `.swftp-part` file. Scheduled syncs (`swftp-cli`) remove theirs at the end of each run, since the next run starts those files over.
+
+## Names that differ only in case
+
+`Report.txt` and `report.txt` are two files on most Linux servers, but one file on Windows and on many drives and servers. SWftp never transfers two such files at the same time, and when you download a folder to a place that can't keep both, the second one is left out and named in the message log.
+
 ## Speed limits
 
 Limit download and upload speed, in KiB/s, in [Settings → Transfers](settings.md#speed-limits). **Transfer → Speed limits enabled** turns them on and off quickly.

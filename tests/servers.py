@@ -80,6 +80,9 @@ class Sftp(paramiko.SFTPServerInterface):
         try:
             return paramiko.SFTPAttributes.from_stat(os.stat(self._p(path)))
         except OSError as e:
+            # Some servers answer "failure" instead of "no such file" for a missing file.
+            if "/quirky-" in path:
+                return paramiko.SFTP_FAILURE
             return paramiko.SFTPServer.convert_errno(e.errno)
 
     lstat = stat
