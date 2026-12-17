@@ -497,6 +497,12 @@ fn guard_for(c: &GuardCounts, del_local: usize, del_remote: usize) -> Option<Gua
 }
 
 pub fn build_plan(local: &Tree, remote: &Tree, record: Option<&Record>, opts: SyncOptions, fold_case: bool) -> Plan {
+    build_plan_with(local, remote, record, opts, fold_case, false)
+}
+
+/// [`build_plan`], told whether the server is known to tell names apart by case (S3). A server
+/// whose files already include names differing only in case is taken to as well.
+pub fn build_plan_with(local: &Tree, remote: &Tree, record: Option<&Record>, opts: SyncOptions, fold_case: bool, server_tells_case: bool) -> Plan {
     let two_way = opts.mode == SyncMode::TwoWay;
     let upload = opts.mode == SyncMode::Upload;
     let lidx = index(local, fold_case);
@@ -526,8 +532,11 @@ pub fn build_plan(local: &Tree, remote: &Tree, record: Option<&Record>, opts: Sy
 
     // Without folding, names that differ only in case on one side (and folders holding them)
     // are still twins: the other side may not tell them apart (a Windows server, an exFAT or
-    // SMB drive), so synced, they could become one file there.
-    let twins: HashSet<String> = if fold_case { HashSet::new() } else { case_twins(local).into_iter().chain(case_twins(remote)).collect() };
+    // SMB drive), so synced, they could become one file there. Not when the server is known
+    // to tell them apart: then both sides do.
+    let remote_twins = if fold_case { HashSet::new() } else { case_twins(remote) };
+    let both_tell_case = !fold_case && (server_tells_case || !remote_twins.is_empty());
+    let twins: HashSet<String> = if fold_case || both_tell_case { HashSet::new() } else { case_twins(local) };
 
     let mut plan = Plan { fold_case, ..Plan::default() };
     // Paths under these get no item at all.
@@ -1053,17 +1062,23 @@ mod tests {
     /// next run would "delete" the other.
     #[test]
     fn case_twins_cant_sync_even_when_case_matters_here() {
-        let r = tree(&[("a.txt", fnode(1, 1)), ("A.txt", fnode(1, 1)), ("Docs/x", fnode(1, 1)), ("docs/y", fnode(1, 1)), ("b.txt", fnode(1, 1))]);
-        let p = build_plan(&Tree::new(), &r, None, opts(SyncMode::TwoWay, false), false);
-        let clash = |k: &str| p.items.iter().any(|i| i.rel == k && i.action == Action::CantSync(CantSync::CaseClash));
-        assert!(clash("a.txt") && clash("A.txt"), "{:?}", acts(&p));
-        assert!(clash("Docs") || clash("Docs/x"), "{:?}", acts(&p));
-        assert!(!p.items.iter().any(|i| i.rel.ends_with("/x") && i.action == Action::Download), "{:?}", acts(&p));
-        assert!(p.items.iter().any(|i| i.rel == "b.txt" && i.action == Action::Download), "{:?}", acts(&p));
-        // The same on the local side.
-        let l = tree(&[("a.txt", fnode(1, 1)), ("A.txt", fnode(1, 1))]);
+        // Local names that differ only in case, and a server that may not tell them apart
+        // (nothing says it does): they could become one file there, so they aren't synced.
+        let l = tree(&[("a.txt", fnode(1, 1)), ("A.txt", fnode(1, 1)), ("Docs/x", fnode(1, 1)), ("docs/y", fnode(1, 1)), ("b.txt", fnode(1, 1))]);
         let p = build_plan(&l, &Tree::new(), None, opts(SyncMode::TwoWay, false), false);
-        assert!(p.items.iter().all(|i| i.action == Action::CantSync(CantSync::CaseClash)), "{:?}", acts(&p));
+        let clash = |p: &Plan, k: &str| p.items.iter().any(|i| i.rel == k && i.action == Action::CantSync(CantSync::CaseClash));
+        assert!(clash(&p, "a.txt") && clash(&p, "A.txt"), "{:?}", acts(&p));
+        assert!(clash(&p, "Docs") || clash(&p, "Docs/x"), "{:?}", acts(&p));
+        assert!(!p.items.iter().any(|i| i.rel.ends_with("/x") && i.action == Action::Upload), "{:?}", acts(&p));
+        assert!(p.items.iter().any(|i| i.rel == "b.txt" && i.action == Action::Upload), "{:?}", acts(&p));
+        // A server known to tell them apart (S3): synced like any other names.
+        let p = build_plan_with(&l, &Tree::new(), None, opts(SyncMode::TwoWay, false), false, true);
+        assert!(p.items.iter().all(|i| i.action == Action::Upload || i.action == Action::MkdirRemote), "{:?}", acts(&p));
+        assert!(p.items.iter().any(|i| i.rel == "A.txt") && p.items.iter().any(|i| i.rel == "a.txt"));
+        // A server that already holds such names tells them apart too.
+        let r = tree(&[("a.txt", fnode(1, 1)), ("A.txt", fnode(1, 1))]);
+        let p = build_plan(&l, &r, None, opts(SyncMode::TwoWay, false), false);
+        assert!(!p.items.iter().any(|i| i.action == Action::CantSync(CantSync::CaseClash)), "{:?}", acts(&p));
     }
 
     #[test]

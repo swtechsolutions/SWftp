@@ -255,6 +255,20 @@ impl RemoteFs for SftpFs {
         match self.sftp.metadata(path).await {
             Ok(m) => Ok(Some(attrs_to_entry(rname(path).to_string(), &m, None))),
             Err(e) if sftp_absent(&e) => Ok(None),
+            // Some servers answer "failure" (or similar) for a missing file: the folder
+            // listing decides. A connection problem says nothing, so it stays an error.
+            Err(e @ russh_sftp::client::error::Error::Status(_)) => {
+                let parent = crate::model::rparent(path);
+                match self.sftp.read_dir(&parent).await {
+                    Ok(rd) => match rd.into_iter().find(|x| x.file_name() == rname(path)) {
+                        Some(x) => Ok(Some(attrs_to_entry(x.file_name(), &x.metadata(), None))),
+                        None => Ok(None),
+                    },
+                    // A folder that doesn't exist yet holds nothing.
+                    Err(d) if sftp_absent(&d) => Ok(None),
+                    Err(_) => Err(anyhow!("Cannot check whether {path} exists: {e}")),
+                }
+            }
             Err(e) => Err(anyhow!("Cannot check whether {path} exists: {e}")),
         }
     }

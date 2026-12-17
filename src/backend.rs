@@ -465,6 +465,16 @@ impl LazyFile {
     pub async fn finish(&mut self) -> std::io::Result<()> {
         self.file()?.flush().await
     }
+
+    /// Takes back what this download wrote: the file is cut back to where it started (a
+    /// resumed file keeps what it had before). A file this download created is left empty.
+    pub async fn abandon(&mut self) -> std::io::Result<()> {
+        if let Some(mut f) = self.file.take() {
+            f.flush().await?;
+            f.set_len(self.offset).await?;
+        }
+        Ok(())
+    }
 }
 
 fn open_for_download(path: &std::path::Path, offset: u64) -> std::io::Result<std::fs::File> {
@@ -592,6 +602,22 @@ mod tests {
 
     fn ctl() -> TransferCtl {
         TransferCtl { progress: Arc::new(AtomicU64::new(0)), cancel: Arc::new(AtomicBool::new(false)), limiter: None, ascii: false }
+    }
+
+    /// A resume the server answered with the whole file (S3 servers that ignore Range): what
+    /// it wrote after the resume point is taken back, so the file is as it was before.
+    #[test]
+    fn an_unwanted_resume_is_taken_back() {
+        let dir = lazy_dir();
+        let p = dir.join("x.bin");
+        std::fs::write(&p, b"first half").unwrap();
+        rt().block_on(async {
+            let mut f = LazyFile::new(&p, 10);
+            f.write_all(b"THE WHOLE FILE AGAIN").await.unwrap();
+            f.abandon().await.unwrap();
+        });
+        assert_eq!(std::fs::read(&p).unwrap(), b"first half");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -327,12 +327,7 @@ impl RemoteFs for S3Fs {
         let mut w = ProgressWriter::new(&mut file, ctl.clone());
         let get = async {
             if offset > 0 {
-                let status = bucket.get_object_range_to_writer(&key, offset, None, &mut w).await.map_err(s3err)?;
-                // 200 instead of 206: the server sent the whole object, not the rest of it.
-                if !range_honoured(status) {
-                    bail!("The server can't resume downloads (it sent the whole file): download it again");
-                }
-                Ok(status)
+                bucket.get_object_range_to_writer(&key, offset, None, &mut w).await.map_err(s3err)
             } else {
                 bucket.get_object_to_writer(&key, &mut w).await.map_err(s3err)
             }
@@ -341,7 +336,13 @@ impl RemoteFs for S3Fs {
         if ctl.cancelled() {
             bail!(crate::backend::Cancelled);
         }
-        r?;
+        // 200 instead of 206: the server sent the whole object, not the rest of it. The
+        // library reports the status only after writing it all, so take that back.
+        let status = r?;
+        if offset > 0 && !range_honoured(status) {
+            file.abandon().await?;
+            bail!("The server can't resume downloads (it sent the whole file): download it again");
+        }
         file.finish().await?;
         Ok(())
     }

@@ -377,3 +377,75 @@ fn sync_queue_items() {
     });
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// An interrupted download continues its own data: a partial file that is already complete
+/// is moved into place without downloading again, and a download that was resuming its target
+/// itself (the Resume policy, or a queue saved by an older version) continues that target
+/// instead of starting over. A target that isn't the download's own is never appended to.
+#[test]
+#[ignore]
+fn interrupted_downloads_continue_their_own_data() {
+    use swftp::transfer::{SavedQueue, SavedState, SavedTransfer};
+    let Ok(addr) = std::env::var("SWFTP_SFTP") else {
+        println!("SWFTP_SFTP not set; skipping");
+        return;
+    };
+    let (_rt, be, params) = connect_setup(&addr, Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let settings = Settings::default();
+    let tmp = std::env::temp_dir().join(format!("swftp-qr-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let data: Vec<u8> = (0..200_000u32).map(|x| (x % 251) as u8).collect();
+    let src = tmp.join("src.bin");
+    std::fs::write(&src, &data).unwrap();
+    let remote = format!("/qr-{}.bin", uuid::Uuid::new_v4().simple());
+    let mut q = TransferQueue::default();
+    q.add(NewTransfer {
+        dir: Direction::Upload,
+        kind: Kind::File,
+        local: src,
+        remote: remote.clone(),
+        size: data.len() as u64,
+        site: params.clone(),
+        after: After::Nothing,
+        forced: None,
+        remote_mtime: None,
+        sync: None,
+    });
+    run_queue(&mut q, &be, &settings);
+    assert!(q.failed.is_empty());
+    std::thread::sleep(Duration::from_millis(1100)); // local files written after the upload
+
+    let complete = tmp.join("complete.bin");
+    std::fs::write(local::part_path(&complete), &data).unwrap();
+    let in_place = tmp.join("in-place.bin");
+    std::fs::write(&in_place, &data[..80_000]).unwrap();
+    let not_ours = tmp.join("not-ours.bin");
+    std::fs::write(&not_ours, b"someone else's file").unwrap();
+    let saved = |local: &Path, in_place| SavedTransfer {
+        dir: Direction::Download,
+        kind: Kind::File,
+        local: local.to_path_buf(),
+        remote: remote.clone(),
+        size: data.len() as u64,
+        site: params.site.id,
+        remote_mtime: None,
+        forced: Some(OverwriteAction::Resume),
+        state: SavedState::Queued,
+        sync: None,
+        in_place,
+    };
+    let mut q = TransferQueue::default();
+    let items = vec![saved(&complete, false), saved(&in_place, true), saved(&not_ours, false)];
+    q.restore(SavedQueue { sites: vec![params.site.clone()], items }, |_| params.clone());
+    run_queue(&mut q, &be, &settings);
+    assert!(q.failed.is_empty(), "failed: {:?}", q.failed.iter().map(|t| (&t.local, &t.status)).collect::<Vec<_>>());
+    let got = |p: &Path| q.finished.iter().find(|t| t.local == p).map(|t| t.progress.load(std::sync::atomic::Ordering::Relaxed)).unwrap();
+    for p in [&complete, &in_place, &not_ours] {
+        assert_eq!(std::fs::read(p).unwrap(), data, "{}", p.display());
+        assert!(!local::part_path(p).exists(), "{}", p.display());
+    }
+    assert_eq!(got(&complete), 0, "the complete partial file is not downloaded again");
+    assert_eq!(got(&in_place), 120_000, "the target itself is continued");
+    assert_eq!(got(&not_ours), data.len() as u64, "downloaded in full and replaced");
+    let _ = std::fs::remove_dir_all(&tmp);
+}

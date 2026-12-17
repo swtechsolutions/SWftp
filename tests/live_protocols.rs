@@ -542,3 +542,28 @@ fn ftp_latin1_charset() {
         println!("FTP Latin-1 file names OK");
     });
 }
+
+/// A server that answers "failure" instead of "no such file" for a missing file: the folder
+/// listing decides, so new files can still be uploaded and nothing existing is overwritten.
+#[test]
+#[ignore]
+fn sftp_missing_file_reported_as_failure() {
+    let Ok(addr) = std::env::var("SWFTP_SFTP") else {
+        println!("SWFTP_SFTP not set; skipping");
+        return;
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let be = backend(&rt);
+    rt.block_on(async {
+        let mut c = remote::connect(&ConnectParams { site: site(Protocol::Sftp, &addr), password: "test".into() }, &be).await.unwrap();
+        let dir = format!("/quirky-{}", uuid::Uuid::new_v4().simple());
+        assert!(c.stat(&rjoin(&dir, "x")).await.unwrap().is_none(), "a missing folder holds nothing");
+        c.mkdir(&dir).await.unwrap();
+        assert!(c.stat(&rjoin(&dir, "new.txt")).await.unwrap().is_none(), "a missing file is absent");
+        let tmp = std::env::temp_dir().join(format!("swftp-quirk-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&tmp, b"hello").unwrap();
+        c.upload(&tmp, &rjoin(&dir, "new.txt"), 0, &ctl()).await.unwrap();
+        assert_eq!(c.stat(&rjoin(&dir, "new.txt")).await.unwrap().map(|e| e.size), Some(5));
+        let _ = std::fs::remove_file(&tmp);
+    });
+}

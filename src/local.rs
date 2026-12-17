@@ -1,5 +1,6 @@
 //! Local filesystem helpers for the left-hand pane.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -302,7 +303,76 @@ pub fn walk(root: &Path, show_hidden: bool, ex: &Exclusions) -> Vec<LocalItem> {
 /// SWftp's own temporary files (an unfinished download or copy, see `copy_file`, or a
 /// [`folds_case`] probe left behind): never uploaded or synced.
 fn is_partial(name: &str) -> bool {
-    name.ends_with(".swftp-part") || name.starts_with(".swftp-case-probe-")
+    name.ends_with(PART) || name.starts_with(".swftp-case-probe-")
+}
+
+/// The ending of a partial file (an unfinished download or copy).
+const PART: &str = ".swftp-part";
+
+/// Where an unfinished download or copy of `target` is written: beside it, so it is renamed
+/// into place on the same drive. A name too long to take the ending (most drives allow 255
+/// bytes on Linux, 255 characters on Windows) gets a short name made from it instead.
+pub fn part_path(target: &Path) -> PathBuf {
+    let name = target.file_name().unwrap_or_default();
+    #[cfg(windows)]
+    let len = std::os::windows::ffi::OsStrExt::encode_wide(name).count();
+    #[cfg(not(windows))]
+    let len = std::os::unix::ffi::OsStrExt::as_bytes(name).len();
+    if len + PART.len() <= 255 {
+        let mut s = target.as_os_str().to_owned();
+        s.push(PART);
+        return PathBuf::from(s);
+    }
+    // FNV-1a: stable across runs and versions, so a later attempt finds the same file.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.as_encoded_bytes() {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    target.with_file_name(format!(".{h:016x}{PART}"))
+}
+
+/// Move a finished partial file into its target's place, as writing into the target would
+/// have: through a link to the file it points at, keeping an existing file's permissions
+/// (Linux) or hidden and system attributes (Windows). A target that another program holds
+/// open (Windows) is retried for a moment before giving up.
+pub fn finish_part(part: &Path, target: &Path) -> std::io::Result<()> {
+    let is_link = std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink());
+    // A link whose file is gone is replaced like a missing file.
+    let dest = if is_link { std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf()) } else { target.to_path_buf() };
+    if let Ok(old) = std::fs::metadata(&dest) {
+        #[cfg(unix)]
+        let _ = std::fs::set_permissions(part, old.permissions());
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, SetFileAttributesW};
+            let keep = old.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+            if keep != 0
+                && let Ok(m) = std::fs::metadata(part)
+            {
+                let w: Vec<u16> = part.as_os_str().encode_wide().chain([0]).collect();
+                // SAFETY: `w` is a NUL-terminated path that outlives the call.
+                unsafe { SetFileAttributesW(w.as_ptr(), m.file_attributes() | keep) };
+            }
+        }
+    }
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(part, &dest) {
+            Ok(()) => return Ok(()),
+            // A link to another drive: copy across instead.
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                std::fs::copy(part, &dest)?;
+                return std::fs::remove_file(part);
+            }
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// A name that can't be shown or sent as text (Linux allows any bytes), as an error message.
@@ -415,9 +485,17 @@ pub fn scan_tree(root: &Path, ex: &Exclusions, cancel: &std::sync::atomic::Atomi
                 }
             };
             // A name that isn't text can't be matched with the other side: the folder can't be
-            // trusted (absent, the other side's copy would look deleted).
+            // trusted (absent, the other side's copy would look deleted). At the top of the
+            // sync folder, where that would stop the whole sync, only the name itself is
+            // blocked, under its Latin-1 reading (the usual source of such names): a server
+            // file of that name is never deleted or replaced either.
             let Some(name) = item.file_name().to_str().map(str::to_string) else {
-                bad = Some(std::io::Error::other(not_text(&item.path())));
+                if rel.is_empty() {
+                    let latin1: String = item.file_name().as_encoded_bytes().iter().map(|&c| char::from(c)).collect();
+                    tree.insert(latin1, Node::Unreadable);
+                } else {
+                    bad = Some(std::io::Error::other(not_text(&item.path())));
+                }
                 continue;
             };
             if ex.is_excluded(&name) || is_partial(&name) {
@@ -517,7 +595,9 @@ pub fn copy_into(paths: &[PathBuf], dir: &Path, ex: &Exclusions) -> (usize, Vec<
             continue;
         }
         // `walk` lists each folder before its contents, with paths relative to `src`'s parent.
-        for item in walk(src, true, ex) {
+        let (items, left_out) = walk_reporting(src, true, ex);
+        errors.extend(left_out);
+        for item in items {
             let target = match item.rel.split_once('/') {
                 Some((_, rel)) => dst.join(rel),
                 None => dst.clone(),
@@ -535,10 +615,8 @@ pub fn copy_into(paths: &[PathBuf], dir: &Path, ex: &Exclusions) -> (usize, Vec<
 /// Copy a file under a temporary name and rename it when complete, so a copy cut short (the
 /// app closed, the disk filled up) never leaves a truncated file under the real name.
 fn copy_file(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let mut part = dst.as_os_str().to_owned();
-    part.push(".swftp-part");
-    let part = PathBuf::from(part);
-    let res = std::fs::copy(src, &part).and_then(|_| std::fs::rename(&part, dst));
+    let part = part_path(dst);
+    let res = std::fs::copy(src, &part).and_then(|_| finish_part(&part, dst));
     if res.is_err() {
         let _ = std::fs::remove_file(&part);
     }
@@ -546,16 +624,36 @@ fn copy_file(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 /// Whether names in `dir` are matched ignoring case (Windows, and exFAT, FAT, NTFS or SMB
-/// drives on Linux): found by creating a probe file and looking for it under another case.
-/// If `dir` can't be written to, the system's usual answer.
-pub fn folds_case(dir: &Path) -> bool {
+/// drives on Linux). Answered from `names` (some of what `dir` holds) when one has letters:
+/// two that differ only in case mean no; otherwise whether the name in another case is found.
+/// Only without such a name, and if `may_write`, is a probe file created to look for (a dry run
+/// passes false). Otherwise, or if `dir` can't be written to, the system's usual answer.
+pub fn folds_case<'a>(dir: &Path, names: impl IntoIterator<Item = &'a str>, may_write: bool) -> bool {
+    let names: HashSet<&str> = names.into_iter().take(10_000).collect();
+    let mut lower = HashSet::new();
+    if names.iter().any(|n| !lower.insert(n.to_lowercase())) {
+        return false;
+    }
+    if let Some(name) = names.iter().find(|n| n.to_uppercase() != n.to_lowercase()) {
+        let other = if name.to_uppercase() != **name { name.to_uppercase() } else { name.to_lowercase() };
+        return std::fs::symlink_metadata(dir.join(other)).is_ok();
+    }
+    if !may_write {
+        return cfg!(windows);
+    }
     let name = format!(".swftp-case-probe-{}", uuid::Uuid::new_v4().simple());
     let probe = dir.join(&name);
     if std::fs::File::create_new(&probe).is_err() {
         return cfg!(windows);
     }
     let folds = dir.join(name.to_uppercase()).exists();
-    let _ = std::fs::remove_file(&probe);
+    // A scanner briefly holding the new file can make the first removal fail.
+    for _ in 0..5 {
+        if std::fs::remove_file(&probe).is_ok() || !probe.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     folds
 }
 
@@ -577,9 +675,7 @@ pub fn unique_path(path: &Path) -> PathBuf {
     for n in 1..10_000 {
         let cand = dir.join(format!("{stem} ({n}){ext}"));
         // A name whose download is still running is taken too: only its partial file exists.
-        let mut part = cand.as_os_str().to_owned();
-        part.push(".swftp-part");
-        if !cand.exists() && !Path::new(&part).exists() {
+        if !cand.exists() && !part_path(&cand).exists() {
             return cand;
         }
     }
@@ -802,10 +898,21 @@ mod copy_tests {
     #[test]
     fn case_folding_is_detected_per_folder() {
         let tmp = scratch("fold-probe");
-        assert_eq!(folds_case(&tmp), cfg!(windows));
+        assert_eq!(folds_case(&tmp, [], true), cfg!(windows));
         assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "the probe file is removed");
         // A folder that can't be written to: the system's usual answer.
-        assert_eq!(folds_case(&tmp.join("missing")), cfg!(windows));
+        assert_eq!(folds_case(&tmp.join("missing"), [], true), cfg!(windows));
+        // Not allowed to write (a dry run): nothing is created.
+        assert_eq!(folds_case(&tmp, [], false), cfg!(windows));
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+        // A name already there answers it without writing anything.
+        std::fs::write(tmp.join("Report.txt"), b"x").unwrap();
+        let before = std::fs::metadata(&tmp).unwrap().modified().unwrap();
+        assert_eq!(folds_case(&tmp, ["Report.txt"], true), cfg!(windows));
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 1, "nothing written");
+        assert_eq!(std::fs::metadata(&tmp).unwrap().modified().unwrap(), before);
+        // Two names differing only in case can only be in a folder that tells them apart.
+        assert!(!folds_case(&tmp, ["Report.txt", "report.txt"], true));
     }
 
     /// "Rename (keep both)" never picks a name another download is still writing: until it
@@ -816,6 +923,84 @@ mod copy_tests {
         std::fs::write(tmp.join("invoice.pdf"), b"x").unwrap();
         std::fs::write(tmp.join("invoice (1).pdf.swftp-part"), b"partial").unwrap();
         assert_eq!(unique_path(&tmp.join("invoice.pdf")), tmp.join("invoice (2).pdf"));
+    }
+
+    /// A finished download replaces its target the way writing into it would have: a link
+    /// keeps pointing at the updated file, and the file keeps its permissions (Linux) or its
+    /// hidden attribute (Windows).
+    #[test]
+    fn a_finished_partial_file_takes_the_targets_place() {
+        let tmp = std::env::temp_dir().join(format!("swftp-finish-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        // No target yet.
+        let new = tmp.join("new.txt");
+        std::fs::write(part_path(&new), b"fresh").unwrap();
+        finish_part(&part_path(&new), &new).unwrap();
+        assert_eq!(std::fs::read(&new).unwrap(), b"fresh");
+        assert!(!part_path(&new).exists());
+
+        let script = tmp.join("deploy.sh");
+        std::fs::write(&script, b"old").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        #[cfg(windows)]
+        set_hidden(&script);
+        std::fs::write(part_path(&script), b"new").unwrap();
+        finish_part(&part_path(&script), &script).unwrap();
+        assert_eq!(std::fs::read(&script).unwrap(), b"new");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o750);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            assert_ne!(std::fs::metadata(&script).unwrap().file_attributes() & 2, 0, "still hidden");
+        }
+
+        #[cfg(unix)]
+        {
+            let real = tmp.join("real.conf");
+            let link = tmp.join("link.conf");
+            std::fs::write(&real, b"old").unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            std::fs::write(part_path(&link), b"new").unwrap();
+            finish_part(&part_path(&link), &link).unwrap();
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "still a link");
+            assert_eq!(std::fs::read(&real).unwrap(), b"new", "the file it points to is updated");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(windows)]
+    fn set_hidden(p: &Path) {
+        use std::os::windows::ffi::OsStrExt;
+        let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+        unsafe { windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(w.as_ptr(), 2) };
+    }
+
+    /// A name near the drive's length limit gets a short partial name in the same folder,
+    /// the same one every time (so a download can resume it), still never uploaded.
+    #[test]
+    fn a_long_name_gets_a_short_partial_name() {
+        let tmp = std::env::temp_dir().join(format!("swftp-longpart-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let long = tmp.join(format!("{}.bin", "a".repeat(250)));
+        let part = part_path(&long);
+        assert_eq!(part.parent(), long.parent());
+        let pname = part.file_name().unwrap().to_string_lossy().to_string();
+        assert!(pname.len() < 64 && pname.ends_with(".swftp-part"), "{pname}");
+        assert_eq!(part, part_path(&long), "the same name every time");
+        assert_ne!(part, part_path(&tmp.join(format!("{}.bim", "a".repeat(250)))), "different files differ");
+        std::fs::write(&part, b"partial").expect("the partial file can be created");
+        assert!(is_partial(&pname));
+        // Short names keep the readable form.
+        assert_eq!(part_path(Path::new("C:/x/report.docx")), PathBuf::from("C:/x/report.docx.swftp-part"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// An unfinished download's `.swftp-part` file is never uploaded or synced.
@@ -865,6 +1050,18 @@ mod copy_tests {
         let t = scan_tree(&tmp, &Exclusions::default(), &std::sync::atomic::AtomicBool::new(false)).unwrap();
         assert_eq!(t["d"], crate::sync::Node::Unreadable, "{t:?}");
         assert!(t.keys().all(|k| !k.contains('\u{FFFD}')), "{t:?}");
+
+        // At the top of a sync folder it can't make the whole scan fail: that one name can't
+        // be synced (nor anything on the server it may be), the rest still can.
+        let t = scan_tree(&tmp.join("d"), &Exclusions::default(), &std::sync::atomic::AtomicBool::new(false)).expect("the scan works");
+        assert!(matches!(t["ok.txt"], crate::sync::Node::File(_)), "{t:?}");
+        assert_eq!(t["caf\u{e9}.txt"], crate::sync::Node::Unreadable, "{t:?}");
+        // Copying the folder locally reports it instead of leaving it out silently.
+        let dest = tmp.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let (copied, errors) = copy_into(&[tmp.join("d")], &dest, &Exclusions::default());
+        assert_eq!(copied, 1);
+        assert_eq!(errors.len(), 1, "{errors:?}");
     }
 
     #[test]

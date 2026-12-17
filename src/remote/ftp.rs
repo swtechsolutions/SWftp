@@ -449,11 +449,14 @@ impl FtpFs {
                 match verdict {
                     ListA::Untrusted => {
                         self.list_a = Some(false);
-                        self.be.log(
-                            LogLevel::Error,
-                            &self.label,
-                            "This server has no MLSD and doesn't handle LIST -a: files whose names start with a dot may be missing from listings",
-                        );
+                        // Once per server: every new connection finds the same.
+                        if first_time(&self.label) {
+                            self.be.log(
+                                LogLevel::Error,
+                                &self.label,
+                                "This server has no MLSD and doesn't handle LIST -a: files whose names start with a dot may be missing from listings",
+                            );
+                        }
                         return Ok(None);
                     }
                     ListA::Trusted => {
@@ -790,9 +793,24 @@ fn size_says_absent(e: &FtpError) -> Option<bool> {
     }
 }
 
+/// Whether `server` is seen here for the first time while SWftp runs.
+fn first_time(server: &str) -> bool {
+    static SEEN: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+    SEEN.lock().insert(server.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The "no LIST -a" warning is shown once per server, not on every connection.
+    #[test]
+    fn a_server_warning_is_shown_once() {
+        let server = format!("host-{}", uuid::Uuid::new_v4().simple());
+        assert!(first_time(&server));
+        assert!(!first_time(&server));
+        assert!(first_time(&format!("{server}-other")));
+    }
 
     /// An address on this machine that refuses connections: a port that was just freed.
     async fn refused_addr() -> SocketAddr {

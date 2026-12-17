@@ -1121,10 +1121,13 @@ impl SwApp {
             let id = self.next_tree;
             self.next_tree += 1;
             let cancel = Arc::new(AtomicBool::new(false));
+            // The local pane's listing usually answers it without touching the drive again.
+            let shown = Path::new(&tab.local.path) == local_dir;
+            let folds_case = local::folds_case(&local_dir, tab.local.entries.iter().filter(|_| shown).map(|e| e.name.as_str()), true);
             tab.trees.insert(
                 id,
                 TreeReq {
-                    folds_case: local::folds_case(&local_dir),
+                    folds_case,
                     local_dir,
                     site: site.clone(),
                     seen: HashSet::new(),
@@ -1433,7 +1436,7 @@ impl SwApp {
         let Some(SyncState::Scanning(s)) = self.sync.take() else { return };
         let Scan { req, site, local, remote, .. } = s;
         let (local, remote) = (local.unwrap_or_default(), remote.unwrap_or_default());
-        let prepared = sync_run::prepare(&site.site, &req.local_root, &req.remote_root, req.effective_options(), local, remote);
+        let prepared = sync_run::prepare(&site.site, &req.local_root, &req.remote_root, req.effective_options(), local, remote, true);
         if let (Some(path), Some(why)) = (&prepared.record_path, &prepared.record_problem) {
             self.be.log(LogLevel::Error, "SWftp", format!("Sync record {}: {why}", path.display()));
         }
