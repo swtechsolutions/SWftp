@@ -64,7 +64,8 @@ pub(crate) fn prepare_at(record_path: Option<PathBuf>, endpoint: &str, opts: Syn
 /// (see [`crate::local::safe_name`]) becomes can't-sync, with nothing under it scanned,
 /// transferred or deleted. Uploads write nothing locally and keep such names.
 fn leave_out_unsafe_names(remote: &mut Tree) {
-    let bad: Vec<String> = remote.keys().filter(|k| k.rsplit('/').next().is_some_and(|name| !crate::local::safe_name(name))).cloned().collect();
+    // Every part of the key, not just the last: a server name like "../../x" is several parts.
+    let bad: Vec<String> = remote.keys().filter(|k| k.split('/').any(|name| !crate::local::safe_name(name))).cloned().collect();
     for key in bad {
         let prefix = format!("{key}/");
         remote.retain(|k, _| !k.starts_with(&prefix));
@@ -164,11 +165,15 @@ impl Run {
             record
         });
         let mut ops_by_transfer = HashMap::new();
-        let ops = crate::sync::ops(&p.plan, &p.local, &p.remote);
+        // The scan already leaves such names out; this is the last guard before anything is
+        // written locally.
+        let ops: Vec<(Op, PathBuf, String)> = crate::sync::ops(&p.plan, &p.local, &p.remote)
+            .into_iter()
+            .filter_map(|op| op_paths(local_root, remote_root, &op).map(|(l, r)| (op, l, r)))
+            .collect();
         let total = ops.len();
-        for op in ops {
+        for (op, local, remote) in ops {
             let (dir, kind) = op_side(&op.kind);
-            let (local, remote) = op_paths(local_root, remote_root, &op);
             let remote_mtime = match (dir, kind) {
                 (Direction::Download, Kind::File) => {
                     use chrono::TimeZone;
@@ -373,13 +378,11 @@ pub(crate) fn lock_file(path: &Path) -> std::io::Result<Option<PairLock>> {
 }
 
 /// The local and remote paths of a sync op: `rel` joined under the local root one segment at
-/// a time, `remote_rel` under the remote root.
-pub(crate) fn op_paths(local_root: &Path, remote_root: &str, op: &Op) -> (PathBuf, String) {
-    let mut local = local_root.to_path_buf();
-    for part in op.rel.split('/').filter(|p| !p.is_empty()) {
-        local.push(part);
-    }
-    (local, rjoin(remote_root, &op.remote_rel))
+/// a time, `remote_rel` under the remote root. `None` when a part of `rel` isn't a safe local
+/// name, which would leave the local root (see [`crate::local::join_rel`]).
+pub(crate) fn op_paths(local_root: &Path, remote_root: &str, op: &Op) -> Option<(PathBuf, String)> {
+    let local = crate::local::join_rel(local_root, &op.rel)?;
+    Some((local, rjoin(remote_root, &op.remote_rel)))
 }
 
 /// Nothing for the preview to show: no work, and no conflicts, assumed-identical or
@@ -468,11 +471,35 @@ mod tests {
     #[test]
     fn op_paths_join_rel() {
         let o = op(OpKind::Upload, "a/b.txt", "a/B.txt", None);
-        let (l, r) = op_paths(Path::new("C:/l"), "/r", &o);
+        let (l, r) = op_paths(Path::new("C:/l"), "/r", &o).unwrap();
         assert_eq!(l, Path::new("C:/l").join("a").join("b.txt"));
         assert_eq!(r, "/r/a/B.txt");
-        let (_, r) = op_paths(Path::new("C:/l"), "/", &o);
+        let (_, r) = op_paths(Path::new("C:/l"), "/", &o).unwrap();
         assert_eq!(r, "/a/B.txt");
+    }
+
+    #[test]
+    fn op_paths_never_leave_the_local_folder() {
+        for rel in ["../../evil.txt", "a/../../b", "..", "a/./b", "c:x"] {
+            let o = op(OpKind::Download, rel, rel, None);
+            assert!(op_paths(Path::new("C:/l"), "/r", &o).is_none(), "{rel}");
+        }
+    }
+
+    #[test]
+    fn unsafe_names_anywhere_in_a_key_are_left_out() {
+        let st = crate::sync::FileState { size: 1, mtime: Some(1), precision: crate::sync::TimePrecision::Seconds };
+        let mut remote = Tree::new();
+        remote.insert("ok.txt".into(), Node::File(st));
+        remote.insert("../../evil.txt".into(), Node::File(st));
+        remote.insert("a/../../b.txt".into(), Node::File(st));
+        leave_out_unsafe_names(&mut remote);
+        for (k, n) in &remote {
+            if k.split('/').any(|p| !crate::local::safe_name(p)) {
+                assert_eq!(*n, Node::Unreadable, "{k}");
+            }
+        }
+        assert!(matches!(remote["ok.txt"], Node::File(_)));
     }
 
     #[test]

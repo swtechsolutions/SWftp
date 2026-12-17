@@ -85,6 +85,31 @@ impl suppaftp::Encoding for Charset {
     }
 }
 
+/// Whether to go on without encryption after a server set to "explicit TLS if available"
+/// refused AUTH TLS: never for one that used TLS before, otherwise as the user allowed or now
+/// answers (the command line refuses).
+async fn allow_plain_ftp(be: &Backend, host_key: &str) -> Result<()> {
+    use crate::config::TrustDecision;
+    let state = be.trust.lock().plain_ftp(host_key);
+    match state {
+        crate::config::PlainFtp::Allowed => Ok(()),
+        crate::config::PlainFtp::Refuse => bail!(
+            "{host_key} has used encryption (TLS) before but now says it doesn't support it, so SWftp won't connect without encryption: someone may be interfering with the connection. If the server really stopped supporting TLS, set this site's encryption to plain FTP in the Site Manager."
+        ),
+        crate::config::PlainFtp::Ask => {
+            let answer = be.ask(|reply| crate::backend::Prompt::PlainFtp { host: host_key.to_string(), reply }).await.unwrap_or(TrustDecision::Reject);
+            if answer == TrustDecision::Reject {
+                bail!("Not connected: {host_key} doesn't offer encryption (TLS), and connecting without it wasn't allowed");
+            }
+            let mut trust = be.trust.lock();
+            if trust.allow_plain_ftp(host_key, answer == TrustDecision::AcceptAlways) {
+                let _ = trust.save();
+            }
+            Ok(())
+        }
+    }
+}
+
 fn connector(p: &ConnectParams, be: &Backend, host_key: &str) -> Result<AsyncRustlsConnector> {
     let cfg = tls::client_config(host_key, p.site.accept_invalid_certs, be)?;
     Ok(AsyncRustlsConnector::from(tokio_rustls::TlsConnector::from(cfg)))
@@ -228,12 +253,13 @@ impl FtpFs {
                                 be.log(
                                     LogLevel::Status,
                                     &label,
-                                    format!(
-                                        "Server does not support TLS ({} {}); continuing with plain FTP",
-                                        r.status.code(),
-                                        String::from_utf8_lossy(&r.body).trim()
-                                    ),
+                                    format!("Server does not support TLS ({} {})", r.status.code(), String::from_utf8_lossy(&r.body).trim()),
                                 );
+                                // That reply came unencrypted, so anyone on the network could
+                                // have sent it: plain FTP only with the user's say-so, and never
+                                // for a server that has used TLS before.
+                                allow_plain_ftp(be, &host_key).await?;
+                                be.log(LogLevel::Status, &label, "Continuing with plain FTP (no encryption)");
                                 tls = false;
                                 open_plain(&mut proxy_peer).await?
                             }
@@ -245,6 +271,12 @@ impl FtpFs {
         };
         if tls {
             be.log(LogLevel::Status, &label, "TLS connection established");
+            if site.encryption == FtpEncryption::ExplicitIfAvailable {
+                let mut trust = be.trust.lock();
+                if trust.saw_tls(&host_key) {
+                    let _ = trust.save();
+                }
+            }
         }
 
         match (&proxy, site.ftp_mode) {

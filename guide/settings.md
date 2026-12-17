@@ -79,4 +79,4 @@ Leave it on *Automatic* unless the window looks wrong or is slow. See [Graphics 
 
 ### File editing
 
-**Editor for View/Edit:** the program that opens files for [View/Edit](browsing.md#editing-files-on-the-server). Leave it empty to use your system's usual program for each kind of file.
+**Editor for View/Edit:** the program that opens files for [View/Edit](browsing.md#editing-files-on-the-server). Leave it empty to use your system's usual program for each kind of file. Scripts and programs from a server are never opened that way: see [Editing files on the server](browsing.md#editing-files-on-the-server).

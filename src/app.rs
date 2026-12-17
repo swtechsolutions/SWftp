@@ -373,7 +373,7 @@ impl SwApp {
         // to answer, and the window would wait for it. It's opened like any listing, falling
         // back to the home folder if it's gone.
         let local_start = if settings.last_local_dir.is_empty() { local::home_dir() } else { settings.last_local_dir.clone() };
-        let temp_root = std::env::temp_dir().join("swftp-edit");
+        let temp_root = crate::config::edit_temp_root();
         let adapter = cc.wgpu_render_state.as_ref().map(|r| r.adapter.get_info());
         let mut app = Self {
             _rt: rt,
@@ -1164,12 +1164,34 @@ impl SwApp {
 
     fn edit_remote(&mut self, idx: usize, name: &str) {
         let dir = self.temp_root.join(Uuid::new_v4().to_string());
-        if let Err(e) = std::fs::create_dir_all(&dir) {
+        if let Err(e) = crate::config::private_dir(&self.temp_root).and_then(|()| crate::config::private_dir(&dir)) {
             self.notify(format!("Cannot create temp folder: {e}"), true);
             return;
         }
         self.edit_dirs.push(dir.clone());
         self.queue_download(idx, &[name.to_string()], After::Edit, Some(dir));
+    }
+
+    /// Opens a file downloaded from a server for viewing or editing. Unlike a local file, it's
+    /// never given to a default program that would run it (see [`local::downloaded_opener`]).
+    fn open_downloaded_file(&mut self, path: &Path) {
+        // Best effort: a drive without alternate streams (FAT, a network share) can't hold it.
+        let _ = local::mark_from_internet(path);
+        match local::downloaded_opener(&self.settings.external_editor, path, cfg!(windows)) {
+            local::Opener::Editor | local::Opener::Default => self.open_local_file(path),
+            local::Opener::Notepad => {
+                if let Err(e) = std::process::Command::new("notepad.exe").arg(path).spawn() {
+                    self.be.log(LogLevel::Error, "SWftp", format!("Could not open {}: {e}", path.display()));
+                }
+            }
+            local::Opener::Refuse => self.notify(
+                format!(
+                    "{} wasn't opened: its default program would run it. To view or edit files like this, set an editor in Settings.",
+                    path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+                ),
+                true,
+            ),
+        }
     }
 
     fn open_local_file(&self, path: &Path) {
@@ -1208,7 +1230,7 @@ impl SwApp {
                 }
                 Direction::Download => {
                     if c.after == After::Edit {
-                        self.open_local_file(&c.local);
+                        self.open_downloaded_file(&c.local);
                         let mtime = std::fs::metadata(&c.local).and_then(|m| m.modified()).ok();
                         self.edits.push(EditedFile {
                             local: c.local.clone(),
@@ -2327,16 +2349,25 @@ impl SwApp {
         match crate::config::import_filezilla(&path) {
             Ok(sites) => {
                 let n = sites.len();
+                let mut in_file = 0;
                 for mut s in sites {
-                    if let Some(p) = s.fallback_password.take() {
-                        s.store_password(&p);
+                    if let Some(p) = s.fallback_password.take()
+                        && !s.store_password(&p)
+                    {
+                        in_file += 1;
                     }
                     s.folder = if s.folder.is_empty() { "FileZilla".into() } else { format!("FileZilla/{}", s.folder) };
                     self.sites.sites.push(s);
                 }
                 self.sites.adopt_global_exclusions(&self.settings.exclusions);
                 let _ = self.sites.save();
-                self.dialog = Some(Dialog::Message { title: "Import complete".into(), text: format!("Imported {n} site(s) from\n{}", path.display()) });
+                let mut text = format!("Imported {n} site(s) from\n{}", path.display());
+                if in_file > 0 {
+                    text.push_str(&format!(
+                        "\n\nThe system's password store isn't available, so {in_file} password(s) are saved in SWftp's settings file instead, readable only by your user account."
+                    ));
+                }
+                self.dialog = Some(Dialog::Message { title: "Import complete".into(), text });
             }
             Err(e) => self.dialog = Some(Dialog::Message { title: "Import failed".into(), text: format!("{e:#}") }),
         }
@@ -3329,6 +3360,35 @@ In a URL, write '@' in a password as %40 and '/' as %2F.",
                         if ui.button("Cancel").clicked() {
                             done = Some(Box::new(|p, _, _, _| {
                                 if let Prompt::Certificate { reply, .. } = p {
+                                    let _ = reply.send(TrustDecision::Reject);
+                                }
+                            }));
+                        }
+                    });
+                }
+                Prompt::PlainFtp { host, .. } => {
+                    ui.heading(format!("{}  No encryption offered", ic::SHIELD_WARNING));
+                    ui.label(format!("{host} says it doesn't support encrypted FTP (TLS)."));
+                    ui.add_space(4.0);
+                    ui.colored_label(
+                        theme::WARN,
+                        "Connecting anyway sends your password and files unencrypted, readable by anyone on the network. If this server normally supports TLS, someone may be interfering with the connection.",
+                    );
+                    ui.checkbox(&mut pu.apply_all, "Always allow plain FTP for this server");
+                    ui.weak("Scheduled swftp-cli jobs can only connect to this server once this is ticked.");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Connect without encryption").clicked() {
+                            let always = pu.apply_all;
+                            done = Some(Box::new(move |p, _, _, _| {
+                                if let Prompt::PlainFtp { reply, .. } = p {
+                                    let _ = reply.send(if always { TrustDecision::AcceptAlways } else { TrustDecision::AcceptOnce });
+                                }
+                            }));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            done = Some(Box::new(|p, _, _, _| {
+                                if let Prompt::PlainFtp { reply, .. } = p {
                                     let _ = reply.send(TrustDecision::Reject);
                                 }
                             }));

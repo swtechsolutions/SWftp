@@ -61,12 +61,17 @@ A bookmark is a pair of folders, one local and one on the server. Pick one from 
 
 | Encryption | What it does |
 |---|---|
-| **Use explicit FTP over TLS if available** (default) | Encrypts the connection if the server supports it, and uses plain FTP if the server says it doesn't. |
+| **Use explicit FTP over TLS if available** (default) | Encrypts the connection if the server supports it. If the server says it doesn't, SWftp asks before using plain FTP. |
 | **Require explicit FTP over TLS** | Encrypts the connection, or doesn't connect at all. |
 | **Require implicit FTP over TLS** | Older style of encrypted FTP, usually on port 990. |
 | **Only use plain FTP (insecure)** | No encryption. Passwords and files travel as readable text. |
 
-With *if available*, SWftp only falls back to plain FTP when the server **refuses** encryption. If encryption starts but fails, or the certificate is rejected, SWftp stops instead of quietly continuing without encryption.
+With *if available*, SWftp only offers plain FTP when the server **refuses** encryption. If encryption starts but fails, or the certificate is rejected, SWftp stops instead of quietly continuing without encryption.
+
+When a server refuses encryption, SWftp asks whether to connect without it, because that refusal could also come from someone on the network trying to read your password. Tick *Always allow plain FTP for this server* to stop being asked. Two cases never ask:
+
+- **A server that has used encryption before** is never connected to without it: SWftp stops with an error instead. If the server really stopped supporting encryption, set its *Encryption* to *Only use plain FTP*.
+- **The [command line](command-line.md)** can't ask, so it doesn't connect. Connect once in the app and allow plain FTP for the server, or set its *Encryption* to *Only use plain FTP*.
 
 **Accept any TLS certificate without asking (insecure)** skips the certificate check for this site. Only use it for a server you control, on a network you trust.
 
@@ -135,7 +140,7 @@ SWftp remembers which servers you've trusted, so it can tell you if one changes:
 
 ## Passwords
 
-Passwords are kept in your system's password store: **Windows Credential Manager**, or **GNOME Keyring / KWallet** on Linux. They're never written to SWftp's settings files. If the password store isn't available, SWftp stores the password in its configuration folder instead and says so in the message log.
+Passwords are kept in your system's password store: **Windows Credential Manager**, or **GNOME Keyring / KWallet** on Linux. They're only written to SWftp's settings files when the password store isn't available: SWftp then tells you, and on Linux those files are readable only by your user account.
 
 ## Importing from FileZilla
 

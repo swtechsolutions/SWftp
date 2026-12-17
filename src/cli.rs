@@ -238,6 +238,10 @@ pub fn answer_prompt(p: Prompt) -> String {
             let _ = reply.send(TrustDecision::Reject);
             NOT_TRUSTED.to_string()
         }
+        Prompt::PlainFtp { reply, .. } => {
+            let _ = reply.send(TrustDecision::Reject);
+            "the server doesn't offer encryption, and plain FTP hasn't been allowed for it: connect once in the app to allow it, or set the site's encryption to plain FTP".to_string()
+        }
         Prompt::Password { reply, .. } => {
             let _ = reply.send(None);
             "the server asked for a password that can't be given unattended".to_string()
@@ -471,6 +475,10 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let text = answer_prompt(Prompt::Certificate { host: "h".into(), fingerprint: "f".into(), subject: "s".into(), error: "e".into(), reply: tx });
         assert!(text.contains("isn't trusted yet"));
+        assert_eq!(rx.blocking_recv().unwrap(), TrustDecision::Reject);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let text = answer_prompt(Prompt::PlainFtp { host: "h:21".into(), reply: tx });
+        assert!(text.contains("doesn't offer encryption"), "{text}");
         assert_eq!(rx.blocking_recv().unwrap(), TrustDecision::Reject);
         let (tx, rx) = tokio::sync::oneshot::channel();
         answer_prompt(Prompt::Password { site_name: "s".into(), message: "m".into(), reply: tx });

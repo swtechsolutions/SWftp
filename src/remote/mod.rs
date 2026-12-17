@@ -197,6 +197,12 @@ pub async fn walk_each(
     Ok(())
 }
 
+/// A name a server may list as one entry of a folder: not empty, not "." or "..", and without
+/// '/' or NUL. Anything else would be read as a path.
+pub fn is_entry_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
+}
+
 /// Everything under `root` as a sync tree, keys relative to `root`. Entries matching `ex` are
 /// skipped (`root` itself is never checked). A folder that can't be listed is `Unreadable`,
 /// except `root`, whose failure is an error. `progress` gets the number of files found so far
@@ -222,7 +228,16 @@ async fn scan_dyn(
             continue;
         }
         let entries = match conn.list_for_sync(&dir).await {
-            Ok((e, true)) => e,
+            // A name that isn't one entry ('/' or NUL in it, "." or "..") would put files
+            // outside the folder: the listing can't be trusted, like one with unreadable lines.
+            Ok((e, true)) if e.iter().all(|e| is_entry_name(&e.name)) => e,
+            Ok((_, true)) if rel.is_empty() => {
+                bail!("The listing of {dir} has a name that isn't a single file or folder, so it can't be synced safely")
+            }
+            Ok((_, true)) => {
+                tree.insert(rel, Node::Unreadable);
+                continue;
+            }
             Ok((_, false)) if rel.is_empty() => {
                 bail!("The listing of {dir} had lines that couldn't be read, so it can't be synced safely")
             }
@@ -432,6 +447,26 @@ mod scan_tests {
         assert_eq!(t["site"], Node::Unreadable);
         assert!(!t.contains_key("site/index.html"), "{t:?}");
         assert!(t.contains_key("a.txt"));
+    }
+
+    #[test]
+    fn names_that_are_not_one_entry_make_the_folder_unreadable() {
+        // A hostile server can list names with '/' or '..' in them: synced as they are, they'd
+        // write outside the sync folder.
+        for bad in ["../../evil.txt", "a/b", "..", ".", "", "x\0y"] {
+            let mut f = fake(vec![dir("site"), file("a.txt")]);
+            f.dirs.insert("/r/site".into(), vec![file("ok.txt"), file(bad)]);
+            let t = scan(&mut f, &Exclusions::default(), |_| true).unwrap();
+            assert_eq!(t["site"], Node::Unreadable, "{bad:?}: {t:?}");
+            assert!(!t.keys().any(|k| k.starts_with("site/")), "{bad:?}: {t:?}");
+            assert!(t.contains_key("a.txt"));
+        }
+    }
+
+    #[test]
+    fn a_root_listing_with_a_name_that_climbs_out_is_an_error() {
+        let mut f = fake(vec![file("a.txt"), file("../evil.txt")]);
+        assert!(scan(&mut f, &Exclusions::default(), |_| true).is_err());
     }
 
     #[test]

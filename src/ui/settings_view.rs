@@ -260,7 +260,7 @@ fn interface_page(ui: &mut egui::Ui, s: &mut Settings) {
     egui::Grid::new("set-edit").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
         ui.label("Editor for View/Edit:");
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut s.external_editor).hint_text("empty = system default application").desired_width(240.0)).edit_menu();
+            ui.add(egui::TextEdit::singleline(&mut s.external_editor).hint_text("empty = system default (never for scripts)").desired_width(240.0)).edit_menu();
             if ui.button(ic::FOLDER_OPEN).clicked()
                 && let Some(p) = rfd::FileDialog::new().set_title("Choose editor").pick_file()
             {

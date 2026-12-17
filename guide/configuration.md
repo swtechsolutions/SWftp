@@ -21,7 +21,7 @@ To use another folder, for example to run SWftp from a USB stick, set the enviro
 | `crash.log` | Details of crashes and unexpected errors. Older entries move to `crash.old.log`. |
 | `logs/` | One log file per [command-line](command-line.md#logs) run, kept for 30 days |
 
-**Passwords aren't in this folder.** They're in Windows Credential Manager, or GNOME Keyring / KWallet on Linux, under *SWftp*. If the password store isn't available, SWftp stores the password in its configuration folder instead and says so in the message log.
+**Passwords aren't in this folder.** They're in Windows Credential Manager, or GNOME Keyring / KWallet on Linux, under *SWftp*. If the password store isn't available, SWftp stores the password in its configuration folder instead and tells you. On Linux that folder and its files are readable only by your user account.
 
 ## Moving to another computer
 

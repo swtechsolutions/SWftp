@@ -178,6 +178,112 @@ pub fn join_rel(dir: &Path, rel: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+/// How to open a file downloaded from a server for viewing or editing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opener {
+    /// The editor set in Settings.
+    Editor,
+    /// The file type's default program.
+    Default,
+    /// Notepad: the default program would run the file (Windows).
+    Notepad,
+    /// Not opened: the default program would run the file and there's no safe viewer.
+    Refuse,
+}
+
+/// File types whose default action runs them (Windows' executable and script types, and Linux
+/// desktop launchers). A file from a server is never opened that way: anyone who can put a file
+/// on the server could otherwise run code on this computer.
+const RUNS_WHEN_OPENED: &[&str] = &[
+    "exe",
+    "com",
+    "bat",
+    "cmd",
+    "ps1",
+    "psm1",
+    "psd1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "hta",
+    "scr",
+    "msi",
+    "msp",
+    "msc",
+    "pif",
+    "cpl",
+    "reg",
+    "lnk",
+    "url",
+    "inf",
+    "scf",
+    "jar",
+    "py",
+    "pyw",
+    "application",
+    "appref-ms",
+    "gadget",
+    "settingcontent-ms",
+    "desktop",
+    "sh",
+    "chm",
+    "wsc",
+    "sct",
+    "ws",
+    "pyz",
+    "pyzw",
+    "theme",
+    "themepack",
+    "diagcab",
+    "library-ms",
+    "search-ms",
+    "iso",
+    "img",
+    "vhd",
+    "vhdx",
+    "msix",
+    "msixbundle",
+    "appx",
+    "appxbundle",
+    "appinstaller",
+    "xll",
+    "rdp",
+    "jnlp",
+];
+
+/// Marks a file as downloaded from the internet (the Mark of the Web that browsers add), so
+/// Windows warns before running it, as a second guard behind [`downloaded_opener`]. Does
+/// nothing on other systems.
+pub fn mark_from_internet(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        std::fs::write(PathBuf::from(stream), "[ZoneTransfer]\r\nZoneId=3\r\n")?;
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    Ok(())
+}
+
+/// How to open `path`, downloaded from a server, given the editor set in Settings.
+pub fn downloaded_opener(editor: &str, path: &Path, windows: bool) -> Opener {
+    if !editor.trim().is_empty() {
+        return Opener::Editor;
+    }
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if !RUNS_WHEN_OPENED.contains(&ext.as_str()) {
+        Opener::Default
+    } else if windows {
+        Opener::Notepad
+    } else {
+        Opener::Refuse
+    }
+}
+
 /// A local file found while walking a directory for upload.
 pub struct LocalItem {
     pub path: PathBuf,
@@ -738,5 +844,93 @@ mod copy_tests {
         assert_eq!(errors.len(), 1);
         assert!(!root.join("f/sub/f").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod opener_tests {
+    use super::*;
+
+    #[test]
+    fn a_set_editor_always_opens_the_file() {
+        for name in ["notes.txt", "app.js", "setup.exe"] {
+            assert_eq!(downloaded_opener("code", Path::new(name), true), Opener::Editor, "{name}");
+            assert_eq!(downloaded_opener("code", Path::new(name), false), Opener::Editor, "{name}");
+        }
+    }
+
+    #[test]
+    fn ordinary_files_open_with_their_default_program() {
+        for name in ["notes.txt", "index.html", "photo.JPG", "style.css", "README", "archive.tar.gz"] {
+            assert_eq!(downloaded_opener("", Path::new(name), true), Opener::Default, "{name}");
+            assert_eq!(downloaded_opener(" ", Path::new(name), false), Opener::Default, "{name}");
+        }
+    }
+
+    #[test]
+    fn files_the_system_would_run_are_never_opened_with_their_default_program() {
+        for name in [
+            "app.js",
+            "x.VBS",
+            "run.bat",
+            "run.cmd",
+            "setup.exe",
+            "page.hta",
+            "s.ps1",
+            "i.msi",
+            "l.lnk",
+            "u.url",
+            "a.desktop",
+            "x.scr",
+            "y.wsf",
+            "z.jar",
+            "q.py",
+            "deploy.sh",
+            "help.chm",
+            "c.wsc",
+            "c.sct",
+            "c.ws",
+            "z.pyz",
+            "z.pyzw",
+            "t.theme",
+            "t.themepack",
+            "d.diagcab",
+            "l.library-ms",
+            "s.search-ms",
+            "disk.iso",
+            "disk.img",
+            "disk.vhd",
+            "disk.vhdx",
+            "p.msix",
+            "p.appx",
+            "p.appinstaller",
+            "x.xll",
+            "r.rdp",
+            "j.jnlp",
+            "notes.txt.js",
+        ] {
+            assert_eq!(downloaded_opener("", Path::new(name), true), Opener::Notepad, "{name} on Windows");
+            assert_eq!(downloaded_opener("", Path::new(name), false), Opener::Refuse, "{name} elsewhere");
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod zone_tests {
+    use super::*;
+
+    #[test]
+    fn a_downloaded_file_is_marked_as_coming_from_the_internet() {
+        let dir = std::env::temp_dir().join(format!("swftp-zone-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.js");
+        std::fs::write(&path, "x").unwrap();
+        mark_from_internet(&path).unwrap();
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let zone = std::fs::read_to_string(PathBuf::from(stream)).unwrap();
+        assert!(zone.contains("[ZoneTransfer]") && zone.contains("ZoneId=3"), "{zone}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "x", "the file itself is unchanged");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
