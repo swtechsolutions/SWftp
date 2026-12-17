@@ -67,7 +67,10 @@ For anything bigger than a small fix, open an issue first, so we can agree on th
 ### Dependencies
 
 - Add a new crate only when it's clearly worth it, and say why in the pull request.
-- Its license must work with the GPL-3.0-or-later. MIT, Apache-2.0, BSD and ISC are fine.
+- Its license must work with the GPL-3.0-or-later. MIT, Apache-2.0, BSD and ISC are fine. `deny.toml` lists every licence allowed.
+- Crates come only from crates.io, at the exact versions in `Cargo.lock`: builds use `--locked`, so they fail rather than pick other versions.
+- `cargo deny check` (from [cargo-deny](https://github.com/EmbarkStudios/cargo-deny)) checks for crates with known security problems, withdrawn (yanked) versions, other licences and other sources. GitHub runs it on every pull request and every week.
+- Dependabot suggests updates weekly, once a new version is a week old. When reviewing an update, look first for crates that are new to the list, and for changes to build scripts (`build.rs`) and macros: those run code while SWftp is being built.
 - After changing dependencies, regenerate the license list:
   ```
   cargo run --release --example third_party_notices -- THIRD-PARTY-NOTICES.txt

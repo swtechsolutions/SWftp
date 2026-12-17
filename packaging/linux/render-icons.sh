@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-cargo build --quiet --release --example write_logo_png
+cargo build --quiet --release --locked --example write_logo_png
 for s in 16 24 32 48 64 128 256; do
     mkdir -p "target/linux-icons/${s}x${s}"
     target/release/examples/write_logo_png "target/linux-icons/${s}x${s}/swftp.png" "$s" >/dev/null

@@ -1,0 +1,57 @@
+# Checks on the crates SWftp is built from (cargo-deny, run by the "Dependencies" workflow on
+# every pull request and every week). Run it yourself with `cargo deny check`.
+
+[graph]
+# The systems SWftp is built for: crates only used elsewhere (macOS, Android, WebAssembly)
+# are left out of the checks.
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+all-features = true
+
+[advisories]
+# Known security holes, malicious releases and abandoned crates (the RustSec database), and
+# versions their authors withdrew (yanked): all fail the check.
+yanked = "deny"
+# Abandoned crates: only those SWftp uses directly fail (those deeper down are its
+# dependencies' to replace); security problems fail anywhere.
+unmaintained = "workspace"
+ignore = [
+    # chrono is no longer maintained (no security problem is known). russh and russh-sftp use
+    # it too, so it stays until they move on; SWftp's own use could switch to jiff, which
+    # suppaftp already brings in. Reviewed 2026-12-17.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, no known vulnerability; also needed by russh and russh-sftp" },
+]
+
+[licenses]
+# Licences compatible with SWftp's GPL-3.0-or-later. A crate offering a choice ("MIT OR
+# Apache-2.0") passes if any choice is listed here.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0", # webpki-roots: the list of trusted certificate authorities (data)
+    "GPL-3.0-or-later",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "OFL-1.1", # the fonts egui ships with (data)
+    "Ubuntu-font-1.0", # the fonts egui ships with (data)
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+# Several versions of one crate are common (and harmless) in a project this size.
+multiple-versions = "allow"
+# A dependency must name its versions: "*" would take whatever is newest.
+wildcards = "deny"
+
+[sources]
+# Only crates.io: no crates straight from a Git repository or another registry.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

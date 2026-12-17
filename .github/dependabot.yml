@@ -1,0 +1,27 @@
+# Dependabot opens pull requests for updates. Each one goes through the checks and is merged
+# by hand. New versions wait a week first: most malicious releases are found and pulled from
+# crates.io within days.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    # Small updates together, so there is one pull request a week rather than dozens.
+    groups:
+      crates:
+        update-types: [minor, patch]
+    open-pull-requests-limit: 5
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]

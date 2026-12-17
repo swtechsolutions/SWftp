@@ -14,17 +14,17 @@ $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
 Write-Host "SWftp $version"
 
 # Refresh the dependency license notices first: they are embedded in the exe (Help > About).
-cargo run --release --quiet --example third_party_notices -- THIRD-PARTY-NOTICES.txt
+cargo run --release --locked --quiet --example third_party_notices -- THIRD-PARTY-NOTICES.txt
 if ($LASTEXITCODE -ne 0) { throw "writing THIRD-PARTY-NOTICES.txt failed" }
-cargo build --release
+cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 # The debug exe too (target\debug\swftp.exe): it runs with a console window that shows panic messages, for testing.
 if (-not $SkipDebug) {
-    cargo build
+    cargo build --locked
     if ($LASTEXITCODE -ne 0) { throw "cargo build (debug) failed" }
     Write-Host "Built target\release\swftp.exe and target\debug\swftp.exe"
 }
-cargo run --quiet --example write_icon -- installer\swftp.ico
+cargo run --locked --quiet --example write_icon -- installer\swftp.ico
 if ($LASTEXITCODE -ne 0) { throw "writing the icon failed" }
 New-Item -ItemType Directory -Force dist | Out-Null
 
