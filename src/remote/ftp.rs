@@ -429,7 +429,43 @@ impl FtpFs {
                 }
             }
         }
-        Ok((ftp!(self, self.s.list(None), self.long())?, false))
+        // Plain LIST hides dot files on many servers (vsftpd): a folder download or delete
+        // would silently leave out `.htaccess`. Use `LIST -a` when the server handles it.
+        match self.list_with_hidden().await? {
+            Some(lines) => Ok((lines, false)),
+            None => Ok((ftp!(self, self.s.list(None), self.long())?, false)),
+        }
+    }
+
+    /// The current folder's `LIST -a` lines, or `None` if this server's `LIST -a` can't be
+    /// trusted (checked against plain LIST the first time, then remembered).
+    async fn list_with_hidden(&mut self) -> Result<Option<Vec<String>>> {
+        match self.list_a {
+            Some(true) => Ok(Some(ftp!(self, self.s.list(Some("-a")), self.long())?)),
+            Some(false) => Ok(None),
+            None => {
+                let plain = ftp!(self, self.s.list(None), self.long())?;
+                let (verdict, with_a) = judge_list_a(&plain, ftp!(self, self.s.list(Some("-a")), self.long()))?;
+                match verdict {
+                    ListA::Untrusted => {
+                        self.list_a = Some(false);
+                        self.be.log(
+                            LogLevel::Error,
+                            &self.label,
+                            "This server has no MLSD and doesn't handle LIST -a: files whose names start with a dot may be missing from listings",
+                        );
+                        return Ok(None);
+                    }
+                    ListA::Trusted => {
+                        self.list_a = Some(true);
+                        self.be.log(LogLevel::Status, &self.label, "No MLSD: using LIST -a to include hidden files");
+                    }
+                    // An empty folder proves nothing: check again at the next folder.
+                    ListA::Unproven => {}
+                }
+                Ok(Some(with_a))
+            }
+        }
     }
 
     /// Like [`Self::list_lines`], but a plain LIST (which hides dot files) is never used: without
@@ -447,26 +483,9 @@ impl FtpFs {
                 }
             }
         }
-        match self.list_a {
-            Some(true) => Ok((ftp!(self, self.s.list(Some("-a")), self.long())?, false)),
-            Some(false) => bail!(NO_HIDDEN_LISTING),
-            None => {
-                let plain = ftp!(self, self.s.list(None), self.long())?;
-                let (verdict, with_a) = judge_list_a(&plain, ftp!(self, self.s.list(Some("-a")), self.long()))?;
-                match verdict {
-                    ListA::Untrusted => {
-                        self.list_a = Some(false);
-                        bail!(NO_HIDDEN_LISTING);
-                    }
-                    ListA::Trusted => {
-                        self.list_a = Some(true);
-                        self.be.log(LogLevel::Status, &self.label, "No MLSD: using LIST -a to include hidden files");
-                    }
-                    // An empty folder proves nothing: check again at the next folder.
-                    ListA::Unproven => {}
-                }
-                Ok((with_a, false))
-            }
+        match self.list_with_hidden().await? {
+            Some(lines) => Ok((lines, false)),
+            None => bail!(NO_HIDDEN_LISTING),
         }
     }
 
@@ -587,9 +606,17 @@ impl RemoteFs for FtpFs {
                 }
                 Ok(Some(Entry { name: crate::model::rname(path).to_string(), kind: EntryKind::File, size: size as u64, modified, perms: None, owner: None }))
             }
-            // A refused SIZE means no such file; no answer means nothing is known.
+            // No answer means nothing is known.
             Err(e) if self.dead => Err(anyhow!("The server stopped answering while checking {path}: {e}")),
-            Err(_) => Ok(None),
+            Err(e) => match size_says_absent(&e) {
+                Some(true) => Ok(None),
+                // SIZE not supported (or refused for another reason): the folder listing answers.
+                _ => {
+                    let name = crate::model::rname(path);
+                    let found = self.list(&crate::model::rparent(path)).await.with_context(|| format!("Cannot check whether {path} exists"))?;
+                    Ok(found.into_iter().find(|e| e.name == name))
+                }
+            },
         }
     }
 
@@ -747,6 +774,15 @@ fn judge_list_a(plain: &[String], with_a: std::result::Result<Vec<String>, FtpEr
 /// Why a sync scan refuses a server without MLSD whose `LIST -a` can't be trusted.
 const NO_HIDDEN_LISTING: &str = "This FTP server can't list hidden files (no MLSD or LIST -a), so it can't be synced safely.";
 
+/// What a refused SIZE says about the file: `Some(true)` for "550 no such file"; `None` when
+/// it says nothing (not implemented, not logged in, a temporary failure).
+fn size_says_absent(e: &FtpError) -> Option<bool> {
+    match e {
+        FtpError::UnexpectedResponse(r) if r.status.code() == 550 => Some(true),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -852,6 +888,13 @@ mod tests {
     fn list_a_failure_is_only_final_when_the_server_answered() {
         let plain = lines(&["a.txt"]);
         let reply = |code: u32| Err(FtpError::UnexpectedResponse(suppaftp::types::Response { status: Status::from(code), body: vec![] }));
+        // SIZE: 550 is "no such file"; "not implemented" and other refusals say nothing, so
+        // the folder listing has to answer instead.
+        let size = |code: u32| FtpError::UnexpectedResponse(suppaftp::types::Response { status: Status::from(code), body: vec![] });
+        assert_eq!(size_says_absent(&size(550)), Some(true));
+        for code in [500, 501, 502, 504, 421, 530] {
+            assert_eq!(size_says_absent(&size(code)), None, "{code}");
+        }
         // The server refused "-a": remembered for the connection.
         assert_eq!(judge_list_a(&plain, reply(550)).unwrap().0, ListA::Untrusted);
         assert_eq!(judge_list_a(&plain, reply(501)).unwrap().0, ListA::Untrusted);

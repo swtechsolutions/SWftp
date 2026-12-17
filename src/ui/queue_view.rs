@@ -145,7 +145,7 @@ fn apply(q: &mut TransferQueue, actions: Vec<RowAction>) {
             RowAction::Bottom(id) => q.move_item(id, false),
             RowAction::Retry(id) => q.retry_one(id),
             RowAction::Remove(id) => {
-                q.failed.retain(|t| t.id != id);
+                q.discard_failed(Some(id));
                 q.finished.retain(|t| t.id != id);
             }
         }
@@ -179,7 +179,7 @@ pub fn failed(ui: &mut egui::Ui, q: &mut TransferQueue) {
             q.retry_failed();
         }
         if ui.add_enabled(!q.failed.is_empty(), egui::Button::new(format!("{}  Clear", ic::BROOM))).clicked() {
-            q.failed.clear();
+            q.discard_failed(None);
         }
     });
     let items: Vec<Transfer> = Vec::new();

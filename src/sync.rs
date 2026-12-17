@@ -437,6 +437,28 @@ fn index(t: &Tree, fold_case: bool) -> BTreeMap<String, Vec<Entry<'_>>> {
     m
 }
 
+/// The lower-cased paths (files and folders, including folders only implied by deeper keys)
+/// that appear in `t` with more than one spelling.
+fn case_twins(t: &Tree) -> HashSet<String> {
+    let mut spellings: HashMap<String, &str> = HashMap::new();
+    let mut twins = HashSet::new();
+    for k in t.keys() {
+        for p in ancestors(k).chain([k.as_str()]) {
+            let low = p.to_lowercase();
+            match spellings.get(&low) {
+                Some(seen) if *seen != p => {
+                    twins.insert(low);
+                }
+                Some(_) => {}
+                None => {
+                    spellings.insert(low, p);
+                }
+            }
+        }
+    }
+    twins
+}
+
 fn ancestors(key: &str) -> impl Iterator<Item = &str> {
     key.match_indices('/').map(move |(i, _)| &key[..i])
 }
@@ -502,6 +524,11 @@ pub fn build_plan(local: &Tree, remote: &Tree, record: Option<&Record>, opts: Sy
         })
     };
 
+    // Without folding, names that differ only in case on one side (and folders holding them)
+    // are still twins: the other side may not tell them apart (a Windows server, an exFAT or
+    // SMB drive), so synced, they could become one file there.
+    let twins: HashSet<String> = if fold_case { HashSet::new() } else { case_twins(local).into_iter().chain(case_twins(remote)).collect() };
+
     let mut plan = Plan { fold_case, ..Plan::default() };
     // Paths under these get no item at all.
     let mut blocked: HashSet<String> = HashSet::new();
@@ -537,6 +564,16 @@ pub fn build_plan(local: &Tree, remote: &Tree, record: Option<&Record>, opts: Sy
                 it.remote = file_of(rn);
                 plan.items.push(it);
             }
+            blocked.insert(fk.clone());
+            continue;
+        }
+
+        if !twins.is_empty() && ancestors(fk).chain([fk.as_str()]).any(|a| twins.contains(&a.to_lowercase())) {
+            let (ln, rn) = (l.and_then(|v| v.first()).map(|e| e.1), r.and_then(|v| v.first()).map(|e| e.1));
+            let mut it = item(fk, fk, Action::CantSync(CantSync::CaseClash), is_dir_node(ln.or(rn)));
+            it.local = file_of(ln);
+            it.remote = file_of(rn);
+            plan.items.push(it);
             blocked.insert(fk.clone());
             continue;
         }
@@ -1009,6 +1046,24 @@ mod tests {
         assert_eq!(p.items[0].action, Action::Upload);
         assert_eq!(p.items[0].rel, "Index.html");
         assert_eq!(p.items[0].remote_rel, "index.html");
+    }
+
+    /// Even where this computer tells case apart, the other side may not (a Windows server, an
+    /// exFAT or SMB drive): twins are never synced, or they could end up as one file and the
+    /// next run would "delete" the other.
+    #[test]
+    fn case_twins_cant_sync_even_when_case_matters_here() {
+        let r = tree(&[("a.txt", fnode(1, 1)), ("A.txt", fnode(1, 1)), ("Docs/x", fnode(1, 1)), ("docs/y", fnode(1, 1)), ("b.txt", fnode(1, 1))]);
+        let p = build_plan(&Tree::new(), &r, None, opts(SyncMode::TwoWay, false), false);
+        let clash = |k: &str| p.items.iter().any(|i| i.rel == k && i.action == Action::CantSync(CantSync::CaseClash));
+        assert!(clash("a.txt") && clash("A.txt"), "{:?}", acts(&p));
+        assert!(clash("Docs") || clash("Docs/x"), "{:?}", acts(&p));
+        assert!(!p.items.iter().any(|i| i.rel.ends_with("/x") && i.action == Action::Download), "{:?}", acts(&p));
+        assert!(p.items.iter().any(|i| i.rel == "b.txt" && i.action == Action::Download), "{:?}", acts(&p));
+        // The same on the local side.
+        let l = tree(&[("a.txt", fnode(1, 1)), ("A.txt", fnode(1, 1))]);
+        let p = build_plan(&l, &Tree::new(), None, opts(SyncMode::TwoWay, false), false);
+        assert!(p.items.iter().all(|i| i.action == Action::CantSync(CantSync::CaseClash)), "{:?}", acts(&p));
     }
 
     #[test]

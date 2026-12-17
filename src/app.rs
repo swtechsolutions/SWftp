@@ -44,6 +44,30 @@ struct TreeReq {
     /// Stops the walk on the server. Set by "Cancel all" and whenever the request is dropped
     /// (disconnect, closed tab), so the session's connection is free again.
     cancel: Arc<AtomicBool>,
+    /// Whether the download folder ignores case, and the local files queued so far (see
+    /// [`case_twin`]).
+    folds_case: bool,
+    local_names: HashMap<String, String>,
+    /// Server files left out because another differing only in case was queued first.
+    twins: usize,
+}
+
+/// Whether `local` (downloaded from `remote`) is the same local file as one already queued
+/// from another server name, which happens when names differ only in case and the folder
+/// ignores case (`folds`). Returns that other server name. Records `local` otherwise.
+fn case_twin(names: &mut HashMap<String, String>, local: &Path, remote: &str, folds: bool) -> Option<String> {
+    if !folds {
+        return None;
+    }
+    let key = local.to_string_lossy().to_lowercase();
+    match names.get(&key) {
+        Some(first) if first != remote => Some(first.clone()),
+        Some(_) => None,
+        None => {
+            names.insert(key, remote.to_string());
+            None
+        }
+    }
 }
 
 impl TreeReq {
@@ -148,6 +172,8 @@ enum Dialog {
         tab: u64,
         side: Side,
         items: Vec<(String, bool)>,
+        /// Local items the recycle bin refused: deleting them now is permanent.
+        refused: bool,
     },
     Chmod {
         tab: u64,
@@ -329,7 +355,7 @@ pub struct SwApp {
     local_copies: (std::sync::mpsc::Sender<LocalCopyDone>, std::sync::mpsc::Receiver<LocalCopyDone>),
     /// Folders to upload are listed on a background thread (a big folder took seconds); the
     /// finished upload list comes back here.
-    upload_scans: (std::sync::mpsc::Sender<Vec<NewTransfer>>, std::sync::mpsc::Receiver<Vec<NewTransfer>>),
+    upload_scans: (std::sync::mpsc::Sender<UploadScan>, std::sync::mpsc::Receiver<UploadScan>),
     /// Background copies / folder scans still running, for the status bar.
     copies_running: usize,
     scans_running: usize,
@@ -1095,8 +1121,20 @@ impl SwApp {
             let id = self.next_tree;
             self.next_tree += 1;
             let cancel = Arc::new(AtomicBool::new(false));
-            tab.trees
-                .insert(id, TreeReq { local_dir, site: site.clone(), seen: HashSet::new(), files: 0, epoch: self.queue.cancel_epoch, cancel: cancel.clone() });
+            tab.trees.insert(
+                id,
+                TreeReq {
+                    folds_case: local::folds_case(&local_dir),
+                    local_dir,
+                    site: site.clone(),
+                    seen: HashSet::new(),
+                    files: 0,
+                    epoch: self.queue.cancel_epoch,
+                    cancel: cancel.clone(),
+                    local_names: HashMap::new(),
+                    twins: 0,
+                },
+            );
             if let Some(s) = &tab.session {
                 s.send(SessionCmd::Tree { id, roots, exclusions, cancel });
             }
@@ -1123,8 +1161,8 @@ impl SwApp {
         let show_hidden = self.settings.show_hidden_local;
         let ex = self.tab_exclusions(idx);
         if !paths.iter().any(|p| p.is_dir()) {
-            let transfers = upload_transfers(paths, &remote_dir, &site, show_hidden, &ex);
-            self.add_uploads(transfers);
+            let scan = upload_transfers(paths, &remote_dir, &site, show_hidden, &ex);
+            self.add_uploads(scan);
             return;
         }
         // Listing a big folder takes a while; don't freeze the window doing it.
@@ -1137,19 +1175,25 @@ impl SwApp {
         });
     }
 
-    fn add_uploads(&mut self, transfers: Vec<NewTransfer>) {
+    fn add_uploads(&mut self, (transfers, left_out): UploadScan) {
         let count = transfers.iter().filter(|t| t.kind == Kind::File).count();
         for t in transfers {
             self.queue.add(t);
         }
         self.notify(format!("Queued {count} upload(s)"), false);
+        for m in &left_out {
+            self.be.log(LogLevel::Error, "SWftp", m.clone());
+        }
+        if let Some(first) = left_out.first() {
+            self.notify(format!("{} item(s) left out of the upload: {first}", left_out.len()), true);
+        }
     }
 
     /// Queue the uploads whose folders finished scanning.
     fn finish_upload_scans(&mut self) {
-        while let Ok(transfers) = self.upload_scans.1.try_recv() {
+        while let Ok(scan) = self.upload_scans.1.try_recv() {
             self.scans_running = self.scans_running.saturating_sub(1);
-            self.add_uploads(transfers);
+            self.add_uploads(scan);
         }
     }
 
@@ -1651,6 +1695,17 @@ impl SwApp {
                         self.be.log(LogLevel::Error, "SWftp", unsafe_name_skipped(&it.remote));
                         continue;
                     };
+                    if !it.is_dir
+                        && let Some(first) = case_twin(&mut req.local_names, &local, &it.remote, req.folds_case)
+                    {
+                        req.twins += 1;
+                        self.be.log(
+                            LogLevel::Error,
+                            "SWftp",
+                            format!("{} was left out: it differs from {first} only in case, and this folder can't keep both", it.remote),
+                        );
+                        continue;
+                    }
                     self.queue.add(NewTransfer {
                         dir: Direction::Download,
                         kind: if it.is_dir { Kind::Mkdir } else { Kind::File },
@@ -1665,9 +1720,13 @@ impl SwApp {
                     });
                     req.files += usize::from(!it.is_dir);
                 }
-                let files = req.files;
+                let (files, twins) = (req.files, req.twins);
                 if done {
                     self.tabs[idx].trees.remove(&id);
+                    if twins > 0 {
+                        self.notify(format!("Queued {files} download(s); {twins} left out: names that differ only in case (see the message log)"), true);
+                        return;
+                    }
                 }
                 // Several folder downloads can scan at once (one per tab): show their total.
                 let epoch = self.queue.cancel_epoch;
@@ -1796,9 +1855,9 @@ impl SwApp {
                     return;
                 }
                 if self.settings.confirm_delete {
-                    self.dialog = Some(Dialog::ConfirmDelete { tab: tab_id, side: Side::Local, items });
+                    self.dialog = Some(Dialog::ConfirmDelete { tab: tab_id, side: Side::Local, items, refused: false });
                 } else {
-                    self.delete_local(idx, items);
+                    self.delete_local(idx, items, self.settings.delete_to_trash);
                 }
             }
             PaneAction::Mkdir => {
@@ -1974,7 +2033,7 @@ impl SwApp {
                     return;
                 }
                 if self.settings.confirm_delete {
-                    self.dialog = Some(Dialog::ConfirmDelete { tab: tab_id, side: Side::Remote, items });
+                    self.dialog = Some(Dialog::ConfirmDelete { tab: tab_id, side: Side::Remote, items, refused: false });
                 } else if let Some(s) = &self.tabs[idx].session {
                     s.send(SessionCmd::Delete { items });
                 }
@@ -2092,9 +2151,23 @@ impl SwApp {
         });
     }
 
-    fn delete_local(&mut self, idx: usize, items: Vec<(String, bool)>) {
+    /// Deletes local items, to the recycle bin if `to_trash`. Items the recycle bin refuses
+    /// (a USB stick or network drive without one, a very long path) are kept, and the user is
+    /// asked whether to delete them permanently instead.
+    fn delete_local(&mut self, idx: usize, items: Vec<(String, bool)>, to_trash: bool) {
+        if to_trash {
+            let kinds: HashMap<String, bool> = items.iter().cloned().collect();
+            let refused = local::trash_each(items);
+            self.refresh_local(idx);
+            if let Some((_, why)) = refused.first() {
+                self.notify(format!("{} item(s) couldn't be moved to the recycle bin: {why}", refused.len()), true);
+                let items = refused.into_iter().map(|(p, _)| (kinds.get(&p).copied().unwrap_or(false), p)).map(|(is_dir, p)| (p, is_dir)).collect();
+                self.dialog = Some(Dialog::ConfirmDelete { tab: self.tabs[idx].id, side: Side::Local, items, refused: true });
+            }
+            return;
+        }
         for (p, _) in items {
-            if let Err(e) = local::delete(Path::new(&p), self.settings.delete_to_trash) {
+            if let Err(e) = local::delete(Path::new(&p), false) {
                 self.notify(format!("Delete failed: {e:#}"), true);
             }
         }
@@ -2831,15 +2904,24 @@ In a URL, write '@' in a password as %40 and '/' as %2F.",
                     })
                     .inner
                 }
-                Dialog::ConfirmDelete { items, side, .. } => {
+                Dialog::ConfirmDelete { items, side, refused, .. } => {
                     ui.heading(format!("{}  Confirm deletion", ic::TRASH));
                     ui.add_space(4.0);
+                    if *refused {
+                        ui.colored_label(theme::WARN, "These couldn't be moved to the recycle bin, so nothing was deleted.");
+                    }
                     let files = items.iter().filter(|i| !i.1).count();
                     let dirs = items.len() - files;
                     ui.label(format!(
                         "Really delete {files} file(s) and {dirs} director{} {}?",
                         if dirs == 1 { "y" } else { "ies" },
-                        if *side == Side::Remote { "from the server" } else if self.settings.delete_to_trash { "(to the recycle bin)" } else { "permanently" }
+                        if *side == Side::Remote {
+                            "from the server"
+                        } else if self.settings.delete_to_trash && !*refused {
+                            "(to the recycle bin)"
+                        } else {
+                            "permanently"
+                        }
                     ));
                     if dirs > 0 {
                         ui.colored_label(theme::WARN, "Directories will be deleted including all of their contents.");
@@ -3127,10 +3209,10 @@ In a URL, write '@' in a password as %40 and '/' as %2F.",
                 self.quit_confirmed = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            Dialog::ConfirmDelete { tab, side, items } if result == Some(true) => {
+            Dialog::ConfirmDelete { tab, side, items, refused } if result == Some(true) => {
                 let Some(idx) = self.tab_index(tab) else { return };
                 match side {
-                    Side::Local => self.delete_local(idx, items),
+                    Side::Local => self.delete_local(idx, items, self.settings.delete_to_trash && !refused),
                     Side::Remote => {
                         if let Some(s) = &self.tabs[idx].session {
                             s.send(SessionCmd::Delete { items });
@@ -3816,9 +3898,12 @@ impl eframe::App for SwApp {
     }
 }
 
+/// Uploads to queue, and one message per item left out (its name isn't valid text).
+type UploadScan = (Vec<NewTransfer>, Vec<String>);
+
 /// The transfers that upload `paths` (files and whole folders) into `remote_dir`.
 /// Folders are walked with `ex` (the roots in `paths` always go).
-fn upload_transfers(paths: &[PathBuf], remote_dir: &str, site: &Arc<ConnectParams>, show_hidden: bool, ex: &Exclusions) -> Vec<NewTransfer> {
+fn upload_transfers(paths: &[PathBuf], remote_dir: &str, site: &Arc<ConnectParams>, show_hidden: bool, ex: &Exclusions) -> UploadScan {
     let upload = |kind, local, remote, size| NewTransfer {
         dir: Direction::Upload,
         kind,
@@ -3832,18 +3917,23 @@ fn upload_transfers(paths: &[PathBuf], remote_dir: &str, site: &Arc<ConnectParam
         sync: None,
     };
     let mut out = Vec::new();
+    let mut left_out = Vec::new();
     for p in paths {
         let Ok(meta) = std::fs::metadata(p) else { continue };
         if meta.is_dir() {
-            for item in local::walk(p, show_hidden, ex) {
+            let (items, skipped) = local::walk_reporting(p, show_hidden, ex);
+            left_out.extend(skipped);
+            for item in items {
                 out.push(upload(if item.is_dir { Kind::Mkdir } else { Kind::File }, item.path, rjoin(remote_dir, &item.rel), item.size));
             }
         } else {
-            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            out.push(upload(Kind::File, p.clone(), rjoin(remote_dir, &name), meta.len()));
+            match p.file_name().map(|n| n.to_str()) {
+                Some(Some(name)) => out.push(upload(Kind::File, p.clone(), rjoin(remote_dir, name), meta.len())),
+                _ => left_out.push(format!("{} was left out: its name isn't valid text (UTF-8)", p.display())),
+            }
         }
     }
-    out
+    (out, left_out)
 }
 
 /// Settings the program changes by itself, which a Settings window opened earlier must not undo.
@@ -3925,6 +4015,23 @@ fn clicked_window(ctx: &egui::Context) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    /// A folder download onto a drive that ignores case: the second of two server names that
+    /// differ only in case would land on the first one's file, so it is left out (and named).
+    #[test]
+    fn case_twins_in_a_folder_download_are_left_out_where_case_is_ignored() {
+        let mut names = HashMap::new();
+        let p = |s: &str| Path::new("C:/dl").join(s);
+        assert_eq!(case_twin(&mut names, &p("src/xt_CONNMARK.h"), "/linux/src/xt_CONNMARK.h", true), None);
+        assert_eq!(case_twin(&mut names, &p("src/xt_connmark.h"), "/linux/src/xt_connmark.h", true), Some("/linux/src/xt_CONNMARK.h".to_string()));
+        assert_eq!(case_twin(&mut names, &p("src/other.h"), "/linux/src/other.h", true), None);
+        // The same file sent again (a walk retried after a lost connection) is not a twin.
+        assert_eq!(case_twin(&mut names, &p("src/other.h"), "/linux/src/other.h", true), None);
+        // Where case matters, both are kept.
+        let mut names = HashMap::new();
+        assert_eq!(case_twin(&mut names, &p("a.h"), "/a.h", false), None);
+        assert_eq!(case_twin(&mut names, &p("A.h"), "/A.h", false), None);
+    }
+
     /// Runs three frames with a window at about (150, 150) - (450, 210) and presses the mouse
     /// at `click` (if any) in the last; returns what `clicked_window` said then. (A window is
     /// laid out unseen in its first frame.)

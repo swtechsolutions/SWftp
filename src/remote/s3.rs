@@ -224,7 +224,8 @@ impl RemoteFs for S3Fs {
                 perms: None,
                 owner: None,
             })),
-            Err(_) => Ok(None),
+            Err(e) if head_absent(&e) => Ok(None),
+            Err(e) => Err(anyhow!("Cannot check whether {path} exists: {e}")),
         }
     }
 
@@ -326,7 +327,12 @@ impl RemoteFs for S3Fs {
         let mut w = ProgressWriter::new(&mut file, ctl.clone());
         let get = async {
             if offset > 0 {
-                bucket.get_object_range_to_writer(&key, offset, None, &mut w).await.map_err(s3err)
+                let status = bucket.get_object_range_to_writer(&key, offset, None, &mut w).await.map_err(s3err)?;
+                // 200 instead of 206: the server sent the whole object, not the rest of it.
+                if !range_honoured(status) {
+                    bail!("The server can't resume downloads (it sent the whole file): download it again");
+                }
+                Ok(status)
             } else {
                 bucket.get_object_to_writer(&key, &mut w).await.map_err(s3err)
             }
@@ -367,4 +373,37 @@ impl RemoteFs for S3Fs {
     }
 
     async fn close(&mut self) {}
+}
+
+/// Whether a ranged GET's status means only the requested part was sent.
+fn range_honoured(status: u16) -> bool {
+    status == 206
+}
+
+/// Whether a failed HEAD means the object doesn't exist. Only "404 Not Found" does: a refusal
+/// (a key that may upload but not read) or a server error says nothing.
+fn head_absent(e: &s3::error::S3Error) -> bool {
+    matches!(e, s3::error::S3Error::HttpFailWithBody(404, _))
+}
+
+#[cfg(test)]
+mod stat_tests {
+    use super::*;
+
+    #[test]
+    fn a_resume_needs_a_partial_reply() {
+        assert!(range_honoured(206));
+        assert!(!range_honoured(200), "the whole object would be appended to the partial file");
+    }
+
+    #[test]
+    fn only_not_found_means_absent() {
+        assert!(head_absent(&s3::error::S3Error::HttpFailWithBody(404, String::new())));
+        // A key that may upload but not read, an SSE-C object, a server error: the object may
+        // well exist, so it must not be overwritten as if it didn't.
+        assert!(!head_absent(&s3::error::S3Error::HttpFailWithBody(403, String::new())));
+        assert!(!head_absent(&s3::error::S3Error::HttpFailWithBody(400, String::new())));
+        assert!(!head_absent(&s3::error::S3Error::HttpFailWithBody(503, String::new())));
+        assert!(!head_absent(&s3::error::S3Error::HttpFail));
+    }
 }

@@ -296,16 +296,38 @@ pub struct LocalItem {
 /// Everything under `root` (included), folders before their contents. Items matching `ex` are
 /// skipped (a matching folder with all of its contents); `root` itself is never checked.
 pub fn walk(root: &Path, show_hidden: bool, ex: &Exclusions) -> Vec<LocalItem> {
+    walk_reporting(root, show_hidden, ex).0
+}
+
+/// An unfinished download or copy (see `copy_file`): never uploaded or synced.
+fn is_partial(name: &str) -> bool {
+    name.ends_with(".swftp-part")
+}
+
+/// A name that can't be shown or sent as text (Linux allows any bytes), as an error message.
+fn not_text(path: &Path) -> String {
+    format!("{} was left out: its name isn't valid text (UTF-8)", path.display())
+}
+
+/// Like [`walk`], but also returns one message per item left out because its name isn't valid
+/// text: sending a mangled name would put the file under the wrong name, or merge two files.
+pub fn walk_reporting(root: &Path, show_hidden: bool, ex: &Exclusions) -> (Vec<LocalItem>, Vec<String>) {
     let mut out = Vec::new();
-    let root_name = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut skipped = Vec::new();
+    let Some(root_name) = root.file_name().map(|n| n.to_str().map(str::to_string)).unwrap_or(Some(String::new())) else {
+        return (out, vec![not_text(root)]);
+    };
     let mut stack = vec![(root.to_path_buf(), root_name)];
     while let Some((dir, rel)) = stack.pop() {
         out.push(LocalItem { path: dir.clone(), rel: rel.clone(), size: 0, is_dir: true });
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for item in rd.flatten() {
-            let name = item.file_name().to_string_lossy().to_string();
             let p = item.path();
-            if (!show_hidden && is_hidden(&p, &name)) || ex.is_excluded(&name) {
+            let Some(name) = item.file_name().to_str().map(str::to_string) else {
+                skipped.push(not_text(&p));
+                continue;
+            };
+            if (!show_hidden && is_hidden(&p, &name)) || ex.is_excluded(&name) || is_partial(&name) {
                 continue;
             }
             let Ok(ft) = item.file_type() else { continue };
@@ -320,7 +342,7 @@ pub fn walk(root: &Path, show_hidden: bool, ex: &Exclusions) -> Vec<LocalItem> {
             }
         }
     }
-    out
+    (out, skipped)
 }
 
 /// What `stat` found for a file-or-link entry.
@@ -391,8 +413,13 @@ pub fn scan_tree(root: &Path, ex: &Exclusions, cancel: &std::sync::atomic::Atomi
                     continue;
                 }
             };
-            let name = item.file_name().to_string_lossy().to_string();
-            if ex.is_excluded(&name) {
+            // A name that isn't text can't be matched with the other side: the folder can't be
+            // trusted (absent, the other side's copy would look deleted).
+            let Some(name) = item.file_name().to_str().map(str::to_string) else {
+                bad = Some(std::io::Error::other(not_text(&item.path())));
+                continue;
+            };
+            if ex.is_excluded(&name) || is_partial(&name) {
                 continue;
             }
             let key = if rel.is_empty() { name } else { format!("{rel}/{name}") };
@@ -422,6 +449,16 @@ pub fn scan_tree(root: &Path, ex: &Exclusions, cancel: &std::sync::atomic::Atomi
         }
     }
     Ok(tree)
+}
+
+/// Moves each item (path, is_dir) to the trash. Returns those the trash refused, with the
+/// reason: they are left as they were, never deleted permanently without asking.
+pub fn trash_each(items: Vec<(String, bool)>) -> Vec<(String, String)> {
+    trash_each_with(items, |p| trash::delete(p).map_err(|e| e.to_string()))
+}
+
+fn trash_each_with(items: Vec<(String, bool)>, mut trash: impl FnMut(&Path) -> std::result::Result<(), String>) -> Vec<(String, String)> {
+    items.into_iter().filter_map(|(p, _)| trash(Path::new(&p)).err().map(|e| (p, e))).collect()
 }
 
 pub fn delete(path: &Path, to_trash: bool) -> Result<()> {
@@ -505,6 +542,20 @@ fn copy_file(src: &Path, dst: &Path) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&part);
     }
     res
+}
+
+/// Whether names in `dir` are matched ignoring case (Windows, and exFAT, FAT, NTFS or SMB
+/// drives on Linux): found by creating a probe file and looking for it under another case.
+/// If `dir` can't be written to, the system's usual answer.
+pub fn folds_case(dir: &Path) -> bool {
+    let name = format!(".swftp-case-probe-{}", uuid::Uuid::new_v4().simple());
+    let probe = dir.join(&name);
+    if std::fs::File::create_new(&probe).is_err() {
+        return cfg!(windows);
+    }
+    let folds = dir.join(name.to_uppercase()).exists();
+    let _ = std::fs::remove_file(&probe);
+    folds
 }
 
 /// Find a free "name (n).ext" variant of `path`.
@@ -740,6 +791,65 @@ mod copy_tests {
         assert_eq!(t["j"], crate::sync::Node::Unreadable, "{t:?}");
         assert!(t.contains_key("real/f.txt") && !t.contains_key("j/f.txt"), "{t:?}");
         let _ = std::fs::remove_dir(tmp.join("j"));
+    }
+
+    /// Windows' and Linux's usual drives: whether a folder tells case apart is found out, not
+    /// assumed from the system (an exFAT or SMB drive on Linux doesn't).
+    #[test]
+    fn case_folding_is_detected_per_folder() {
+        let tmp = scratch("fold-probe");
+        assert_eq!(folds_case(&tmp), cfg!(windows));
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "the probe file is removed");
+        // A folder that can't be written to: the system's usual answer.
+        assert_eq!(folds_case(&tmp.join("missing")), cfg!(windows));
+    }
+
+    /// An unfinished download's `.swftp-part` file is never uploaded or synced.
+    #[test]
+    fn partial_downloads_are_never_sent() {
+        let tmp = scratch("part-skip");
+        std::fs::create_dir_all(tmp.join("d")).unwrap();
+        std::fs::write(tmp.join("d").join("big.iso.swftp-part"), b"x").unwrap();
+        std::fs::write(tmp.join("d").join("ok.txt"), b"x").unwrap();
+        let rels: Vec<String> = walk(&tmp.join("d"), true, &Exclusions::default()).into_iter().map(|i| i.rel).collect();
+        assert_eq!(rels, vec!["d".to_string(), "d/ok.txt".to_string()]);
+        let t = scan_tree(&tmp, &Exclusions::default(), &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert!(t.contains_key("d/ok.txt") && !t.contains_key("d/big.iso.swftp-part"), "{t:?}");
+    }
+
+    #[test]
+    fn items_the_trash_refuses_are_kept_and_returned() {
+        let tmp = scratch("trash-refused");
+        let (a, b) = (tmp.join("a.txt"), tmp.join("b.txt"));
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"y").unwrap();
+        let items = vec![(a.display().to_string(), false), (b.display().to_string(), false)];
+        let refused =
+            trash_each_with(items, |p| if p.ends_with("b.txt") { Err("no trash here".into()) } else { std::fs::remove_file(p).map_err(|e| e.to_string()) });
+        assert!(!a.exists(), "the trash took a.txt");
+        assert!(b.exists(), "a file the trash refused is never deleted permanently");
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0].0, b.display().to_string());
+        assert!(refused[0].1.contains("no trash here"), "{refused:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn names_that_are_not_text_are_never_mangled() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = scratch("non-utf8");
+        std::fs::create_dir_all(tmp.join("d")).unwrap();
+        std::fs::write(tmp.join("d").join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt")), b"x").unwrap();
+        std::fs::write(tmp.join("d").join("ok.txt"), b"x").unwrap();
+        // A folder upload leaves it out (with the error reported) instead of sending a mangled name.
+        let (items, skipped) = walk_reporting(&tmp.join("d"), true, &Exclusions::default());
+        assert!(items.iter().all(|i| !i.rel.contains('\u{FFFD}')), "{:?}", items.iter().map(|i| &i.rel).collect::<Vec<_>>());
+        assert!(items.iter().any(|i| i.rel == "d/ok.txt"));
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        // A sync scan can't trust the folder: nothing in it may be deleted on either side.
+        let t = scan_tree(&tmp, &Exclusions::default(), &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert_eq!(t["d"], crate::sync::Node::Unreadable, "{t:?}");
+        assert!(t.keys().all(|k| !k.contains('\u{FFFD}')), "{t:?}");
     }
 
     #[test]

@@ -254,7 +254,8 @@ impl RemoteFs for SftpFs {
     async fn stat(&mut self, path: &str) -> Result<Option<Entry>> {
         match self.sftp.metadata(path).await {
             Ok(m) => Ok(Some(attrs_to_entry(rname(path).to_string(), &m, None))),
-            Err(_) => Ok(None),
+            Err(e) if sftp_absent(&e) => Ok(None),
+            Err(e) => Err(anyhow!("Cannot check whether {path} exists: {e}")),
         }
     }
 
@@ -337,5 +338,30 @@ impl RemoteFs for SftpFs {
     async fn close(&mut self) {
         let _ = self.sftp.close().await;
         let _ = self.handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+    }
+}
+
+/// Whether a failed stat means the file doesn't exist: only "no such file" does.
+fn sftp_absent(e: &russh_sftp::client::error::Error) -> bool {
+    matches!(e, russh_sftp::client::error::Error::Status(s) if s.status_code == russh_sftp::protocol::StatusCode::NoSuchFile)
+}
+
+#[cfg(test)]
+mod stat_tests {
+    use super::*;
+    use russh_sftp::protocol::{Status, StatusCode};
+
+    fn status(code: StatusCode) -> russh_sftp::client::error::Error {
+        russh_sftp::client::error::Error::Status(Status { id: 0, status_code: code, error_message: String::new(), language_tag: String::new() })
+    }
+
+    #[test]
+    fn only_no_such_file_means_absent() {
+        assert!(sftp_absent(&status(StatusCode::NoSuchFile)));
+        // Anything else (permission denied, a failure, a dropped connection) says nothing about
+        // whether the file is there: it must not be overwritten as if it weren't.
+        assert!(!sftp_absent(&status(StatusCode::PermissionDenied)));
+        assert!(!sftp_absent(&status(StatusCode::Failure)));
+        assert!(!sftp_absent(&russh_sftp::client::error::Error::Timeout));
     }
 }

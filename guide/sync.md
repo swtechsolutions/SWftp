@@ -27,7 +27,7 @@ SWftp looks through both folders first, then lists what it would do, in groups:
 - **Upload** and **Download**
 - **Delete on server** and **Delete locally**
 - **Conflicts** (two-way only, see below)
-- **Can't sync**: things SWftp can't handle safely, such as a file on one side and a folder with the same name on the other, names that differ only in upper and lower case, or folders it couldn't read
+- **Can't sync**: things SWftp can't handle safely, such as a file on one side and a folder with the same name on the other, names that differ only in upper and lower case (even where this computer tells them apart, since the other side may not), or folders it couldn't read or whose names aren't valid text
 
 Every item has a checkbox, so you can leave things out. Press **Start** to go ahead. If the folders already match, the preview says *Already in sync*.
 
