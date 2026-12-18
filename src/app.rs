@@ -2881,7 +2881,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.",
         let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut next: Option<Dialog> = None;
-        let modal = egui::Modal::new(egui::Id::new("dialog")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("dialog")).show(ctx, |ui| {
             ui.set_min_width(360.0);
             match &mut dialog {
                 Dialog::Input { title, label, value, kind, .. } => {
@@ -3370,7 +3370,7 @@ In a URL, write '@' in a password as %40 and '/' as %2F.",
         }
         let Some(mut pu) = self.prompt.take() else { return };
         let mut done: Option<PromptReply> = None;
-        egui::Modal::new(egui::Id::new("backend-prompt")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("backend-prompt")).show(ctx, |ui| {
             ui.set_max_width(520.0);
             match &pu.prompt {
                 Prompt::HostKey { host, algorithm, fingerprint, changed_from, .. } => {

@@ -15,7 +15,7 @@ use egui_phosphor::regular as ic;
 
 /// Where the events queued by the menu wait for the next frame.
 fn pending_id() -> Id {
-    Id::new("swftp_edit_menu_pending")
+    Id::unique("swftp_edit_menu_pending")
 }
 
 pub trait EditMenu: Sized {
@@ -93,7 +93,12 @@ fn attach(response: &Response, password: bool) {
             queued = Some(vec![key(Key::A, Modifiers::COMMAND)]);
         }
         if let Some(events) = queued {
-            // Clicking the menu may have taken focus; give it back so the field sees the events.
+            // Clicking the menu takes focus from the field, and the field drops its selection
+            // when it loses focus. Give both back so the field acts on what was selected.
+            if let (Some((a, b)), Some(mut state)) = (saved, TextEditState::load(ui.ctx(), id)) {
+                state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
+                state.store(ui.ctx(), id);
+            }
             ui.memory_mut(|m| m.request_focus(id));
             ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Vec<Event>>(pending_id()).extend(events));
             ui.ctx().request_repaint();

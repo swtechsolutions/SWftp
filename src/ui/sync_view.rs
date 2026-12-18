@@ -266,7 +266,7 @@ pub fn show(ctx: &egui::Context, state: &mut SyncState) -> Vec<SyncAction> {
     let mut actions = Vec::new();
     let mut open = true;
     let title = format!("{}  Synchronize folders", ic::ARROWS_CLOCKWISE);
-    let mut win = egui::Window::new(title).id(egui::Id::new("sync-window")).open(&mut open).collapsible(false);
+    let mut win = egui::Window::new(title).id(egui::Id::unique("sync-window")).open(&mut open).collapsible(false);
     win = match state {
         SyncState::Preview(_) => win.default_size([860.0, 520.0]).resizable(true),
         _ => win.resizable(false).default_width(420.0),

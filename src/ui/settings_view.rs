@@ -25,7 +25,7 @@ impl Page {
 }
 
 fn page_id() -> egui::Id {
-    egui::Id::new("settings-page")
+    egui::Id::unique("settings-page")
 }
 
 /// Open the settings window on a specific page next time it is shown.
@@ -154,7 +154,7 @@ fn exclusions_section(ui: &mut egui::Ui, s: &mut Settings) {
     ui.heading("Exclusions");
     ui.weak(crate::ui::site_manager::EXCLUSIONS_HELP);
     ui.weak("This global list is the starting point for new sites. Each site has its own copy in the Site Manager; saving a change here asks which sites it applies to.");
-    let id = egui::Id::new("settings-exclusions-text");
+    let id = egui::Id::unique("settings-exclusions-text");
     let mut text: String = ui.ctx().data(|d| d.get_temp(id)).unwrap_or_default();
     if crate::exclude::parse_lines(&text) != s.exclusions {
         text = s.exclusions.join("\n");
