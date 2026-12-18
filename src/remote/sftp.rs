@@ -379,3 +379,119 @@ mod stat_tests {
         assert!(!sftp_absent(&russh_sftp::client::error::Error::Timeout));
     }
 }
+
+/// The key types SWftp could load before russh 0.66 split them into optional features. Each
+/// feature that's missing makes one of these fail, so turning one off by accident is caught here.
+/// The keys are throwaway ones made for this test only; they open nothing.
+#[cfg(test)]
+mod key_file_tests {
+    use russh::keys::{Algorithm, EcdsaCurve, load_secret_key};
+
+    const ED25519: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+QyNTUxOQAAACCE+lZcFp/pUXFinze0R+vfZ19FQAbnkOlwh5MKsfJKzAAAAIgDrFrDA6xa
+wwAAAAtzc2gtZWQyNTUxOQAAACCE+lZcFp/pUXFinze0R+vfZ19FQAbnkOlwh5MKsfJKzA
+AAAEAZurHTkz/1aX4S7Mi8Zw8tZ7ppkW47eh6BHvp0UI5pwYT6VlwWn+lRcWKfN7RH699n
+X0VABueQ6XCHkwqx8krMAAAABHRlc3QB
+-----END OPENSSH PRIVATE KEY-----\n";
+
+    const ECDSA: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAaAAAABNlY2RzYS
+1zaGEyLW5pc3RwMjU2AAAACG5pc3RwMjU2AAAAQQTdmrK13NgQ9vjfdu2upa5JnJ3EHhJH
+4uTXxj5WLE3SHoNGx94Ob4gAETOF8oVANEfyVYjfnHWFOjWLVJ2hv3MqAAAAoOkkClXpJA
+pVAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBN2asrXc2BD2+N92
+7a6lrkmcncQeEkfi5NfGPlYsTdIeg0bH3g5viAARM4XyhUA0R/JViN+cdYU6NYtUnaG/cy
+oAAAAgeD70zoiw3gRBauJ5NsNGRUBIzdn7ZgbA3VR82WnxiIAAAAAEdGVzdAECAwQ=
+-----END OPENSSH PRIVATE KEY-----\n";
+
+    const RSA: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABFwAAAAdzc2gtcn
+NhAAAAAwEAAQAAAQEAsDgo7H1Bpiq066vHjZVVgd7Cf7igI/iIi7x6EW6WLt3JyoenEOIQ
+zIL0wPkhTcpLdZtIMQdBf2i26F02/7ppAYIQqMJRDqCO6/bIlmsCM8kBC5/VCIw90lqTSa
+QMArxoUe/bspGHaT9ji9ET+/2biwkCeu3mSLun5eP9J+6j2qWeLE8Wd7+t4w9kNegPVcSy
+c21BLSep5qQMgrrPXQyz6vwN8ggLzxhKXUmrSV/3oaP0P4q4K+KC5muIA1mJs9HJM1EXUv
+2A9b88toBrC2nAEOmFRT1citPxXONnZHmH1uEtbNho7j2h72Ct7rZ9pkuhX+yG6E/0RnIq
+kuh2uOE57QAAA8Ch2zKDodsygwAAAAdzc2gtcnNhAAABAQCwOCjsfUGmKrTrq8eNlVWB3s
+J/uKAj+IiLvHoRbpYu3cnKh6cQ4hDMgvTA+SFNykt1m0gxB0F/aLboXTb/umkBghCowlEO
+oI7r9siWawIzyQELn9UIjD3SWpNJpAwCvGhR79uykYdpP2OL0RP7/ZuLCQJ67eZIu6fl4/
+0n7qPapZ4sTxZ3v63jD2Q16A9VxLJzbUEtJ6nmpAyCus9dDLPq/A3yCAvPGEpdSatJX/eh
+o/Q/irgr4oLma4gDWYmz0ckzURdS/YD1vzy2gGsLacAQ6YVFPVyK0/Fc42dkeYfW4S1s2G
+juPaHvYK3utn2mS6Ff7IboT/RGciqS6Ha44TntAAAAAwEAAQAAAQAFepAufsbK/rJrzluG
+B8x7XRyRIdbGxNwinhGcgk1EjUGQHK9sILSIKz0mqnLniysqmlFAXFBOwLJzydbN1MhIKK
+NRyo2AcID+Y0iWwU0gT4xLBc/hiWda/NUYpHNO0CKdLjbXgoX3gXtGllGc/iRMdRNWP5hv
+OU24dyIV5anuAGF6O0Z/BijoPsCxPQ13XgwUU2CTTHh+/pEiPGFgoS0pX3beF+3qxHHppV
+qhq20cO6D0vvQ8mlSW72rTTpO5CPaaktWxSTCpmZEuWcTQxfLlPj5DoUDHxg0HO/UFwKEY
+ao17joNr/N0sIeCuUGh5jUEyoLazKUr5latm3S8yeYghAAAAgQC5CgbDVUbKC4uw9tzmC9
+emDOnUm3GNiKf1pv+Gp+ufZ51UH8hbyVuuLbduKUDihWAFzLYWGAfYdWKG3vYsTT9Onkq4
+ewrdlWr5bPb1mFm29/hWKUfZBRMXezhH5p891WZaZfrRDDr+yyZI8mc0HFuPQ5TEDIn4tu
+s3+mgt3Xy/ZAAAAIEA365VAS38eGzAwPC9TcFoJOLxwY5uoheq8Zzh40sru/XaR9OmUjxz
+kgop6aE5gJuePhgaKGLqlA1wjIZH9rQ5W5tDHCqqcLAz9V8b2h7u0mvc59I+u1WCtgfJ+g
+lU5jjN4fIQGnGQ5os/4lrtuVDEc5y7IIP79wc5WV9JHMh3fA0AAACBAMmuSOSeJBXNdarB
+3UjRrqIkrdmuW+p3N31cXXUD36z0j6rZBemwVSBCNokbF51lj8vnxd9sLPW8HS0BCIZDbX
+aKhlSuXVn8PyiR9RfKvorzu/beJvCRINf/+GIdzTyxNM0Cm/VuAyl46kKLOBli4+aCLOi6
+CSdyFmzajfP+lN1hAAAABHRlc3QBAgMEBQY=
+-----END OPENSSH PRIVATE KEY-----\n";
+
+    const ED25519_ENC: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABAhpqfnwr
+sDNTc8r0C/Yo67AAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIDrFKgCSyFfLuBAX
+yUF6lDnyML+aekhbVZPuW/r37+bPAAAAkEYo4BEsygLBB1FFHdURcDnsoDavbYpHAQoiYV
+HQMO6GDncX8G+HvuBPGvFzoq0XzeWi3adVZcj90SafGyD7eo1VIMYLxB30FmkShOkoRFga
+VwZD5skXsUSukHDEiPzbmAOUqDWhQKpcKaPQurNWKe27YeLO6DSM5GcezZrY0suO+7SKGP
+aoscmCUaLnB4ovZA==
+-----END OPENSSH PRIVATE KEY-----\n";
+
+    const RSA_PEM: &str = "-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEAo5reZbv6x+YPB6bIYTeHONVKzMEpuc0dJrIihoBc+oDU8XhE
+ZOLXJg6EtObAa0dYP4Z9GPiETrjCkPoSNsxz18JpDQXVqIOZQhMxI+1wXB5T11ej
+8NSeBJkplWIsQGGANu9UxpSBSmr6OxdeqDoTUP2a3Bp8+OcqVs6AqZIFmX1qKEUO
+gdcgmHKEgq0ZCQYQJNd1VCkJ2O3VhZdR2f4v455959WjUuQZBRcg+0Los+bK2LgD
+Obw0+Xp/4qb4oCTTbIfni+9YjASx6vBJ135xcjUb35jAAn0yEGt+6Fdj+BBmWt7p
+5WUWo3W5PhHt9F0h+mO8IJp3Qbit+n/8fL+2QQIDAQABAoIBAADBIQ2GcnCtduPH
+Laoy6DhTnssepySdiVamTi6qVO+eKJWY5N0U8csnHqDxQTd8qVdPpjMlDS0id50G
+B1KjrOEG51C/4Q4EsZ3g93emShsrlw8rFpAkh5v1msxB8FwJf3EC7ombvTLWkRbZ
+W3DZBzubjawTm4aDxndWB++K57O6ltLs5z+ym6ONdeKsq9kGyM54m1Vlv5/pxz2V
+J6ILfQ3jw/MR/JBnGYILK6/seDWwSETczsWh09CXa2jX/ZPqyy7B+t92eRC1ttDk
++LfmDYeE76YYapuYeIWFOOmACPfqPXO263q4hAU8mT7NqdPLYGnjhvU8ooJr3p2J
+Enr+AbECgYEA1h5zlu3HAF9lcVEqJFnhBDUZTimW/EGEJGyicu7KjazebyykakTA
+1RWtEWvTqJDqdKJwaSEUYdoCD91pba4jgNwsDRBiCmv/l7c3kwDbVPujwy97kdZq
+e0p3i8K6/F5vN/JuTM0V3gldz6XoZHSZPqmhfg5HmZOw3V7E5Yq+o7kCgYEAw5sJ
+dgU71x0u/evedzRFke1bBkbJ3PzGkpu2akV3vgzKDny4qFAGCO3my2DfMEVCn2ez
+SIWRFpubKxxO3TlP3ktSiRO4LoQgP6fI5TeLD0WTRXrsJdy9prIUyD/yUAYqgZ1s
+KdQr3Iv5jXaEMEubFy2X2FsEKwhCiYVlS7bjeskCgYEAl7/HLg1gvyvc6j2av16P
+sfqr75BcOHV6YJI5Y3lHRrdggaxC7inB/IK7QKCJxmrGL1k8j9Vo65ylX3cNFDWZ
+ZecktTGKOlamM3EfSukNiSI6wsdxLT+oAa8aIIwnF1saOa1wbK/gspcyzEqJ9EAK
+p7VzBbK7HeXlME7M/t2hFMkCgYBjVFd5ly7MDgXO6/gMkH7Dm8Sda1UW40XzLR90
+19H2sIfq02ryDbEC18xbetXbrVAnooFoUmtbD6m8OqPRs0jbmWRQN7NP68h0ir95
+prr3Bl3C6qkAkRe9jrD+/3oNKRRsvYQvuY6McIhJTeXSoJIhMwXo2E9Fiuw+6X6G
+9FiQAQKBgDdffuaNP3kcid+cCHmrM6e4A/BKzGG59kAyBENwQZI2WBZVWKOwxHsn
+fXiWTvod25g/KqkTw12k1R31QCpPyINE2Ro4G69iF1+I867UKxzUL1ddNmnFaRBP
+fBH+mHYDHBUw6CU9xFHCu9EQwOXS9ABapD5xQEWWW8m92A+e1vji
+-----END RSA PRIVATE KEY-----\n";
+
+    fn load(name: &str, text: &str, password: Option<&str>) -> Result<russh::keys::PrivateKey, russh::keys::Error> {
+        let path = std::env::temp_dir().join(format!("swftp-keytest-{}-{name}", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        let key = load_secret_key(&path, password);
+        let _ = std::fs::remove_file(&path);
+        key
+    }
+
+    #[test]
+    fn loads_ed25519_ecdsa_and_rsa_keys() {
+        assert_eq!(load("ed25519", ED25519, None).unwrap().algorithm(), Algorithm::Ed25519);
+        assert_eq!(load("ecdsa", ECDSA, None).unwrap().algorithm(), Algorithm::Ecdsa { curve: EcdsaCurve::NistP256 });
+        assert!(matches!(load("rsa", RSA, None).unwrap().algorithm(), Algorithm::Rsa { .. }));
+    }
+
+    #[test]
+    fn loads_old_pem_rsa_keys() {
+        assert!(matches!(load("rsa_pem", RSA_PEM, None).unwrap().algorithm(), Algorithm::Rsa { .. }));
+    }
+
+    #[test]
+    fn loads_password_protected_keys() {
+        assert_eq!(load("enc", ED25519_ENC, Some("secret")).unwrap().algorithm(), Algorithm::Ed25519);
+        assert!(load("enc-wrong", ED25519_ENC, Some("wrong")).is_err());
+    }
+}
