@@ -86,7 +86,7 @@ xdg-desktop-portal = "*"
 # GUI
 eframe = { version = "0.36", features = ["glow"] }
 egui_extras = "0.36"
-egui-phosphor = "0.14"
+egui-phosphor = "0.15"
 rfd = "0.18"
 pollster = "1"
 
