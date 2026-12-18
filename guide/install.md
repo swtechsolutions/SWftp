@@ -12,6 +12,13 @@ Download SWftp from the [releases page](https://github.com/swtechsolutions/SWftp
 !!! note "File names in 0.5.3 and earlier"
     Releases up to 0.5.3 used the names `SWftp-<version>-setup.exe`, `swftp_<version>-1_amd64.deb` and `swftp-<version>-1.x86_64.rpm`.
 
+## Checking a download
+
+From 0.5.8, each release also has a `SHA256SUMS` file listing every file's checksum. To check that a download arrived intact and is the published file, compare its checksum with the one listed there:
+
+- **Windows** (PowerShell): `Get-FileHash .\SWftp-<version>-x64.exe`
+- **Linux:** put `SHA256SUMS` beside the download and run `sha256sum -c SHA256SUMS --ignore-missing`
+
 ## Windows
 
 Run `SWftp-<version>-x64.exe` and follow the steps. You can install SWftp:

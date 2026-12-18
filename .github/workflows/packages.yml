@@ -37,7 +37,7 @@ jobs:
     name: Check the version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: The tag matches Cargo.toml
         if: github.ref_type == 'tag'
         run: |
@@ -52,14 +52,14 @@ jobs:
     needs: version
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Inno Setup
-        run: choco install innosetup -y --no-progress
+        run: choco install innosetup --version 6.7.1 --allow-downgrade -y --no-progress
       - name: Build
         run: powershell -ExecutionPolicy Bypass -File installer\build.ps1 -SkipDebug
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: swftp-windows
           path: dist/SWftp-*-x64.exe
@@ -77,15 +77,15 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             ca-certificates curl git build-essential pkg-config \
             libxkbcommon-dev libwayland-dev libxcursor-dev libxrandr-dev libxi-dev libx11-dev libdbus-1-dev
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: bash packaging/linux/build-deb.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: swftp-deb
           path: target/debian/*.deb
@@ -103,17 +103,17 @@ jobs:
           dnf config-manager --set-enabled crb
           dnf install -y --allowerasing git gcc gcc-c++ make pkgconf-pkg-config curl \
             libxkbcommon-devel wayland-devel libXcursor-devel libXrandr-devel libXi-devel libX11-devel dbus-devel
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: bash packaging/linux/build-rpm.sh
       - name: What the package needs
         run: rpm -qp --requires target/generate-rpm/*.rpm
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: swftp-rpm
           path: target/generate-rpm/*.rpm
@@ -129,8 +129,8 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed base-devel pacman-contrib git
           useradd -m builder
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: swftp-deb
           path: deb
@@ -141,7 +141,7 @@ jobs:
           su builder -c "bash packaging/arch/build-arch.sh deb/SWftp-*-x64.deb"
       - name: The recipe for the AUR
         run: cat target/arch/PKGBUILD target/arch/.SRCINFO
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: swftp-arch
           path: target/arch/SWftp-*-x64.pkg.tar.zst
@@ -153,7 +153,7 @@ jobs:
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: swftp-arch
       - name: Install with pacman (pulls in the dependencies)
@@ -184,7 +184,7 @@ jobs:
       matrix:
         image: ["ubuntu:22.04", "ubuntu:24.04", "debian:12"]
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: swftp-deb
       - name: Install with apt (pulls in the dependencies)
@@ -227,7 +227,7 @@ jobs:
       - name: Tools
         if: startsWith(matrix.image, 'opensuse')
         run: zypper --non-interactive install tar gzip
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: swftp-rpm
       - name: Install (pulls in the dependencies)
@@ -253,7 +253,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: swftp-*
           merge-multiple: true
@@ -262,10 +262,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          ls -l
+          files="SWftp-${TAG#v}-x64.exe SWftp-${TAG#v}-x64.deb SWftp-${TAG#v}-x64.rpm SWftp-${TAG#v}-x64.pkg.tar.zst"
+          ls -l $files
+          # Checksums, so a download can be checked (sha256sum -c SHA256SUMS --ignore-missing).
+          sha256sum $files > SHA256SUMS
+          cat SHA256SUMS
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
               --title "SWftp ${TAG#v}" --notes "Release notes to follow."
           fi
-          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
-            SWftp-*-x64.exe SWftp-*-x64.deb SWftp-*-x64.rpm SWftp-*-x64.pkg.tar.zst
+          # A published release's files are never replaced (re-running this run after
+          # publishing would swap them for different builds): only a draft is filled.
+          if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" != "true" ]; then
+            echo "::error::The release for $TAG is already published: its files are left as they are"
+            exit 1
+          fi
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber $files SHA256SUMS

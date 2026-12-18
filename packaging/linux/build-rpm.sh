@@ -7,7 +7,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-command -v cargo-generate-rpm >/dev/null || cargo install --locked cargo-generate-rpm
+# The version the releases are built with.
+command -v cargo-generate-rpm >/dev/null || cargo install --locked cargo-generate-rpm --version 0.21.1
 cargo build --release
 bash packaging/linux/render-icons.sh
 version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"

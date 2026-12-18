@@ -6,7 +6,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-command -v cargo-deb >/dev/null || cargo install --locked cargo-deb
+# The version the releases are built with.
+command -v cargo-deb >/dev/null || cargo install --locked cargo-deb --version 3.8.0
 bash packaging/linux/render-icons.sh
 version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"
 mkdir -p target/debian
