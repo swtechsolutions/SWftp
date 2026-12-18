@@ -395,7 +395,7 @@ impl Pane {
         // registered *before* the rows: egui gives clicks to the widget registered last, so a
         // background added after the table would swallow every row click and right-click.
         let bg_rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), avail.max(60.0)));
-        let bg = ui.interact(bg_rect, ui.id().with(("pane-bg", tab_id, is_local)), Sense::click());
+        let bg = ui.interact(bg_rect, ui.scope_id().with(("pane-bg", tab_id, is_local)), Sense::click());
         let table_resp = ui
             .scope(|ui| {
                 ui.set_min_height(avail.max(60.0));
@@ -852,7 +852,7 @@ mod tests {
             let mut out = ctx.run_ui(input, |ui| {
                 actions = p.show(ui, 1, true, Capabilities::default(), &HashMap::new(), true, true, false, false);
                 if dialog_open {
-                    egui::Modal::new(egui::Id::new("test-dialog")).show(ui.ctx(), |ui| ui.label("Delete?"));
+                    egui::Modal::new(egui::Id::unique("test-dialog")).show(ui.ctx(), |ui| ui.label("Delete?"));
                 }
             });
             out.textures_delta.clear();
@@ -1009,7 +1009,7 @@ mod tests {
                         });
                     }
                     Cover::Modal => {
-                        egui::Modal::new(egui::Id::new("confirm")).show(ui.ctx(), |ui| {
+                        egui::Modal::new(egui::Id::unique("confirm")).show(ui.ctx(), |ui| {
                             ui.label("Delete?");
                         });
                     }
