@@ -9,7 +9,7 @@ cd "$(dirname "$0")/../.."
 
 # The version the releases are built with.
 command -v cargo-generate-rpm >/dev/null || cargo install --locked cargo-generate-rpm --version 0.21.1
-cargo build --release
+cargo build --release --locked
 bash packaging/linux/render-icons.sh
 version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"
 mkdir -p target/generate-rpm

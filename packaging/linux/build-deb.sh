@@ -12,4 +12,4 @@ bash packaging/linux/render-icons.sh
 version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"
 mkdir -p target/debian
 rm -f target/debian/*.deb
-cargo deb --output "target/debian/SWftp-$version-x64.deb" "$@"
+cargo deb --locked --output "target/debian/SWftp-$version-x64.deb" "$@"
