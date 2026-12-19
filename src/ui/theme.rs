@@ -50,7 +50,7 @@ pub fn apply(ctx: &egui::Context, palette: Palette, scale: f32) {
         v.window_fill = rgb(29, 46, 52);
         v.extreme_bg_color = rgb(15, 26, 30);
         v.faint_bg_color = rgb(24, 40, 45);
-        v.code_bg_color = rgb(15, 26, 30);
+        v.code.bg_color = rgb(15, 26, 30);
         v.widgets.noninteractive.bg_fill = rgb(29, 46, 52);
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, rgb(42, 66, 74));
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, rgb(196, 212, 217));
@@ -99,7 +99,8 @@ pub fn apply(ctx: &egui::Context, palette: Palette, scale: f32) {
         w.corner_radius = r;
     }
     v.widgets.inactive.bg_stroke = Stroke::NONE;
-    v.striped = true;
+    v.grid.striped = true;
+    v.table.striped = true;
     ctx.set_visuals(v);
 
     ctx.all_styles_mut(|style| {
