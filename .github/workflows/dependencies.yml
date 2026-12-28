@@ -1,13 +1,24 @@
 # Checks the crates SWftp is built from with cargo-deny (settings in deny.toml): known security
-# problems, withdrawn (yanked) versions, licences, and where crates come from. Runs on every
-# pull request and push to main, and every Monday, since new problems are found in crates
-# that haven't changed.
+# problems, withdrawn (yanked) versions, licences, and where crates come from. Runs when a
+# pull request or a push to main changes the crates or these settings, and every Monday,
+# since new problems are found in crates that haven't changed.
 name: Dependencies
 
+# Runs when the libraries could have changed, and weekly for newly published advisories.
 on:
   pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "deny.toml"
+      - ".github/workflows/dependencies.yml"
   push:
     branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "deny.toml"
+      - ".github/workflows/dependencies.yml"
   schedule:
     - cron: "17 6 * * 1"
   workflow_dispatch:
