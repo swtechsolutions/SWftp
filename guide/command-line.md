@@ -13,6 +13,8 @@
 
     Open SWftp itself once before using `swftp-cli` (see [Installing](install.md#macos-preview)).
 
+    **Before scheduling a job on a Mac, run it once in Terminal.** The first time `swftp-cli` reads a saved password, macOS asks whether it can use your keychain. Click **Always Allow**. A scheduled job has no one to answer that question, so it fails instead. Because SWftp isn't signed by Apple, macOS may ask again after you update SWftp. Run each job once in Terminal after an update, too.
+
 ## Commands
 
 ```

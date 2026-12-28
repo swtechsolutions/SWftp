@@ -101,18 +101,26 @@ jobs:
           codesign --verify --deep --strict /tmp/swftp-dmg/SWftp.app
           uname -m
       - name: The command line runs from the disk image
-        run: /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp-cli --help
+        run: |
+          /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp-cli --help
+          # With the usual settings folder, as a user would run it.
+          /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp-cli list
       - name: The window opens (screenshot)
         # GitHub's Macs are virtual machines whose graphics may not support everything a
-        # real Mac does; a failure here is reported but doesn't fail the build.
+        # real Mac does; a failure here is reported but doesn't fail the build. The next
+        # step checks that the app itself started.
         continue-on-error: true
         run: |
-          export SWFTP_CONFIG_DIR="$RUNNER_TEMP/swftp-config" SWFTP_SCREENSHOT="$PWD/window-macos-15-intel.png" SWFTP_SCREENSHOT_DELAY=5
+          export SWFTP_SCREENSHOT="$PWD/window-macos-15-intel.png" SWFTP_SCREENSHOT_DELAY=5
           /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp & pid=$!
           for i in $(seq 1 60); do kill -0 $pid 2>/dev/null || break; sleep 1; done
           if kill -0 $pid 2>/dev/null; then kill $pid; echo "::warning::SWftp didn't close within 60 seconds"; fi
-          cat "$SWFTP_CONFIG_DIR/graphics.log" || true
           test -s "$SWFTP_SCREENSHOT"
+      - name: The app started and keeps its settings in Application Support
+        run: |
+          log="$HOME/Library/Application Support/ca.Southwest-Tech-Solutions.SWftp/graphics.log"
+          cat "$log"
+          test -s "$log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -139,18 +147,26 @@ jobs:
           codesign --verify --deep --strict /tmp/swftp-dmg/SWftp.app
           uname -m
       - name: The command line runs from the disk image
-        run: /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp-cli --help
+        run: |
+          /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp-cli --help
+          # With the usual settings folder, as a user would run it.
+          /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp-cli list
       - name: The window opens (screenshot)
         # GitHub's Macs are virtual machines whose graphics may not support everything a
-        # real Mac does; a failure here is reported but doesn't fail the build.
+        # real Mac does; a failure here is reported but doesn't fail the build. The next
+        # step checks that the app itself started.
         continue-on-error: true
         run: |
-          export SWFTP_CONFIG_DIR="$RUNNER_TEMP/swftp-config" SWFTP_SCREENSHOT="$PWD/window-macos-latest.png" SWFTP_SCREENSHOT_DELAY=5
+          export SWFTP_SCREENSHOT="$PWD/window-macos-latest.png" SWFTP_SCREENSHOT_DELAY=5
           /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp & pid=$!
           for i in $(seq 1 60); do kill -0 $pid 2>/dev/null || break; sleep 1; done
           if kill -0 $pid 2>/dev/null; then kill $pid; echo "::warning::SWftp didn't close within 60 seconds"; fi
-          cat "$SWFTP_CONFIG_DIR/graphics.log" || true
           test -s "$SWFTP_SCREENSHOT"
+      - name: The app started and keeps its settings in Application Support
+        run: |
+          log="$HOME/Library/Application Support/ca.Southwest-Tech-Solutions.SWftp/graphics.log"
+          cat "$log"
+          test -s "$log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

@@ -52,6 +52,8 @@ for bin in swftp swftp-cli; do
     [ "$minos" = "12.0" ] || { echo "$bin needs macOS $minos, not 12.0" >&2; exit 1; }
 done
 codesign --verify --deep --strict "$app"
+# Run the half of the app this Mac can run, so every build has at least one half tried.
+"$app/Contents/MacOS/swftp-cli" --help >/dev/null
 [ "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$version" ] \
     || { echo "Info.plist version is not $version" >&2; exit 1; }
 

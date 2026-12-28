@@ -120,7 +120,7 @@ To remove it: `sudo pacman -R swftp-bin`
 
 You only need to do this once. After that, SWftp opens normally.
 
-- **Passwords** are saved in your Mac's Keychain. The first time SWftp saves or reads one, macOS may ask whether SWftp can use your keychain. Click **Always Allow**.
+- **Passwords** are saved in your Mac's Keychain. When SWftp reads a saved password, macOS may ask whether SWftp can use your keychain. Click **Always Allow**. Because SWftp isn't signed by Apple, macOS may ask again after each update, and `swftp-cli` asks separately (see [the command line](command-line.md)).
 - **Settings** are kept in `~/Library/Application Support/ca.Southwest-Tech-Solutions.SWftp`. *Help → Open configuration folder* opens it.
 - **To remove SWftp:** drag it from Applications to the Trash. To remove your settings too, delete the folder above.
 
