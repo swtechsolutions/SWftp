@@ -87,14 +87,9 @@ jobs:
           if-no-files-found: error
 
   test-mac:
-    name: Open the .dmg on ${{ matrix.runner }}
+    name: Open the .dmg on an Intel Mac
     needs: mac
-    strategy:
-      fail-fast: false
-      matrix:
-        # Apple Silicon and Intel.
-        runner: [macos-latest, macos-15-intel]
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15-intel
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -112,7 +107,7 @@ jobs:
         # real Mac does; a failure here is reported but doesn't fail the build.
         continue-on-error: true
         run: |
-          export SWFTP_CONFIG_DIR="$RUNNER_TEMP/swftp-config" SWFTP_SCREENSHOT="$PWD/window-${{ matrix.runner }}.png" SWFTP_SCREENSHOT_DELAY=5
+          export SWFTP_CONFIG_DIR="$RUNNER_TEMP/swftp-config" SWFTP_SCREENSHOT="$PWD/window-macos-15-intel.png" SWFTP_SCREENSHOT_DELAY=5
           /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp & pid=$!
           for i in $(seq 1 60); do kill -0 $pid 2>/dev/null || break; sleep 1; done
           if kill -0 $pid 2>/dev/null; then kill $pid; echo "::warning::SWftp didn't close within 60 seconds"; fi
@@ -121,7 +116,46 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: mac-window-${{ matrix.runner }}
+          name: mac-window-macos-15-intel
+          path: window-*.png
+          if-no-files-found: ignore
+      - name: Close the disk image
+        if: always()
+        run: hdiutil detach /tmp/swftp-dmg || true
+
+  test-mac-arm:
+    # Not something a release waits for: GitHub's Apple Silicon Macs are often too busy to
+    # start a job at all. The Intel test above is the one a release needs.
+    name: Open the .dmg on an Apple Silicon Mac
+    needs: mac
+    runs-on: macos-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: swftp-mac
+      - name: Open the disk image (read-only, as a user would)
+        run: |
+          hdiutil attach -readonly -nobrowse -mountpoint /tmp/swftp-dmg SWftp-*-mac.dmg
+          test -L /tmp/swftp-dmg/Applications
+          codesign --verify --deep --strict /tmp/swftp-dmg/SWftp.app
+          uname -m
+      - name: The command line runs from the disk image
+        run: /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp-cli --help
+      - name: The window opens (screenshot)
+        # GitHub's Macs are virtual machines whose graphics may not support everything a
+        # real Mac does; a failure here is reported but doesn't fail the build.
+        continue-on-error: true
+        run: |
+          export SWFTP_CONFIG_DIR="$RUNNER_TEMP/swftp-config" SWFTP_SCREENSHOT="$PWD/window-macos-latest.png" SWFTP_SCREENSHOT_DELAY=5
+          /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp & pid=$!
+          for i in $(seq 1 60); do kill -0 $pid 2>/dev/null || break; sleep 1; done
+          if kill -0 $pid 2>/dev/null; then kill $pid; echo "::warning::SWftp didn't close within 60 seconds"; fi
+          cat "$SWFTP_CONFIG_DIR/graphics.log" || true
+          test -s "$SWFTP_SCREENSHOT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mac-window-macos-latest
           path: window-*.png
           if-no-files-found: ignore
       - name: Close the disk image
