@@ -124,8 +124,7 @@ jobs:
         run: hdiutil detach /tmp/swftp-dmg || true
 
   test-mac-arm:
-    # Not something a release waits for: GitHub's Apple Silicon Macs are often too busy to
-    # start a job at all. The Intel test above is the one a release needs.
+    # A release needs this or the Intel test above to pass (see the release job).
     name: Open the .dmg on an Apple Silicon Mac
     needs: mac
     runs-on: macos-latest
@@ -344,8 +343,14 @@ jobs:
 
   release:
     name: Put the files on a draft release
-    needs: [windows, test-deb, test-rpm, test-arch, test-mac]
-    if: github.ref_type == 'tag'
+    needs: [windows, test-deb, test-rpm, test-arch, test-mac, test-mac-arm]
+    # Every other test must pass, and at least one of the two Mac tests: GitHub's Macs of
+    # either kind are sometimes too busy to start a job at all.
+    if: >-
+      always() && github.ref_type == 'tag' &&
+      needs.windows.result == 'success' && needs.test-deb.result == 'success' &&
+      needs.test-rpm.result == 'success' && needs.test-arch.result == 'success' &&
+      (needs.test-mac.result == 'success' || needs.test-mac-arm.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: write
