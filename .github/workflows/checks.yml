@@ -1,11 +1,28 @@
-# Runs on every pull request and every push to main: formatting, tests and clippy on Windows
-# (the main platform), and a test build on Linux, which must keep building.
+# Runs on pull requests and pushes to main that change more than documentation: formatting,
+# tests and clippy on Windows (the main platform), and a test build on Linux, which must keep
+# building.
 name: Checks
 
+# A change that only touches documentation (Markdown, the user guide, design notes, the
+# licence texts) skips these; anything else in the same change runs them in full.
 on:
   pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - "guide/**"
+      - "mkdocs.yml"
+      - "docs/**"
+      - "LICENSE"
+      - "THIRD-PARTY-NOTICES.txt"
   push:
     branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "guide/**"
+      - "mkdocs.yml"
+      - "docs/**"
+      - "LICENSE"
+      - "THIRD-PARTY-NOTICES.txt"
 
 permissions:
   contents: read
