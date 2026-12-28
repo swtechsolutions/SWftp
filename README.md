@@ -1,5 +1,12 @@
 # SWftp
 
+[![Checks](https://github.com/swtechsolutions/SWftp/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/swtechsolutions/SWftp/actions/workflows/checks.yml)
+[![Dependencies](https://github.com/swtechsolutions/SWftp/actions/workflows/dependencies.yml/badge.svg?branch=main)](https://github.com/swtechsolutions/SWftp/actions/workflows/dependencies.yml)
+[![User guide](https://github.com/swtechsolutions/SWftp/actions/workflows/docs.yml/badge.svg?branch=main)](https://swftp.swtechsolutions.ca)
+[![Latest release](https://img.shields.io/github/v/release/swtechsolutions/SWftp)](https://github.com/swtechsolutions/SWftp/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/swtechsolutions/SWftp/total)](https://github.com/swtechsolutions/SWftp/releases)
+[![License: GPL v3](https://img.shields.io/github/license/swtechsolutions/SWftp)](LICENSE)
+
 *by [Southwest Tech Solutions](https://swtechsolutions.ca), Yarmouth, Nova Scotia*
 
 A modern, fast file-transfer client written in Rust: **FTP, FTPS (explicit & implicit), SFTP and Amazon S3 / S3-compatible storage** in one dual-pane app, with a FileZilla-style feature set and a clean dark/light UI.
