@@ -4,6 +4,14 @@
 
 - **Windows:** `swftp-cli.exe` is installed next to `swftp.exe`, in `C:\Program Files\SWftp` (or `%LOCALAPPDATA%\Programs\SWftp` for an install just for you). It isn't on your PATH, so use its full path.
 - **Linux:** the packages put `swftp-cli` on the path, so you can just type `swftp-cli`.
+- **macOS:** `swftp-cli` is inside the app, at `/Applications/SWftp.app/Contents/MacOS/swftp-cli`. To type just `swftp-cli` in Terminal, link it onto your path once:
+
+    ```bash
+    sudo mkdir -p /usr/local/bin
+    sudo ln -sf /Applications/SWftp.app/Contents/MacOS/swftp-cli /usr/local/bin/swftp-cli
+    ```
+
+    Open SWftp itself once before using `swftp-cli` (see [Installing](install.md#macos-preview)).
 
 ## Commands
 
