@@ -6,6 +6,7 @@ SWftp keeps its settings in one configuration folder. **Help → Open configurat
 |---|---|
 | Windows | `%APPDATA%\Southwest Tech Solutions\SWftp\config` |
 | Linux | `~/.config/swftp` |
+| macOS | `~/Library/Application Support/ca.Southwest-Tech-Solutions.SWftp` |
 
 To use another folder, for example to run SWftp from a USB stick, set the environment variable `SWFTP_CONFIG_DIR` to it.
 
@@ -21,7 +22,7 @@ To use another folder, for example to run SWftp from a USB stick, set the enviro
 | `crash.log` | Details of crashes and unexpected errors. Older entries move to `crash.old.log`. |
 | `logs/` | One log file per [command-line](command-line.md#logs) run, kept for 30 days |
 
-**Passwords aren't in this folder.** They're in Windows Credential Manager, or GNOME Keyring / KWallet on Linux, under *SWftp*. If the password store isn't available, SWftp stores the password in its configuration folder instead and tells you. On Linux that folder and its files are readable only by your user account.
+**Passwords aren't in this folder.** They're in Windows Credential Manager, GNOME Keyring / KWallet on Linux, or the Keychain on macOS, under *SWftp*. If the password store isn't available, SWftp stores the password in its configuration folder instead and tells you. On Linux and macOS that folder and its files are readable only by your user account.
 
 ## Moving to another computer
 

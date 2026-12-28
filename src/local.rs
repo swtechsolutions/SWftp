@@ -623,7 +623,14 @@ fn copy_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     res
 }
 
-/// Whether names in `dir` are matched ignoring case (Windows, and exFAT, FAT, NTFS or SMB
+/// Whether `os`'s usual disks ignore case (a `std::env::consts::OS` value): Windows' NTFS and
+/// macOS's APFS (formatted case-insensitive unless chosen otherwise) do; Linux's don't. Used
+/// when a folder can't be checked.
+pub fn usually_folds_case(os: &str) -> bool {
+    matches!(os, "windows" | "macos")
+}
+
+/// Whether names in `dir` are matched ignoring case (Windows, macOS, and exFAT, FAT, NTFS or SMB
 /// drives on Linux). Answered from `names` (some of what `dir` holds) when one has letters:
 /// two that differ only in case mean no; otherwise whether the name in another case is found.
 /// Only without such a name, and if `may_write`, is a probe file created to look for (a dry run
@@ -639,12 +646,12 @@ pub fn folds_case<'a>(dir: &Path, names: impl IntoIterator<Item = &'a str>, may_
         return std::fs::symlink_metadata(dir.join(other)).is_ok();
     }
     if !may_write {
-        return cfg!(windows);
+        return usually_folds_case(std::env::consts::OS);
     }
     let name = format!(".swftp-case-probe-{}", uuid::Uuid::new_v4().simple());
     let probe = dir.join(&name);
     if std::fs::File::create_new(&probe).is_err() {
-        return cfg!(windows);
+        return usually_folds_case(std::env::consts::OS);
     }
     let folds = dir.join(name.to_uppercase()).exists();
     // A scanner briefly holding the new file can make the first removal fail.
@@ -893,22 +900,32 @@ mod copy_tests {
         let _ = std::fs::remove_dir(tmp.join("j"));
     }
 
-    /// Windows' and Linux's usual drives: whether a folder tells case apart is found out, not
-    /// assumed from the system (an exFAT or SMB drive on Linux doesn't).
+    /// Macs format their disks case-insensitive by default, like Windows; Linux's usual
+    /// file systems tell case apart.
+    #[test]
+    fn usual_case_folding_per_system() {
+        assert!(usually_folds_case("windows"));
+        assert!(usually_folds_case("macos"));
+        assert!(!usually_folds_case("linux"));
+    }
+
+    /// The usual drives of the system running the tests: whether a folder tells case apart is
+    /// found out, not assumed from the system (an exFAT or SMB drive on Linux doesn't).
     #[test]
     fn case_folding_is_detected_per_folder() {
+        let usual = usually_folds_case(std::env::consts::OS);
         let tmp = scratch("fold-probe");
-        assert_eq!(folds_case(&tmp, [], true), cfg!(windows));
+        assert_eq!(folds_case(&tmp, [], true), usual);
         assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "the probe file is removed");
         // A folder that can't be written to: the system's usual answer.
-        assert_eq!(folds_case(&tmp.join("missing"), [], true), cfg!(windows));
+        assert_eq!(folds_case(&tmp.join("missing"), [], true), usual);
         // Not allowed to write (a dry run): nothing is created.
-        assert_eq!(folds_case(&tmp, [], false), cfg!(windows));
+        assert_eq!(folds_case(&tmp, [], false), usual);
         assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
         // A name already there answers it without writing anything.
         std::fs::write(tmp.join("Report.txt"), b"x").unwrap();
         let before = std::fs::metadata(&tmp).unwrap().modified().unwrap();
-        assert_eq!(folds_case(&tmp, ["Report.txt"], true), cfg!(windows));
+        assert_eq!(folds_case(&tmp, ["Report.txt"], true), usual);
         assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 1, "nothing written");
         assert_eq!(std::fs::metadata(&tmp).unwrap().modified().unwrap(), before);
         // Two names differing only in case can only be in a folder that tells them apart.
@@ -1033,13 +1050,24 @@ mod copy_tests {
         assert!(refused[0].1.contains("no trash here"), "{refused:?}");
     }
 
+    /// "Illegal byte sequence", the error for a name a file system won't store.
+    #[cfg(unix)]
+    fn libc_eilseq() -> i32 {
+        if cfg!(any(target_os = "macos", target_os = "ios", target_os = "freebsd")) { 92 } else { 84 }
+    }
+
     #[cfg(unix)]
     #[test]
     fn names_that_are_not_text_are_never_mangled() {
         use std::os::unix::ffi::OsStrExt;
         let tmp = scratch("non-utf8");
         std::fs::create_dir_all(tmp.join("d")).unwrap();
-        std::fs::write(tmp.join("d").join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt")), b"x").unwrap();
+        // macOS's APFS only stores names that are valid text, so such a file can't exist there.
+        if let Err(e) = std::fs::write(tmp.join("d").join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt")), b"x") {
+            assert_eq!(e.raw_os_error(), Some(libc_eilseq()), "{e}");
+            eprintln!("this file system refuses names that aren't text; skipped");
+            return;
+        }
         std::fs::write(tmp.join("d").join("ok.txt"), b"x").unwrap();
         // A folder upload leaves it out (with the error reported) instead of sending a mangled name.
         let (items, skipped) = walk_reporting(&tmp.join("d"), true, &Exclusions::default());

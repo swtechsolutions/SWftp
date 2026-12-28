@@ -4,6 +4,16 @@
 
 - **Windows:** `swftp-cli.exe` is installed next to `swftp.exe`, in `C:\Program Files\SWftp` (or `%LOCALAPPDATA%\Programs\SWftp` for an install just for you). It isn't on your PATH, so use its full path.
 - **Linux:** the packages put `swftp-cli` on the path, so you can just type `swftp-cli`.
+- **macOS:** `swftp-cli` is inside the app, at `/Applications/SWftp.app/Contents/MacOS/swftp-cli`. To type just `swftp-cli` in Terminal, link it onto your path once:
+
+    ```bash
+    sudo mkdir -p /usr/local/bin
+    sudo ln -sf /Applications/SWftp.app/Contents/MacOS/swftp-cli /usr/local/bin/swftp-cli
+    ```
+
+    Open SWftp itself once before using `swftp-cli` (see [Installing](install.md#macos-preview)).
+
+    **Before scheduling a job on a Mac, run it once in Terminal.** The first time `swftp-cli` reads a saved password, macOS asks whether it can use your keychain. Click **Always Allow**. A scheduled job has no one to answer that question, so it fails instead. Because SWftp isn't signed by Apple, macOS may ask again after you update SWftp. Run each job once in Terminal after an update, too.
 
 ## Commands
 

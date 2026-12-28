@@ -11,11 +11,11 @@
 
 A modern, fast file-transfer client written in Rust: **FTP, FTPS (explicit & implicit), SFTP and Amazon S3 / S3-compatible storage** in one dual-pane app, with a FileZilla-style feature set and a clean dark/light UI.
 
-Built for Windows first; everything is pure Rust (rustls + ring, russh, egui), so there is **no OpenSSL, libssh2 or other C library to ship**, and the same code builds for Linux (and should build for macOS, though that is untested).
+Built for Windows first; everything is pure Rust (rustls + ring, russh, egui), so there is **no OpenSSL, libssh2 or other C library to ship**, and the same code builds for Linux and macOS (the macOS version is a preview: built and tested on GitHub, not yet tried on a real Mac).
 
 **Home page:** [www.swtechsolutions.ca/swftp](https://www.swtechsolutions.ca/swftp/)
 
-**Download:** the Windows installer and the Linux packages (`.deb`, `.rpm` and Arch `.pkg.tar.zst`) are on the [GitHub releases page](https://github.com/swtechsolutions/SWftp/releases).
+**Download:** the Windows installer, the Linux packages (`.deb`, `.rpm` and Arch `.pkg.tar.zst`) and the macOS disk image (`.dmg`, a preview) are on the [GitHub releases page](https://github.com/swtechsolutions/SWftp/releases).
 
 **User guide:** [swftp.swtechsolutions.ca](https://swftp.swtechsolutions.ca) explains every feature and setting. In the program, *Help → User guide* (F1) opens it.
 
@@ -70,7 +70,7 @@ Uninstalling keeps settings, saved sites and stored passwords, as FileZilla does
 
 ### Linux
 
-To install the Linux packages from the releases page, see [Installing](https://swftp.swtechsolutions.ca/install/) in the user guide. To build them yourself, run `bash packaging/linux/build-deb.sh` or `bash packaging/linux/build-rpm.sh` after installing the build dependencies below. The Arch package is made from the `.deb` on an Arch system: `bash packaging/arch/build-arch.sh target/debian/SWftp-<version>-x64.deb`.
+To install the Linux packages from the releases page, see [Installing](https://swftp.swtechsolutions.ca/install/) in the user guide. To build them yourself, run `bash packaging/linux/build-deb.sh` or `bash packaging/linux/build-rpm.sh` after installing the build dependencies below. The Arch package is made from the `.deb` on an Arch system: `bash packaging/arch/build-arch.sh target/debian/SWftp-<version>-x64.deb`. The macOS `.dmg` is built on a Mac with `packaging/macos/build-dmg.sh` (after `rustup target add aarch64-apple-darwin x86_64-apple-darwin`).
 
 **Building from source:**
 

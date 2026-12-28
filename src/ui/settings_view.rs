@@ -226,15 +226,19 @@ fn interface_page(ui: &mut egui::Ui, s: &mut Settings) {
         ui.end_row();
         ui.label("Graphics renderer:");
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("renderer").selected_text(s.renderer.label()).show_ui(ui, |ui| {
-                for r in crate::config::Renderer::ALL {
+            egui::ComboBox::from_id_salt("renderer").selected_text(s.renderer.for_this_os().label()).show_ui(ui, |ui| {
+                for &r in crate::config::Renderer::offered() {
                     ui.selectable_value(&mut s.renderer, r, r.label());
                 }
             });
             ui.weak("Applies after a restart");
         })
         .response
-        .on_hover_text("Automatic uses a hardware GPU through Direct3D 12 or Vulkan when there is one, then OpenGL (glow) if that is the only hardware option (as in VirtualBox), and otherwise draws on the CPU, which is slow but reliable. In a virtual machine, OpenGL or OpenGL (glow) may be faster, but some virtual display drivers draw only a black window with one or both. If that happens, close SWftp, set \"renderer\" to \"Software\" in settings.json (Help > Open configuration folder) and start it again.");
+        .on_hover_text(if cfg!(target_os = "macos") {
+            "Automatic draws with Metal. OpenGL (glow) uses egui's own OpenGL renderer instead."
+        } else {
+            "Automatic uses a hardware GPU through Direct3D 12 or Vulkan when there is one, then OpenGL (glow) if that is the only hardware option (as in VirtualBox), and otherwise draws on the CPU, which is slow but reliable. In a virtual machine, OpenGL or OpenGL (glow) may be faster, but some virtual display drivers draw only a black window with one or both. If that happens, close SWftp, set \"renderer\" to \"Software\" in settings.json (Help > Open configuration folder) and start it again."
+        });
         ui.end_row();
         ui.label("");
         ui.checkbox(&mut s.dirs_first, "Sort directories before files");

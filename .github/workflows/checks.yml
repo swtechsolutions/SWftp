@@ -1,6 +1,6 @@
 # Runs on pull requests and pushes to main that change more than documentation: formatting,
-# tests and clippy on Windows (the main platform), and a test build on Linux, which must keep
-# building.
+# tests and clippy on Windows (the main platform) and macOS, and a test build on Linux, which
+# must keep building.
 name: Checks
 
 # A change that only touches documentation (Markdown, the user guide, design notes, the
@@ -54,6 +54,19 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
+
+  macos:
+    name: macOS tests and clippy
+    # GitHub's Intel Macs: its Apple Silicon ones are often too busy to start a job at all.
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      # Saving a password in the Keychain, which GitHub's macOS machines keep unlocked.
+      - run: cargo test --locked --lib -- --ignored keychain_round_trip
 
   linux:
     name: Linux tests

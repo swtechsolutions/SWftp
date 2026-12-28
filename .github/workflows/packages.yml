@@ -1,6 +1,8 @@
 # Builds every download: the Windows installer, the Debian/Ubuntu package (.deb), the RPM
 # package (Fedora, RHEL, openSUSE) and the Arch Linux package (.pkg.tar.zst), all named
-# SWftp-<version>-x64 with only the extension differing. Each Linux package is test-installed.
+# SWftp-<version>-x64 with only the extension differing, and the macOS disk image,
+# SWftp-<version>-mac.dmg (one app for Apple Silicon and Intel Macs). Each Linux package is
+# test-installed, and the .dmg is opened and tried on both kinds of Mac.
 #
 #   - Pushing a version tag (v0.5.3): builds them all, then puts them on a DRAFT release for
 #     that tag, created if needed. Publish the draft with installer/publish-github.sh, or on
@@ -64,6 +66,116 @@ jobs:
           name: swftp-windows
           path: dist/SWftp-*-x64.exe
           if-no-files-found: error
+
+  mac:
+    name: macOS .dmg
+    needs: version
+    # An Intel Mac builds both halves of the universal app. GitHub's Apple Silicon Macs are
+    # often too busy to start a job at all.
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build
+        run: packaging/macos/build-dmg.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: swftp-mac
+          path: target/macos/SWftp-*-mac.dmg
+          if-no-files-found: error
+
+  test-mac:
+    name: Open the .dmg on an Intel Mac
+    needs: mac
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: swftp-mac
+      - name: Open the disk image (read-only, as a user would)
+        run: |
+          hdiutil attach -readonly -nobrowse -mountpoint /tmp/swftp-dmg SWftp-*-mac.dmg
+          test -L /tmp/swftp-dmg/Applications
+          codesign --verify --deep --strict /tmp/swftp-dmg/SWftp.app
+          uname -m
+      - name: The command line runs from the disk image
+        run: |
+          /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp-cli --help
+          # With the usual settings folder, as a user would run it.
+          /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp-cli list
+      - name: The window opens (screenshot)
+        # GitHub's Macs are virtual machines whose graphics may not support everything a
+        # real Mac does; a failure here is reported but doesn't fail the build. The next
+        # step checks that the app itself started.
+        continue-on-error: true
+        run: |
+          export SWFTP_SCREENSHOT="$PWD/window-macos-15-intel.png" SWFTP_SCREENSHOT_DELAY=5
+          /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp & pid=$!
+          for i in $(seq 1 60); do kill -0 $pid 2>/dev/null || break; sleep 1; done
+          if kill -0 $pid 2>/dev/null; then kill $pid; echo "::warning::SWftp didn't close within 60 seconds"; fi
+          test -s "$SWFTP_SCREENSHOT"
+      - name: The app started and keeps its settings in Application Support
+        run: |
+          log="$HOME/Library/Application Support/ca.Southwest-Tech-Solutions.SWftp/graphics.log"
+          cat "$log"
+          test -s "$log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mac-window-macos-15-intel
+          path: window-*.png
+          if-no-files-found: ignore
+      - name: Close the disk image
+        if: always()
+        run: hdiutil detach /tmp/swftp-dmg || true
+
+  test-mac-arm:
+    # A release needs this or the Intel test above to pass (see the release job).
+    name: Open the .dmg on an Apple Silicon Mac
+    needs: mac
+    runs-on: macos-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: swftp-mac
+      - name: Open the disk image (read-only, as a user would)
+        run: |
+          hdiutil attach -readonly -nobrowse -mountpoint /tmp/swftp-dmg SWftp-*-mac.dmg
+          test -L /tmp/swftp-dmg/Applications
+          codesign --verify --deep --strict /tmp/swftp-dmg/SWftp.app
+          uname -m
+      - name: The command line runs from the disk image
+        run: |
+          /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp-cli --help
+          # With the usual settings folder, as a user would run it.
+          /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp-cli list
+      - name: The window opens (screenshot)
+        # GitHub's Macs are virtual machines whose graphics may not support everything a
+        # real Mac does; a failure here is reported but doesn't fail the build. The next
+        # step checks that the app itself started.
+        continue-on-error: true
+        run: |
+          export SWFTP_SCREENSHOT="$PWD/window-macos-latest.png" SWFTP_SCREENSHOT_DELAY=5
+          /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp & pid=$!
+          for i in $(seq 1 60); do kill -0 $pid 2>/dev/null || break; sleep 1; done
+          if kill -0 $pid 2>/dev/null; then kill $pid; echo "::warning::SWftp didn't close within 60 seconds"; fi
+          test -s "$SWFTP_SCREENSHOT"
+      - name: The app started and keeps its settings in Application Support
+        run: |
+          log="$HOME/Library/Application Support/ca.Southwest-Tech-Solutions.SWftp/graphics.log"
+          cat "$log"
+          test -s "$log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mac-window-macos-latest
+          path: window-*.png
+          if-no-files-found: ignore
+      - name: Close the disk image
+        if: always()
+        run: hdiutil detach /tmp/swftp-dmg || true
 
   deb:
     name: Build .deb on Ubuntu 22.04
@@ -247,8 +359,14 @@ jobs:
 
   release:
     name: Put the files on a draft release
-    needs: [windows, test-deb, test-rpm, test-arch]
-    if: github.ref_type == 'tag'
+    needs: [windows, test-deb, test-rpm, test-arch, test-mac, test-mac-arm]
+    # Every other test must pass, and at least one of the two Mac tests: GitHub's Macs of
+    # either kind are sometimes too busy to start a job at all.
+    if: >-
+      always() && github.ref_type == 'tag' &&
+      needs.windows.result == 'success' && needs.test-deb.result == 'success' &&
+      needs.test-rpm.result == 'success' && needs.test-arch.result == 'success' &&
+      (needs.test-mac.result == 'success' || needs.test-mac-arm.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -262,7 +380,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          files="SWftp-${TAG#v}-x64.exe SWftp-${TAG#v}-x64.deb SWftp-${TAG#v}-x64.rpm SWftp-${TAG#v}-x64.pkg.tar.zst"
+          files="SWftp-${TAG#v}-x64.exe SWftp-${TAG#v}-x64.deb SWftp-${TAG#v}-x64.rpm SWftp-${TAG#v}-x64.pkg.tar.zst SWftp-${TAG#v}-mac.dmg"
           ls -l $files
           # Checksums, so a download can be checked (sha256sum -c SHA256SUMS --ignore-missing).
           sha256sum $files > SHA256SUMS

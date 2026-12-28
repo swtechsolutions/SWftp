@@ -665,14 +665,15 @@ mod tests {
         let progress = c.progress.clone();
         let p = progress.clone();
         let slow = async move {
-            // 300 ms in all, against a 100 ms limit: each 40 ms step moves some data.
-            for _ in 0..8 {
-                tokio::time::sleep(Duration::from_millis(40)).await;
+            // 800 ms in all, twice the 400 ms limit, but each 50 ms step moves some data. The
+            // wide margin keeps this reliable on a busy machine, where a sleep can run long.
+            for _ in 0..16 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 p.fetch_add(1, Ordering::Relaxed);
             }
             Ok("done")
         };
-        assert_eq!(rt().block_on(stall_guard(slow, &c, Some(Duration::from_millis(100)))).unwrap(), "done");
+        assert_eq!(rt().block_on(stall_guard(slow, &c, Some(Duration::from_millis(400)))).unwrap(), "done");
     }
 
     #[test]

@@ -576,6 +576,29 @@ impl<'de> Deserialize<'de> for Renderer {
 impl Renderer {
     pub const ALL: [Renderer; 6] = [Renderer::Auto, Renderer::Direct3D12, Renderer::Vulkan, Renderer::OpenGL, Renderer::Glow, Renderer::Software];
 
+    /// The choices that exist on `os` (a `std::env::consts::OS` value). macOS draws through
+    /// Metal (Automatic) or egui's own OpenGL renderer; it has no Direct3D, Vulkan, wgpu OpenGL
+    /// or software rasterizer.
+    pub fn offered_on(os: &str) -> &'static [Renderer] {
+        if os == "macos" { &[Renderer::Auto, Renderer::Glow] } else { &Self::ALL }
+    }
+
+    /// The choices Settings shows on this system.
+    pub fn offered() -> &'static [Renderer] {
+        Self::offered_on(std::env::consts::OS)
+    }
+
+    /// This choice on `os`, or Automatic when `os` doesn't have it (say, settings copied
+    /// from Windows with Direct3D 12 chosen).
+    pub fn for_os(self, os: &str) -> Renderer {
+        if Self::offered_on(os).contains(&self) { self } else { Renderer::Auto }
+    }
+
+    /// [`Renderer::for_os`] for this system.
+    pub fn for_this_os(self) -> Renderer {
+        self.for_os(std::env::consts::OS)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Renderer::Auto => "Automatic",
@@ -1196,6 +1219,43 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// Saves, reads back and deletes a password in the system's credential store (the macOS
+    /// Keychain, Windows Credential Manager or Secret Service). Needs an unlocked store, so it
+    /// only runs when asked: `cargo test --lib -- --ignored keychain_round_trip`.
+    #[test]
+    #[ignore]
+    fn keychain_round_trip() {
+        let entry = keyring::Entry::new(super::KEYRING_SERVICE, "swftp-ci-test").expect("open the credential store");
+        entry.set_password("round-trip secret").expect("save a password");
+        let read = keyring::Entry::new(super::KEYRING_SERVICE, "swftp-ci-test").and_then(|e| e.get_password());
+        let _ = entry.delete_credential();
+        assert_eq!(read.expect("read the password back"), "round-trip secret");
+    }
+
+    #[test]
+    fn macos_offers_only_auto_and_glow() {
+        use super::Renderer;
+        assert_eq!(Renderer::offered_on("macos"), &[Renderer::Auto, Renderer::Glow]);
+    }
+
+    #[test]
+    fn windows_and_linux_keep_every_choice() {
+        use super::Renderer;
+        assert_eq!(Renderer::offered_on("windows"), &Renderer::ALL);
+        assert_eq!(Renderer::offered_on("linux"), &Renderer::ALL);
+    }
+
+    #[test]
+    fn unavailable_choice_becomes_auto() {
+        use super::Renderer;
+        for r in [Renderer::Direct3D12, Renderer::Vulkan, Renderer::OpenGL, Renderer::Software] {
+            assert_eq!(r.for_os("macos"), Renderer::Auto, "{r:?}");
+            assert_eq!(r.for_os("windows"), r);
+        }
+        assert_eq!(Renderer::Glow.for_os("macos"), Renderer::Glow);
+        assert_eq!(Renderer::Auto.for_os("macos"), Renderer::Auto);
     }
 
     #[test]

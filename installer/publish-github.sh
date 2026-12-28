@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Publishes the draft release that the "Build packages" workflow made for a tag, adding the
 # title and release notes. Pushing the tag starts that workflow; it builds the Windows
-# installer, the .deb, the .rpm and the Arch package and puts them on the draft with their
-# checksums (SHA256SUMS). This script refuses to publish until all five are there.
+# installer, the .deb, the .rpm, the Arch package and the macOS .dmg and puts them on the
+# draft with their checksums (SHA256SUMS). This script refuses to publish until all six are
+# there.
 #
 # Uses GitHub's API with the sign-in saved in Git Credential Manager (the one `git push` uses).
 # The token is never printed or put on a command line.
@@ -47,6 +48,7 @@ wanted = (
     (".deb", lambda n: n.endswith(".deb")),
     (".rpm", lambda n: n.endswith(".rpm")),
     ("Arch package", lambda n: n.endswith(".pkg.tar.zst")),
+    ("macOS .dmg", lambda n: n.endswith("-mac.dmg")),
     ("SHA256SUMS", lambda n: n == "SHA256SUMS"),
 )
 missing = [k for k, ok in wanted if not any(ok(n) for n in names)]

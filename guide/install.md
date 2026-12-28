@@ -8,6 +8,7 @@ Download SWftp from the [releases page](https://github.com/swtechsolutions/SWftp
 | Ubuntu, Debian, Linux Mint and others based on them | `SWftp-<version>-x64.deb` |
 | Fedora, RHEL, Rocky Linux, AlmaLinux, openSUSE | `SWftp-<version>-x64.rpm` |
 | Arch Linux, Manjaro, EndeavourOS | `SWftp-<version>-x64.pkg.tar.zst` (from 0.5.5) |
+| macOS 12 or later, Apple Silicon or Intel (preview) | `SWftp-<version>-mac.dmg` (from 0.6.0) |
 
 !!! note "File names in 0.5.3 and earlier"
     Releases up to 0.5.3 used the names `SWftp-<version>-setup.exe`, `swftp_<version>-1_amd64.deb` and `swftp-<version>-1.x86_64.rpm`.
@@ -18,6 +19,7 @@ From 0.5.8, each release also has a `SHA256SUMS` file listing every file's check
 
 - **Windows** (PowerShell): `Get-FileHash .\SWftp-<version>-x64.exe`
 - **Linux:** put `SHA256SUMS` beside the download and run `sha256sum -c SHA256SUMS --ignore-missing`
+- **macOS** (Terminal): `shasum -a 256 SWftp-<version>-mac.dmg`, then compare the result with the line for that file in `SHA256SUMS`
 
 ## Windows
 
@@ -100,6 +102,27 @@ To remove it: `sudo pacman -R swftp-bin`
 - SWftp is in your applications menu. From a terminal, run `swftp` to start it, or `swftp-cli` for the [command line](command-line.md).
 - Saved passwords go in your desktop's password store (GNOME Keyring or KWallet). Most desktops have one already. If yours doesn't, install `gnome-keyring`.
 - Open and Save dialogs use the desktop portal (`xdg-desktop-portal`), which all common desktops include.
+
+## macOS (preview)
+
+!!! note "Preview"
+    The Mac version is built and tested automatically on Apple Silicon and Intel Macs, but hasn't yet been tried by people on real Macs. If something doesn't work, please [open an issue](https://github.com/swtechsolutions/SWftp/issues).
+
+1. Open `SWftp-<version>-mac.dmg`.
+2. Drag **SWftp** onto the **Applications** folder beside it.
+3. Eject the SWftp disk image (in Finder's sidebar), and delete the `.dmg` if you like.
+
+**The first time you open SWftp, macOS blocks it**, because SWftp isn't signed by Apple. macOS says it can't check SWftp for malicious software. To open it:
+
+1. Click **Done** (or **OK**) in that message.
+2. Open **System Settings → Privacy & Security** and scroll down to *Security*. It says SWftp was blocked.
+3. Click **Open Anyway**, confirm with your password or Touch ID, then click **Open Anyway** again.
+
+You only need to do this once. After that, SWftp opens normally.
+
+- **Passwords** are saved in your Mac's Keychain. When SWftp reads a saved password, macOS may ask whether SWftp can use your keychain. Click **Always Allow**. Because SWftp isn't signed by Apple, macOS may ask again after each update, and `swftp-cli` asks separately (see [the command line](command-line.md)).
+- **Settings** are kept in `~/Library/Application Support/ca.Southwest-Tech-Solutions.SWftp`. *Help → Open configuration folder* opens it.
+- **To remove SWftp:** drag it from Applications to the Trash. To remove your settings too, delete the folder above.
 
 ## Updates
 

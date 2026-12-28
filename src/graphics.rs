@@ -109,6 +109,8 @@ fn may_lack_gpu() -> bool {
 ///
 /// Starts `graphics.log` with the setting and the reasoning; later steps append to it.
 pub fn resolve(choice: Renderer) -> Renderer {
+    // A choice this system doesn't have (settings copied from Windows, say) is Automatic.
+    let choice = choice.for_this_os();
     let mut log = format!("SWftp {} graphics, renderer setting: {}\n", env!("CARGO_PKG_VERSION"), choice.label());
     if let Ok(v) = std::env::var("WGPU_BACKEND") {
         log += &format!("WGPU_BACKEND={v}\n");
