@@ -1,5 +1,6 @@
-# Runs on pull requests and pushes to main that change more than documentation: formatting, tests and clippy on Windows
-# (the main platform), and a test build on Linux, which must keep building.
+# Runs on pull requests and pushes to main that change more than documentation: formatting,
+# tests and clippy on Windows (the main platform), and a test build on Linux, which must keep
+# building.
 name: Checks
 
 # A change that only touches documentation (Markdown, the user guide, design notes, the
