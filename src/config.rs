@@ -1221,6 +1221,19 @@ mod tests {
         v.iter().map(|x| x.to_string()).collect()
     }
 
+    /// Saves, reads back and deletes a password in the system's credential store (the macOS
+    /// Keychain, Windows Credential Manager or Secret Service). Needs an unlocked store, so it
+    /// only runs when asked: `cargo test --lib -- --ignored keychain_round_trip`.
+    #[test]
+    #[ignore]
+    fn keychain_round_trip() {
+        let entry = keyring::Entry::new(super::KEYRING_SERVICE, "swftp-ci-test").expect("open the credential store");
+        entry.set_password("round-trip secret").expect("save a password");
+        let read = keyring::Entry::new(super::KEYRING_SERVICE, "swftp-ci-test").and_then(|e| e.get_password());
+        let _ = entry.delete_credential();
+        assert_eq!(read.expect("read the password back"), "round-trip secret");
+    }
+
     #[test]
     fn macos_offers_only_auto_and_glow() {
         use super::Renderer;
