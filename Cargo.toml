@@ -112,7 +112,7 @@ keyring = "4.2"
 quick-xml = { version = "0.42", features = ["serialize"] }
 encoding_rs = "0.8"
 tokio-socks = "0.5"
-base64 = "0.22"
+base64 = "0.23"
 open = "5"
 parking_lot = "0.12"
 log = "0.4"
