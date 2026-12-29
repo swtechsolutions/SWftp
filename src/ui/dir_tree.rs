@@ -17,6 +17,13 @@ use crate::os_drop;
 const INDENT: f32 = 14.0;
 const ROW_H: f32 = 20.0;
 
+/// Where to scroll a tree `height` tall so row `i` (rows `step` apart) is in view: not at all
+/// when it's already in the first screenful, otherwise with the row in the middle.
+fn reveal_offset(i: usize, step: f32, height: f32) -> f32 {
+    let top = i as f32 * step;
+    if top + ROW_H <= height { 0.0 } else { (top - height / 2.0 + ROW_H / 2.0).max(0.0) }
+}
+
 pub struct DirTree {
     side: Side,
     /// Loaded folders: path -> sorted child folder paths.
@@ -139,6 +146,19 @@ impl DirTree {
         self.scroll_to_current = true;
     }
 
+    /// Whether every folder above `path` has been listed (or refused). Until then the tree only
+    /// shows the way down to `path`, and rows still to arrive would move it.
+    fn ancestors_listed(&self, path: &str) -> bool {
+        let mut cur = self.parent(path);
+        while let Some(p) = cur {
+            if self.requested.contains(&p) {
+                return false;
+            }
+            cur = self.parent(&p);
+        }
+        true
+    }
+
     /// Make sure a visible, expanded folder has (or is getting) its children.
     fn ensure_loaded(&mut self, path: &str, current: &str, actions: &mut Vec<PaneAction>) {
         if self.children.contains_key(path) || self.requested.contains(path) {
@@ -209,14 +229,15 @@ impl DirTree {
         let mut toggle: Option<String> = None;
 
         let mut area = egui::ScrollArea::both().id_salt(("tree", id_salt)).auto_shrink([false, false]).max_height(self.height);
-        // Bring the current folder into view once it is part of the tree (remote ancestors load
-        // asynchronously, so this may take a few frames).
+        // Bring the current folder into view once the folders above it are listed: until then
+        // the tree shows only the way down to it, and the rows still to come would push it away.
         if self.scroll_to_current
+            && self.ancestors_listed(&current)
             && let Some(i) = rows.iter().position(|(p, _)| *p == current)
         {
             self.scroll_to_current = false;
             let step = ROW_H + ui.spacing().item_spacing.y;
-            area = area.vertical_scroll_offset((i as f32 * step - self.height / 2.0 + ROW_H).max(0.0));
+            area = area.vertical_scroll_offset(reveal_offset(i, step, self.height));
         }
         area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
             for (p, depth) in &rows[range.clone()] {
@@ -326,5 +347,38 @@ impl DirTree {
             self.expanded.insert(p);
         }
         actions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_near_the_top_needs_no_scrolling() {
+        // The 4th row of a 170-point tree is already in view: scrolling it "to the middle"
+        // would only clip the top rows.
+        assert_eq!(reveal_offset(3, 24.0, 170.0), 0.0);
+        assert_eq!(reveal_offset(6, 24.0, 170.0), 0.0, "the last row that fits whole");
+        // Further down, the current folder is brought to the middle.
+        let off = reveal_offset(20, 24.0, 170.0);
+        assert!(off > 0.0);
+        let top = 20.0 * 24.0 - off;
+        assert!(top >= 0.0 && top + ROW_H <= 170.0, "the row is in view (top at {top})");
+    }
+
+    #[test]
+    fn scrolling_waits_for_the_folders_above_to_be_listed() {
+        let mut t = DirTree::new(Side::Remote);
+        t.requested.insert("/".into());
+        t.requested.insert("/home".into());
+        assert!(!t.ancestors_listed("/home/me"), "\"/\" and \"/home\" are still being listed");
+        t.loaded("/", &[], false);
+        assert!(!t.ancestors_listed("/home/me"), "\"/home\" is still being listed");
+        t.failed("/home");
+        assert!(t.ancestors_listed("/home/me"), "a refused listing counts as done");
+        // The current folder's own listing doesn't hold up scrolling to it.
+        t.requested.insert("/home/me".into());
+        assert!(t.ancestors_listed("/home/me"));
     }
 }

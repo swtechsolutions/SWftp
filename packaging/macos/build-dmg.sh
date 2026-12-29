@@ -62,5 +62,16 @@ stage="$out/dmg"
 mkdir -p "$stage"
 cp -R "$app" "$stage/"
 ln -s /Applications "$stage/Applications"
-hdiutil create -volname SWftp -srcfolder "$stage" -format UDZO -ov "$dmg"
+# hdiutil sometimes fails with "Resource busy" right after the files are copied (Spotlight or
+# another process still has them open); a short wait and another try is enough.
+for try in 1 2 3 4 5; do
+  if hdiutil create -volname SWftp -srcfolder "$stage" -format UDZO -ov "$dmg"; then
+    break
+  elif [ "$try" = 5 ]; then
+    echo "hdiutil create failed 5 times" >&2
+    exit 1
+  fi
+  echo "hdiutil create failed; trying again in $((try * 5)) seconds" >&2
+  sleep $((try * 5))
+done
 shasum -a 256 "$dmg"

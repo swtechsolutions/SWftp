@@ -1,0 +1,57 @@
+# The steps both Mac test jobs in packages.yml run: open the .dmg read-only, as a user would,
+# and run swftp-cli and the app from it. They stay two jobs (not a matrix) so a release can go
+# ahead when only one of them gets a Mac.
+name: Test the SWftp .dmg
+description: Open the .dmg read-only and run swftp-cli and the app from it, keeping a screenshot of the window.
+inputs:
+  label:
+    description: Names the screenshot and its artifact (the runner, e.g. macos-15-intel).
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: swftp-mac
+    - name: Open the disk image (read-only, as a user would)
+      shell: bash
+      run: |
+        hdiutil attach -readonly -nobrowse -mountpoint /tmp/swftp-dmg SWftp-*-mac.dmg
+        test -L /tmp/swftp-dmg/Applications
+        codesign --verify --deep --strict /tmp/swftp-dmg/SWftp.app
+        uname -m
+    - name: The command line runs from the disk image
+      shell: bash
+      run: |
+        /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp-cli --help
+        # With the usual settings folder, as a user would run it.
+        /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp-cli list
+    - name: The window opens (screenshot)
+      # GitHub's Macs are virtual machines whose graphics may not support everything a real
+      # Mac does, so a missing screenshot is only a warning. The next step checks that the app
+      # itself started.
+      shell: bash
+      env:
+        SWFTP_SCREENSHOT: ${{ github.workspace }}/window-${{ inputs.label }}.png
+        SWFTP_SCREENSHOT_DELAY: "5"
+      run: |
+        /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp & pid=$!
+        for i in $(seq 1 60); do kill -0 $pid 2>/dev/null || break; sleep 1; done
+        if kill -0 $pid 2>/dev/null; then kill $pid; echo "::warning::SWftp didn't close within 60 seconds"; fi
+        test -s "$SWFTP_SCREENSHOT" || echo "::warning::No screenshot of the window"
+    - name: The app started and keeps its settings in Application Support
+      shell: bash
+      run: |
+        log="$HOME/Library/Application Support/ca.Southwest-Tech-Solutions.SWftp/graphics.log"
+        cat "$log"
+        test -s "$log"
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: always()
+      with:
+        name: mac-window-${{ inputs.label }}
+        path: window-*.png
+        if-no-files-found: ignore
+    - name: Close the disk image
+      if: always()
+      shell: bash
+      run: hdiutil detach /tmp/swftp-dmg || true

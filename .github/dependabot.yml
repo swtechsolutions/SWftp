@@ -16,7 +16,8 @@ updates:
         update-types: [minor, patch]
     open-pull-requests-limit: 5
   - package-ecosystem: github-actions
-    directory: /
+    # The workflows, and the local action the Mac tests share.
+    directories: ["/", "/.github/actions/test-dmg"]
     schedule:
       interval: weekly
       day: monday
