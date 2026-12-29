@@ -106,7 +106,7 @@ To remove it: `sudo pacman -R swftp-bin`
 ## macOS (preview)
 
 !!! note "Preview"
-    The Mac version is built and tested automatically on Apple Silicon and Intel Macs, but hasn't yet been tried by people on real Macs. If something doesn't work, please [open an issue](https://github.com/swtechsolutions/SWftp/issues).
+    The Mac version is built and tested automatically on GitHub's Macs (each release on at least one of an Apple Silicon and an Intel Mac, as GitHub has them free), but hasn't yet been tried by people on real Macs. If something doesn't work, please [open an issue](https://github.com/swtechsolutions/SWftp/issues).
 
 1. Open `SWftp-<version>-mac.dmg`.
 2. Drag **SWftp** onto the **Applications** folder beside it.
@@ -116,9 +116,12 @@ To remove it: `sudo pacman -R swftp-bin`
 
 1. Click **Done** (or **OK**) in that message.
 2. Open **System Settings → Privacy & Security** and scroll down to *Security*. It says SWftp was blocked.
-3. Click **Open Anyway**, confirm with your password or Touch ID, then click **Open Anyway** again.
+    - On **macOS 12 (Monterey)**, open **System Preferences → Security & Privacy** instead, and look on its **General** tab.
+3. Click **Open Anyway**, confirm with your password or Touch ID, then click **Open Anyway** (or **Open**) again.
 
 You only need to do this once. After that, SWftp opens normally.
+
+On macOS 12 to 14 there's a shortcut: in **Applications**, Control-click (or right-click) SWftp, choose **Open**, then click **Open** in the message. macOS 15 and later no longer offer this, so use the steps above.
 
 - **Passwords** are saved in your Mac's Keychain. When SWftp reads a saved password, macOS may ask whether SWftp can use your keychain. Click **Always Allow**. Because SWftp isn't signed by Apple, macOS may ask again after each update, and `swftp-cli` asks separately (see [the command line](command-line.md)).
 - **Settings** are kept in `~/Library/Application Support/ca.Southwest-Tech-Solutions.SWftp`. *Help → Open configuration folder* opens it.

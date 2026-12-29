@@ -226,9 +226,14 @@ fn interface_page(ui: &mut egui::Ui, s: &mut Settings) {
         ui.end_row();
         ui.label("Graphics renderer:");
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("renderer").selected_text(s.renderer.for_this_os().label()).show_ui(ui, |ui| {
+            // A saved choice this system doesn't offer (Direct3D 12 copied to a Mac) runs as
+            // Automatic, so that's what's shown and highlighted.
+            let shown = s.renderer.for_this_os();
+            egui::ComboBox::from_id_salt("renderer").selected_text(shown.label()).show_ui(ui, |ui| {
                 for &r in crate::config::Renderer::offered() {
-                    ui.selectable_value(&mut s.renderer, r, r.label());
+                    if ui.selectable_label(shown == r, r.label()).clicked() {
+                        s.renderer = r;
+                    }
                 }
             });
             ui.weak("Applies after a restart");

@@ -27,6 +27,7 @@ on:
       - "installer/swftp.iss"
       - "Cargo.toml"
       - ".github/workflows/packages.yml"
+      - ".github/actions/test-dmg/**"
 
 permissions:
   contents: read
@@ -91,45 +92,10 @@ jobs:
     needs: mac
     runs-on: macos-15-intel
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/test-dmg
         with:
-          name: swftp-mac
-      - name: Open the disk image (read-only, as a user would)
-        run: |
-          hdiutil attach -readonly -nobrowse -mountpoint /tmp/swftp-dmg SWftp-*-mac.dmg
-          test -L /tmp/swftp-dmg/Applications
-          codesign --verify --deep --strict /tmp/swftp-dmg/SWftp.app
-          uname -m
-      - name: The command line runs from the disk image
-        run: |
-          /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp-cli --help
-          # With the usual settings folder, as a user would run it.
-          /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp-cli list
-      - name: The window opens (screenshot)
-        # GitHub's Macs are virtual machines whose graphics may not support everything a
-        # real Mac does; a failure here is reported but doesn't fail the build. The next
-        # step checks that the app itself started.
-        continue-on-error: true
-        run: |
-          export SWFTP_SCREENSHOT="$PWD/window-macos-15-intel.png" SWFTP_SCREENSHOT_DELAY=5
-          /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp & pid=$!
-          for i in $(seq 1 60); do kill -0 $pid 2>/dev/null || break; sleep 1; done
-          if kill -0 $pid 2>/dev/null; then kill $pid; echo "::warning::SWftp didn't close within 60 seconds"; fi
-          test -s "$SWFTP_SCREENSHOT"
-      - name: The app started and keeps its settings in Application Support
-        run: |
-          log="$HOME/Library/Application Support/ca.Southwest-Tech-Solutions.SWftp/graphics.log"
-          cat "$log"
-          test -s "$log"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: mac-window-macos-15-intel
-          path: window-*.png
-          if-no-files-found: ignore
-      - name: Close the disk image
-        if: always()
-        run: hdiutil detach /tmp/swftp-dmg || true
+          label: macos-15-intel
 
   test-mac-arm:
     # A release needs this or the Intel test above to pass (see the release job).
@@ -137,45 +103,10 @@ jobs:
     needs: mac
     runs-on: macos-latest
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/test-dmg
         with:
-          name: swftp-mac
-      - name: Open the disk image (read-only, as a user would)
-        run: |
-          hdiutil attach -readonly -nobrowse -mountpoint /tmp/swftp-dmg SWftp-*-mac.dmg
-          test -L /tmp/swftp-dmg/Applications
-          codesign --verify --deep --strict /tmp/swftp-dmg/SWftp.app
-          uname -m
-      - name: The command line runs from the disk image
-        run: |
-          /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp-cli --help
-          # With the usual settings folder, as a user would run it.
-          /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp-cli list
-      - name: The window opens (screenshot)
-        # GitHub's Macs are virtual machines whose graphics may not support everything a
-        # real Mac does; a failure here is reported but doesn't fail the build. The next
-        # step checks that the app itself started.
-        continue-on-error: true
-        run: |
-          export SWFTP_SCREENSHOT="$PWD/window-macos-latest.png" SWFTP_SCREENSHOT_DELAY=5
-          /tmp/swftp-dmg/SWftp.app/Contents/MacOS/swftp & pid=$!
-          for i in $(seq 1 60); do kill -0 $pid 2>/dev/null || break; sleep 1; done
-          if kill -0 $pid 2>/dev/null; then kill $pid; echo "::warning::SWftp didn't close within 60 seconds"; fi
-          test -s "$SWFTP_SCREENSHOT"
-      - name: The app started and keeps its settings in Application Support
-        run: |
-          log="$HOME/Library/Application Support/ca.Southwest-Tech-Solutions.SWftp/graphics.log"
-          cat "$log"
-          test -s "$log"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: mac-window-macos-latest
-          path: window-*.png
-          if-no-files-found: ignore
-      - name: Close the disk image
-        if: always()
-        run: hdiutil detach /tmp/swftp-dmg || true
+          label: macos-latest
 
   deb:
     name: Build .deb on Ubuntu 22.04
@@ -361,9 +292,11 @@ jobs:
     name: Put the files on a draft release
     needs: [windows, test-deb, test-rpm, test-arch, test-mac, test-mac-arm]
     # Every other test must pass, and at least one of the two Mac tests: GitHub's Macs of
-    # either kind are sometimes too busy to start a job at all.
+    # either kind are sometimes too busy to start a job at all. A Mac test GitHub couldn't
+    # start counts as cancelled, so this runs whatever its needs' results are (!cancelled()),
+    # except when the whole run was cancelled by hand.
     if: >-
-      always() && github.ref_type == 'tag' &&
+      !cancelled() && github.ref_type == 'tag' &&
       needs.windows.result == 'success' && needs.test-deb.result == 'success' &&
       needs.test-rpm.result == 'success' && needs.test-arch.result == 'success' &&
       (needs.test-mac.result == 'success' || needs.test-mac-arm.result == 'success')
