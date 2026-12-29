@@ -365,6 +365,9 @@ pub struct SwApp {
     /// finishes. A two-way run's record is updated as items finish.
     sync_runs: HashMap<u64, (sync_run::Run, sync_run::PairLock)>,
     next_sync_run: u64,
+    /// The toolbar's widths last frame, for `toolbar_fit`: everything on the left except the
+    /// Host, Username and Password fields, and the icons on the right.
+    toolbar_widths: (f32, f32),
     /// When the automatic update check should start (cleared once it has).
     update_due_at: Option<Instant>,
     /// The update check running: its result, and whether the user asked for it.
@@ -457,6 +460,7 @@ impl SwApp {
             sync: None,
             sync_runs: HashMap::new(),
             next_sync_run: 1,
+            toolbar_widths: (560.0, 230.0),
             update_due_at: None,
             update_rx: None,
             update_available: None,
@@ -2463,7 +2467,12 @@ impl SwApp {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
+        // Narrow windows: shrink the connection fields, then give the icons their own row,
+        // rather than drawing the icons over the Disconnect button.
+        let (others, right) = self.toolbar_widths;
+        let (k, icons_below) = toolbar_fit(ui.available_width(), others, right);
         ui.horizontal(|ui| {
+            let start = ui.cursor().min.x;
             // site manager button + dropdown
             if ui
                 .add(egui::Button::new(RichText::new(format!("{}  Sites", ic::HARD_DRIVES)).strong()).fill(theme::accent().gamma_multiply(0.85)))
@@ -2506,14 +2515,14 @@ impl SwApp {
             let user_hint = if self.quick.protocol == Protocol::S3 { "Access key" } else { "Username" };
             let pass_hint = if self.quick.protocol == Protocol::S3 { "Secret key" } else { "Password" };
             let mut enter = false;
-            let r = ui.add(egui::TextEdit::singleline(&mut self.quick.host).hint_text(host_hint).desired_width(170.0)).edit_menu().on_hover_text(
+            let r = ui.add(egui::TextEdit::singleline(&mut self.quick.host).hint_text(host_hint).desired_width(170.0 * k)).edit_menu().on_hover_text(
                 "A host name or a URL such as sftp://user:password@host:22/path.
 In a URL, write '@' in a password as %40 and '/' as %2F.",
             );
             enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let r = ui.add(egui::TextEdit::singleline(&mut self.quick.user).hint_text(user_hint).desired_width(110.0)).edit_menu();
+            let r = ui.add(egui::TextEdit::singleline(&mut self.quick.user).hint_text(user_hint).desired_width(110.0 * k)).edit_menu();
             enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let r = ui.add(egui::TextEdit::singleline(&mut self.quick.pass).hint_text(pass_hint).password(true).desired_width(110.0)).password_menu();
+            let r = ui.add(egui::TextEdit::singleline(&mut self.quick.pass).hint_text(pass_hint).password(true).desired_width(110.0 * k)).password_menu();
             enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let r = ui.add(egui::TextEdit::singleline(&mut self.quick.port).hint_text("Port").desired_width(46.0)).edit_menu();
             enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -2562,68 +2571,80 @@ In a URL, write '@' in a password as %40 and '/' as %2F.",
             {
                 self.disconnect(self.active);
             }
+            self.toolbar_widths.0 = ui.cursor().min.x - start - TOOLBAR_FIELDS * k;
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let dark = ui.visuals().dark_mode;
-                if theme::icon_button(ui, if dark { ic::SUN } else { ic::MOON }, "Toggle light/dark theme").clicked() {
-                    self.settings.theme = if dark { ThemeChoice::Light } else { ThemeChoice::Dark };
-                    self.save_settings();
-                }
-                if theme::icon_button(ui, ic::GEAR, "Settings").clicked() {
-                    self.settings_draft = Some(self.settings.clone());
-                }
-                let normal = ui.visuals().text_color();
-                let sel = |b: bool| if b { theme::accent() } else { normal };
-                if ui
-                    .add(egui::Button::new(RichText::new(ic::TREE_STRUCTURE).size(16.0).color(sel(self.settings.show_tree))).frame(false))
-                    .on_hover_text("Show directory trees")
-                    .clicked()
-                {
-                    self.settings.show_tree = !self.settings.show_tree;
-                    self.save_settings();
-                }
-                let here = self.sync_request(self.active);
-                if ui
-                    .add_enabled(here.is_some(), egui::Button::new(RichText::new(ic::ARROWS_CLOCKWISE).size(16.0)).frame(false))
-                    .on_hover_text("Synchronize these folders")
-                    .clicked()
-                {
-                    self.sync = here.map(SyncState::Options);
-                }
-                let tab = &mut self.tabs[self.active];
-                if ui
-                    .add(egui::Button::new(RichText::new(ic::GIT_DIFF).size(16.0).color(sel(tab.compare))).frame(false))
-                    .on_hover_text("Directory comparison (highlights differences)")
-                    .clicked()
-                {
-                    tab.compare = !tab.compare;
-                }
-                if ui
-                    .add(egui::Button::new(RichText::new(ic::ARROWS_LEFT_RIGHT).size(16.0).color(sel(tab.sync_browse))).frame(false))
-                    .on_hover_text("Synchronized browsing")
-                    .clicked()
-                {
-                    tab.sync_browse = !tab.sync_browse;
-                    tab.sync_base = if tab.sync_browse { Some((tab.local.path.clone(), tab.remote.path.clone())) } else { None };
-                }
-                let show_ex = self.settings.show_excluded;
-                if ui
-                    .add(egui::Button::new(RichText::new(ic::PROHIBIT).size(16.0).color(sel(show_ex))).frame(false))
-                    .on_hover_text(if show_ex { "Hide excluded files" } else { "Show excluded files" })
-                    .clicked()
-                {
-                    self.settings.show_excluded = !show_ex;
-                    self.save_settings();
-                }
-                let paused = self.queue.paused;
-                if ui
-                    .add(egui::Button::new(RichText::new(if paused { ic::PLAY } else { ic::PAUSE }).size(16.0).color(sel(paused))).frame(false))
-                    .on_hover_text(if paused { "Resume queue processing" } else { "Pause queue processing" })
-                    .clicked()
-                {
-                    self.queue.paused = !paused;
-                }
-            });
+            if !icons_below {
+                self.toolbar_icons(ui);
+            }
+        });
+        if icons_below {
+            ui.horizontal(|ui| self.toolbar_icons(ui));
+        }
+    }
+
+    /// The toolbar's icons, right-aligned in what's left of the row.
+    fn toolbar_icons(&mut self, ui: &mut egui::Ui) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let dark = ui.visuals().dark_mode;
+            if theme::icon_button(ui, if dark { ic::SUN } else { ic::MOON }, "Toggle light/dark theme").clicked() {
+                self.settings.theme = if dark { ThemeChoice::Light } else { ThemeChoice::Dark };
+                self.save_settings();
+            }
+            if theme::icon_button(ui, ic::GEAR, "Settings").clicked() {
+                self.settings_draft = Some(self.settings.clone());
+            }
+            let normal = ui.visuals().text_color();
+            let sel = |b: bool| if b { theme::accent() } else { normal };
+            if ui
+                .add(egui::Button::new(RichText::new(ic::TREE_STRUCTURE).size(16.0).color(sel(self.settings.show_tree))).frame(false))
+                .on_hover_text("Show directory trees")
+                .clicked()
+            {
+                self.settings.show_tree = !self.settings.show_tree;
+                self.save_settings();
+            }
+            let here = self.sync_request(self.active);
+            if ui
+                .add_enabled(here.is_some(), egui::Button::new(RichText::new(ic::ARROWS_CLOCKWISE).size(16.0)).frame(false))
+                .on_hover_text("Synchronize these folders")
+                .clicked()
+            {
+                self.sync = here.map(SyncState::Options);
+            }
+            let tab = &mut self.tabs[self.active];
+            if ui
+                .add(egui::Button::new(RichText::new(ic::GIT_DIFF).size(16.0).color(sel(tab.compare))).frame(false))
+                .on_hover_text("Directory comparison (highlights differences)")
+                .clicked()
+            {
+                tab.compare = !tab.compare;
+            }
+            if ui
+                .add(egui::Button::new(RichText::new(ic::ARROWS_LEFT_RIGHT).size(16.0).color(sel(tab.sync_browse))).frame(false))
+                .on_hover_text("Synchronized browsing")
+                .clicked()
+            {
+                tab.sync_browse = !tab.sync_browse;
+                tab.sync_base = if tab.sync_browse { Some((tab.local.path.clone(), tab.remote.path.clone())) } else { None };
+            }
+            let show_ex = self.settings.show_excluded;
+            if ui
+                .add(egui::Button::new(RichText::new(ic::PROHIBIT).size(16.0).color(sel(show_ex))).frame(false))
+                .on_hover_text(if show_ex { "Hide excluded files" } else { "Show excluded files" })
+                .clicked()
+            {
+                self.settings.show_excluded = !show_ex;
+                self.save_settings();
+            }
+            let paused = self.queue.paused;
+            if ui
+                .add(egui::Button::new(RichText::new(if paused { ic::PLAY } else { ic::PAUSE }).size(16.0).color(sel(paused))).frame(false))
+                .on_hover_text(if paused { "Resume queue processing" } else { "Pause queue processing" })
+                .clicked()
+            {
+                self.queue.paused = !paused;
+            }
+            self.toolbar_widths.1 = ui.min_rect().width();
         });
     }
 
@@ -3993,6 +4014,24 @@ fn lock_notice(taken: std::io::Result<Option<sync_run::PairLock>>) -> Result<syn
     }
 }
 
+/// The Host, Username and Password fields' full widths together, and the least they shrink to.
+const TOOLBAR_FIELDS: f32 = 170.0 + 110.0 + 110.0;
+const TOOLBAR_MIN_FIELDS: f32 = 80.0 + 50.0 + 50.0;
+
+/// How the toolbar fits a window `total` wide, given the width of everything on the left but
+/// the Host, Username and Password fields (`others`) and of the icons on the right (`right`):
+/// the fields' scale (1.0 = full width) and whether the icons need a row of their own. The
+/// fields shrink first, so the icons only move down when even the smallest fields don't fit.
+fn toolbar_fit(total: f32, others: f32, right: f32) -> (f32, bool) {
+    const GAP: f32 = 12.0;
+    let one_row = total - others - right - GAP;
+    if one_row >= TOOLBAR_MIN_FIELDS {
+        (one_row.min(TOOLBAR_FIELDS) / TOOLBAR_FIELDS, false)
+    } else {
+        ((total - others - GAP).clamp(TOOLBAR_MIN_FIELDS, TOOLBAR_FIELDS) / TOOLBAR_FIELDS, true)
+    }
+}
+
 /// Whether the keys that act on files (Delete, F2, ...) stay away from the panes: while one of
 /// the windows (Site Manager, Settings, Search, Sync; open `before` and `now`) has just been
 /// opened or was the last thing clicked. `clicked` is where this frame's click landed.
@@ -4068,6 +4107,24 @@ mod tests {
             output.textures_delta.clear();
         }
         seen
+    }
+
+    #[test]
+    fn the_toolbar_fields_shrink_before_the_icons_move_down() {
+        // Plenty of room: full-width fields, one row.
+        assert_eq!(toolbar_fit(1600.0, 560.0, 230.0), (1.0, false));
+        // A bit tight: the fields shrink, still one row, and nothing overlaps.
+        let (k, wrap) = toolbar_fit(1100.0, 560.0, 230.0);
+        assert!(!wrap);
+        assert!((TOOLBAR_MIN_FIELDS / TOOLBAR_FIELDS..1.0).contains(&k), "k = {k}");
+        assert!(560.0 + k * TOOLBAR_FIELDS + 230.0 <= 1100.0, "fits in one row");
+        // Too narrow even with the smallest fields: the icons get their own row,
+        // and the fields use what's left of the first one.
+        let (k, wrap) = toolbar_fit(900.0, 560.0, 230.0);
+        assert!(wrap);
+        assert!(560.0 + k * TOOLBAR_FIELDS <= 900.0, "the first row fits");
+        // Never narrower than the smallest fields, even in a tiny window.
+        assert_eq!(toolbar_fit(400.0, 560.0, 230.0), (TOOLBAR_MIN_FIELDS / TOOLBAR_FIELDS, true));
     }
 
     #[test]
