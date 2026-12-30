@@ -88,6 +88,7 @@ eframe = { version = "0.38", features = ["glow"] }
 egui_extras = "0.38"
 egui-phosphor = "0.15"
 rfd = "0.18"
+pollster = "1"
 
 # Protocols (pure-Rust TLS / crypto via rustls + ring so no OpenSSL is required on any platform)
 suppaftp = { version = "13.0.0", features = ["tokio-rustls-ring", "deprecated"] }
@@ -111,6 +112,7 @@ keyring = "4.2"
 quick-xml = { version = "0.42", features = ["serialize"] }
 encoding_rs = "0.8"
 tokio-socks = "0.5"
+base64 = "0.23"
 open = "5"
 log = "0.4"
 egui = "0.38"
