@@ -423,7 +423,7 @@ pub(crate) fn op_side(kind: &OpKind) -> (Direction, Kind) {
 #[derive(Default)]
 struct RecordSaver {
     writer: crate::config::OrderedWriter,
-    failure: parking_lot::Mutex<Option<String>>,
+    failure: crate::util::Mutex<Option<String>>,
     /// A background save is running.
     busy: std::sync::atomic::AtomicBool,
 }

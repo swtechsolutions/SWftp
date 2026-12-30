@@ -5,7 +5,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use base64::Engine;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -106,7 +105,7 @@ async fn http_connect(p: &ProxyConfig, host: &str, port: u16) -> Result<TcpStrea
     let target = host_port(host, port);
     let mut req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nUser-Agent: SWftp\r\n");
     if !p.user.is_empty() {
-        let cred = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", p.user, p.password));
+        let cred = crate::util::base64_encode(format!("{}:{}", p.user, p.password).as_bytes());
         req.push_str(&format!("Proxy-Authorization: Basic {cred}\r\n"));
     }
     req.push_str("\r\n");

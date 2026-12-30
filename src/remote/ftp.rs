@@ -194,7 +194,7 @@ impl FtpFs {
         let mut proxy_peer = None;
         // The connection made while picking the address is used first; reconnects (such as the
         // fallback to plain FTP) dial that address again.
-        let first_tcp = parking_lot::Mutex::new(first_tcp);
+        let first_tcp = crate::util::Mutex::new(first_tcp);
         let open_tcp = async |proxy_peer: &mut Option<std::net::IpAddr>| -> Result<tokio::net::TcpStream> {
             let reuse = first_tcp.lock().take();
             let s = match (reuse, addr) {
@@ -795,7 +795,7 @@ fn size_says_absent(e: &FtpError) -> Option<bool> {
 
 /// Whether `server` is seen here for the first time while SWftp runs.
 fn first_time(server: &str) -> bool {
-    static SEEN: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+    static SEEN: std::sync::LazyLock<crate::util::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
     SEEN.lock().insert(server.to_string())
 }
 

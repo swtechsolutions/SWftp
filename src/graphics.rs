@@ -141,7 +141,7 @@ fn resolve_auto(choice: Renderer, log: &mut String) -> Renderer {
         })
     };
     let mut kinds = |b| {
-        let infos: Vec<_> = pollster::block_on(probe(b).enumerate_adapters(b)).iter().map(|a| a.get_info()).collect();
+        let infos: Vec<_> = crate::util::block_on(probe(b).enumerate_adapters(b)).iter().map(|a| a.get_info()).collect();
         for info in &infos {
             *log += &format!("  probe: {}\n", describe(info));
         }

@@ -162,7 +162,7 @@ pub(crate) fn save_json<T: Serialize + ?Sized>(name: &str, value: &T) -> Result<
 #[derive(Default)]
 pub(crate) struct OrderedWriter {
     next: std::sync::atomic::AtomicU64,
-    last: parking_lot::Mutex<u64>,
+    last: crate::util::Mutex<u64>,
 }
 
 impl OrderedWriter {
@@ -1077,7 +1077,6 @@ fn decode_fz_path(s: &str) -> String {
 
 /// Parse a FileZilla `sitemanager.xml` into sites.
 pub fn import_filezilla(path: &Path) -> Result<Vec<Site>> {
-    use base64::Engine;
     use quick_xml::events::Event;
     use quick_xml::reader::Reader;
 
@@ -1173,7 +1172,7 @@ pub fn import_filezilla(path: &Path) -> Result<Vec<Site>> {
                         };
                         let pass_raw = get("Pass");
                         let password = if pass_base64 {
-                            base64::engine::general_purpose::STANDARD.decode(pass_raw.trim()).ok().and_then(|b| String::from_utf8(b).ok()).unwrap_or_default()
+                            crate::util::base64_decode(pass_raw.trim()).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default()
                         } else {
                             pass_raw
                         };
