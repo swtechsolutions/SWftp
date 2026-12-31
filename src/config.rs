@@ -162,7 +162,7 @@ pub(crate) fn save_json<T: Serialize + ?Sized>(name: &str, value: &T) -> Result<
 #[derive(Default)]
 pub(crate) struct OrderedWriter {
     next: std::sync::atomic::AtomicU64,
-    last: parking_lot::Mutex<u64>,
+    last: crate::util::Mutex<u64>,
 }
 
 impl OrderedWriter {

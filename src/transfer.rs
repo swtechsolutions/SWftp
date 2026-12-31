@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::time::{Instant, SystemTime};
 
+use crate::util::Mutex;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
